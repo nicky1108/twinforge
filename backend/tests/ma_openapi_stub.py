@@ -1,5 +1,6 @@
-"""Loopback-only MA fixture. No account, external requests or stored auth headers."""
+"""Local MA fixture. No account, external requests or stored auth headers."""
 
+import asyncio
 import json
 import secrets
 import threading
@@ -7,6 +8,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
+
+import httpx
 
 PREFIX = "/v1/managed-agent"
 
@@ -33,8 +36,30 @@ class MAStub:
         self.turn_status = "completed"
         self.mode = "reply"
         self.noop = False
+        self.cancel_status = 202
         self.conflict = ""
         self.received = threading.Event()
+
+    def respond(self, method, path, headers, body):
+        url = urlsplit(path)
+        if headers.get("Authorization") != "Bearer " + self.token:
+            return 401, {}
+        return self.route(
+            method,
+            url.path.removeprefix(PREFIX),
+            {k: v[0] for k, v in parse_qs(url.query).items()},
+            json.loads(body or b"{}"),
+            headers.get("Idempotency-Key"),
+        )
+
+    async def in_memory(self, request):
+        assert str(request.url).startswith(self.base_url + "/")
+        code, data = await asyncio.to_thread(
+            self.respond, request.method, str(request.url), request.headers, request.content
+        )
+        if isinstance(data, str):
+            return httpx.Response(code, text=data, headers={"Content-Type": "text/event-stream"})
+        return httpx.Response(code, json=data, headers={"Retry-After": "0"} if code == 409 else {})
 
     def __enter__(self):
         stub = self
@@ -44,18 +69,8 @@ class MAStub:
                 pass
 
             def handle_request(self):
-                url = urlsplit(self.path)
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-                if self.headers.get("Authorization") != "Bearer " + stub.token:
-                    code, data = 401, {}
-                else:
-                    code, data = stub.route(
-                        self.command,
-                        url.path.removeprefix(PREFIX),
-                        {k: v[0] for k, v in parse_qs(url.query).items()},
-                        json.loads(body or b"{}"),
-                        self.headers.get("Idempotency-Key"),
-                    )
+                code, data = stub.respond(self.command, self.path, self.headers, body)
                 stream = isinstance(data, str)
                 raw = (data if stream else json.dumps(data)).encode()
                 try:
@@ -73,10 +88,15 @@ class MAStub:
 
             do_GET = do_POST = do_DELETE = handle_request
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.thread = threading.Thread(target=self.server.serve_forever, args=(0.01,))
-        self.thread.start()
-        self.base_url = f"http://127.0.0.1:{self.server.server_port}{PREFIX}"
+        try:
+            self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        except PermissionError:
+            self.server = None
+            self.base_url = f"http://127.0.0.1{PREFIX}"
+        else:
+            self.thread = threading.Thread(target=self.server.serve_forever, args=(0.01,))
+            self.thread.start()
+            self.base_url = f"http://127.0.0.1:{self.server.server_port}{PREFIX}"
         self.link = {
             "protocol": "ma_openapi",
             "base_url": self.base_url,
@@ -87,9 +107,10 @@ class MAStub:
         return self
 
     def __exit__(self, *args):
-        self.server.shutdown()
-        self.thread.join()
-        self.server.server_close()
+        if self.server:
+            self.server.shutdown()
+            self.thread.join()
+            self.server.server_close()
 
     def matching(self, suffix):
         return [c for c in self.calls if c["path"].endswith(suffix)]
@@ -152,7 +173,7 @@ class MAStub:
         if path.endswith("/question-response"):
             return 202, {}
         if path.endswith("/cancel"):
-            return (200, {"noop": True}) if self.noop else (202, {})
+            return (200, {"noop": True}) if self.noop else (self.cancel_status, {})
         if path.endswith("/turns"):
             return 200, {
                 "items": [{"turn_id": tid, "status": self.turn_status, "final_message": "truncated"}]

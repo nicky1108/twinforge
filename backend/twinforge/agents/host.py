@@ -10,9 +10,9 @@ from pathlib import Path
 from twinforge.config import MA_BASE_URL, MA_TOKEN_ENV, AgentLinkInput, AgentSettings, ModelRole, digest
 from twinforge.storage import HostingError, TwinAgentAlreadyRunningError, now_ms
 
-from .acp import ACPClient, finish, probe_acp_initialize
-from .base import AgentBackend, MockBackend, model_slot
-from .ma_openapi import MA_ID, MAOpenAPIClient, resolve_ma_token, verify_ma_connection
+from .acp import ACPClient, diagnostic_message, finish, probe_acp_initialize
+from .base import AgentBackend, MockBackend, WorkerClosedError, model_slot
+from .ma_openapi import MA_ID, MAOpenAPIClient, MAOpenAPIError, resolve_ma_token, verify_ma_connection
 from .models import ModelCatalogResult, discover_models, unavailable
 from .probe import (
     BINARIES,
@@ -35,6 +35,30 @@ class HostedHandle:
     monitor_task: asyncio.Task | None = None
     requests: set = field(default_factory=set)
     stopping: bool = False
+    last_error: str = ""
+    exit_error: str = ""
+
+
+def _generation_error(exc, transport):
+    # Validation exceptions can quote the entire agent response, including user input.
+    if isinstance(exc, TimeoutError):
+        reason = "Agent 生成超时"
+    elif isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+        reason = "与托管进程的连接已断开"
+    elif isinstance(exc, OSError):
+        reason = "无法启动或访问托管进程"
+    elif isinstance(exc, RuntimeError):
+        env = (
+            discovery_environment(transport.env_names)
+            if isinstance(transport, CLIBackend)
+            else getattr(transport, "env", {})
+        )
+        reason = diagnostic_message(exc.args[0], env) if len(exc.args) == 1 else ""
+    elif isinstance(exc, (ValueError, TypeError, KeyError, AttributeError)):
+        reason = "Agent 未返回有效的结构化结果"
+    else:
+        reason = "Agent 生成失败"
+    return f"{type(exc).__name__} · {reason or 'Agent 生成失败'}"[:400]
 
 
 def _mode(link):
@@ -134,9 +158,12 @@ class AgentHostManager:
         self.store.record_action(MA_ID, action)
         self._event("agent_action_required", agent_id=MA_ID, trace_id=trace_id, **action)
 
-    def _on_error(self, message):
-        self.store.record_error(MA_ID, message)
-        self._state_event(MA_ID)
+    def _set_error(self, aid, message):
+        handle = self._handles.get(aid)
+        if handle and handle.last_error != message:
+            self.store.record_error(aid, message)
+            handle.last_error = message
+            self._state_event(aid)
 
     def active_agent(self):
         row = self.store.running()
@@ -504,7 +531,7 @@ class AgentHostManager:
                 max_turns=row["max_turns"],
                 timeout_sec=row["timeout_sec"],
                 on_action=self._on_action,
-                on_error=self._on_error,
+                on_error=lambda message: self._set_error(aid, message),
                 use_sse=os.getenv("TWINFORGE_MA_SSE") == "1",
             )
         binary = self._binary(aid, row["binary_path"])
@@ -517,6 +544,14 @@ class AgentHostManager:
             max_turns=row["max_turns"],
             timeout_sec=row["timeout_sec"],
         )
+
+        def worker_failed(exc):
+            # Only the turn that closed the worker can supply its exit cause.
+            # Other turns (including independent CLI children) can fail concurrently.
+            if handle := self._handles.get(aid):
+                handle.exit_error = _generation_error(exc, handle.transport)
+                self._set_error(aid, handle.exit_error)
+
         if row["protocol"] == "acp":
             args = row["acp_meta"].get("command") or self.probe.results[aid].acp_command
             if not args:
@@ -524,10 +559,11 @@ class AgentHostManager:
             transport = ACPClient(
                 [binary, *args[1:], *row["command_args"]],
                 cwd,
-                environment(folder, row["env_passthrough"]),
+                discovery_environment(row["env_passthrough"]),
                 settings,
                 name=aid,
                 process_factory=self._process_factory,
+                on_worker_failure=worker_failed,
             )
         else:
             transport = CLIBackend(
@@ -541,6 +577,7 @@ class AgentHostManager:
                 env_passthrough=row["env_passthrough"],
                 process_factory=self._process_factory,
                 on_rotate=lambda pid: self._rotation(aid, pid),
+                on_worker_failure=worker_failed,
             )
         await transport.start()
         return transport
@@ -552,7 +589,10 @@ class AgentHostManager:
         if handle.monitor_task:
             handle.monitor_task.cancel()
         if pid:
-            self.store.set_state(aid, "running", pid=pid, started_at_ms=handle.started_at_ms)
+            handle.exit_error = ""
+            self.store.set_state(
+                aid, "running", pid=pid, started_at_ms=handle.started_at_ms, error=handle.last_error
+            )
             self._state_event(aid)
         handle.monitor_task = asyncio.create_task(self._watch(aid, handle))
 
@@ -560,6 +600,12 @@ class AgentHostManager:
         transport = handle.transport
         proc = transport.worker
         code = await proc.wait() if proc else None
+        # A failed turn can close its own worker while still holding the transport lock.
+        # Let it report the failure before releasing the handle and cancelling other turns.
+        reason = f"托管进程意外退出（退出码 {code}）"
+        if transport.worker is None and not getattr(transport, "rotating", False):
+            async with transport.lock:
+                reason = handle.exit_error or reason
         async with self._lifecycle_lock:
             if (
                 self._handles.get(aid) is not handle
@@ -568,8 +614,8 @@ class AgentHostManager:
                 or (transport.worker and transport.worker is not proc)
             ):
                 return
-            await self._release(aid)
-            self.store.set_state(aid, "error", error=f"托管进程意外退出（退出码 {code}）")
+            await self._release(aid, error=reason)
+            self.store.set_state(aid, "error", error=reason)
             self._state_event(aid)
 
     async def start(self, aid, switch=False):
@@ -623,11 +669,12 @@ class AgentHostManager:
                 "agent": self.item(aid),
             }
 
-    async def _release(self, aid):
+    async def _release(self, aid, *, error=""):
         handle = self._handles.pop(aid, None)
         if not handle:
             return
         handle.stopping = True
+        handle.exit_error = error
         if isinstance(handle.transport, CLIBackend):
             handle.transport.stopping = True
         if handle.monitor_task and handle.monitor_task is not asyncio.current_task():
@@ -670,8 +717,8 @@ class AgentHostManager:
                 try:
                     await handle.transport.set_reply_model(reply_model)
                 except (OSError, RuntimeError, ValueError):
-                    await self._release(aid)
                     reason = "模型已保存，CLI 进程轮换失败，请检查模型后重新启动"
+                    await self._release(aid, error=reason)
                     self.store.set_state(aid, "error", error=reason)
                     self._state_event(aid)
                     raise HostingError(
@@ -721,7 +768,7 @@ class AgentHostManager:
 
     async def generate_for_role(self, role: ModelRole, request):
         row = self.store.running()
-        if not row or row["agent_id"] not in self._handles:
+        if not row:
             raise HostingError(
                 409,
                 "NO_RUNNING_AGENT",
@@ -730,8 +777,10 @@ class AgentHostManager:
                 model_role=role,
             )
         try:
-            return await self.generate(row["agent_id"], request.model_copy(update={"model_role": role}))
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+            return await self.generate(
+                row["agent_id"], request.model_copy(update={"model_role": role}), fail_on_release=True
+            )
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
             raise HostingError(
                 502,
                 "AGENT_GENERATION_FAILED",
@@ -741,7 +790,7 @@ class AgentHostManager:
                 agent_id=row["agent_id"],
             ) from None
 
-    async def generate(self, aid, request):
+    async def generate(self, aid, request, *, fail_on_release=False):
         handle = self._handles.get(aid)
         if not handle or handle.stopping or request.workspace_id != self.twin_id:
             raise RuntimeError("绑定 Agent 未运行")
@@ -754,18 +803,48 @@ class AgentHostManager:
                 "model_override": getattr(handle, model_slot(role)),
             }
         )
-        task = asyncio.create_task(handle.transport.generate(request))
+        task = asyncio.create_task(self._run_turn(aid, handle, request))
         handle.requests.add(task)
         try:
             result = await task
-            if handle.stopping or (result.action == "reply" and not result.reply_text.strip()):
-                raise RuntimeError("托管已停止或回复为空")
+            if handle.stopping:
+                raise RuntimeError("托管已停止")
             result.latency_ms = round((time.monotonic() - start) * 1000)
             result.diagnostics["latency_ms"] = result.latency_ms
             self._last_invocations[role] = result.diagnostics.copy()
             return result
+        except asyncio.CancelledError:
+            # A release cancels the inner task. Keep real caller cancellation
+            # (including human takeover) and intentional IM stops cancellable.
+            if (
+                handle.stopping
+                and (handle.exit_error or fail_on_release)
+                and not asyncio.current_task().cancelling()
+            ):
+                raise WorkerClosedError("Agent 托管已结束") from None
+            raise
         finally:
             handle.requests.discard(task)
+
+    async def _run_turn(self, aid, handle, request):
+        # Record the cause in the worker task before the watchdog can release its handle.
+        try:
+            result = await handle.transport.generate(request)
+            if result.action == "reply" and not result.reply_text.strip():
+                raise RuntimeError("Agent 返回了空回复")
+        except WorkerClosedError:
+            # A queued turn must not replace the failure that closed the worker.
+            raise
+        except Exception as exc:
+            # MA reports these before cleanup, which may issue a more important warning.
+            if aid == MA_ID and isinstance(exc, (MAOpenAPIError, TimeoutError)):
+                raise
+            if not handle.stopping and not handle.exit_error:
+                self._set_error(aid, _generation_error(exc, handle.transport))
+            raise
+        if not handle.exit_error and (aid != MA_ID or not result.reason_code):
+            self._set_error(aid, "")
+        return result
 
     def resolve_route(self, cid, bindings=None):
         self._connector(cid)

@@ -14,6 +14,10 @@ def model_slot(role: ModelRole):
     return "graph_model" if role == "graph" else "reply_model"
 
 
+class WorkerClosedError(RuntimeError):
+    """The hosted worker was lost before this request could complete."""
+
+
 class AgentRequest(BaseModel):
     trace_id: str
     workspace_id: str

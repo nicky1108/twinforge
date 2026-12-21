@@ -9,6 +9,7 @@ import sys
 from unittest.mock import AsyncMock
 from uuid import UUID
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from ma_openapi_stub import MAStub
@@ -49,6 +50,8 @@ def pid():
 def check_profile():
     for name, value in scenario.get("profile", {}).items():
         assert os.environ.get(name) == value, name
+    if "cwd" in scenario:
+        assert os.getcwd() == scenario["cwd"]
 if "--version" in args:
     print("1.2.3")
 elif "--help" in args:
@@ -80,8 +83,9 @@ elif "acp" in args or "--acp" in args:
         elif method=="session/new":
             check_profile()
             time.sleep(scenario.get("acp_delay", 0))
-            if scenario.get("acp_error"):
-                emit({"jsonrpc":"2.0","id":i,"error":{"message":scenario["acp_error"]}})
+            if error := scenario.pop("acp_error", None):
+                emit({"jsonrpc":"2.0","id":i,"error":{"code":-32000,"message":error,
+                                                     "data":scenario.get("error_data")}})
                 continue
             result(i,{"sessionId":"session",**scenario.get("new",{})})
         elif method=="models/list":
@@ -96,17 +100,21 @@ elif "acp" in args or "--acp" in args:
             assert json.loads(sys.stdin.readline())["result"]["outcome"]["outcome"]=="cancelled"
             emit({"id":98,"method":"fs/write_text_file"})
             assert json.loads(sys.stdin.readline())["error"]["code"]==-32601
-            for text in ['{"action":"reply",','"reply_text":"verified"}']:
+            for text in scenario.get("chunks", ['{"action":"reply",','"reply_text":"verified"}']):
                 emit({"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":text}}}})
             result(i,{"stopReason":"end_turn"})
 elif MODE=="exit":
     sys.exit(1)
 else:
+    check_profile()
     pid()
     if MODE=="slow": time.sleep(60)
     if "stream-json" in args:
         for line in sys.stdin:
             log(argv=args,stream=True)
+            if scenario.get("stream_error"):
+                emit({"type":"error","message":scenario["stream_error"]})
+                time.sleep(10)
             emit({"action":"reply","reply_text":str(os.getpid())})
     else:
         sys.stdin.read()
@@ -156,6 +164,11 @@ def error(response, code, status=409):
 @pytest.fixture
 def ma(monkeypatch):
     with MAStub() as server:
+        if server.server is None:
+            transport = httpx.MockTransport(server.in_memory)
+            monkeypatch.setattr(
+                httpx.AsyncHTTPTransport, "handle_async_request", transport.handle_async_request
+            )
         monkeypatch.setenv("MA_TEST_TOKEN", server.token)
         yield server
 
@@ -259,6 +272,219 @@ async def test_acp_permission_and_stop(runtime, tmp_path):
     assert (await host.start("agy"))["agent"]["runtime"]["pid"] == pid
     await host.stop("agy")
     gone(pid)
+
+
+def test_acp_auth_error_and_recovery(client, tmp_path, user_profile, caplog):
+    install(tmp_path)
+    r = client.app.state.runtimes["default"]
+    model = "gemini-4-neon-high"
+    link = ACP | {"reply_model": model, "env_passthrough": ["GEMINI_API_KEY"]}
+    assert client.post("/api/agents/agy/link", json=link).is_success
+    key = user_profile["GEMINI_API_KEY"]
+    scenario(
+        tmp_path,
+        acp_error=f"Authentication required · {key} · Bearer synthetic-token\nprivate-detail",
+        error_data={"upstream": "private-payload"},
+        new={
+            "models": {"availableModels": [{"modelId": model}]},
+            "configOptions": [{"id": "model", "options": [{"value": model}]}],
+        },
+        chunks=['{"action":"reply","reply_text":"你好，', '在的，请问有什么事？","citations":[]}'],
+    )
+    assert client.post("/api/agents/agy/start", json={"switch": True}).is_success
+    assert client.put(SIM, json={"agent_id": "agy", "reassign": True}).is_success
+
+    async def simulate():
+        await r.scheduler.inbound(r.simulator.make(text="你好"), window=0.01)
+        await settle(r)
+
+    client.portal.call(simulate)
+    failed = item(client, "agy")
+    message = failed["link_config"]["last_error"]
+    assert failed["status"] == "running" and not item(client, "mock")["link_config"]["last_error"]
+    assert "RuntimeError" in message and "ACP 请求失败 · Authentication required" in message
+    assert "已脱敏" in message and len(message) <= 400
+    audit = client.get("/api/audit")
+    assert audit.json()["decisions"][0]["reason_code"] == "AGENT_FAILED"
+    assert not audit.json()["outbound"] and "Authentication required" not in audit.text
+    for private in (key, "synthetic-token", "private-payload", "private-detail"):
+        assert private not in str(failed) + audit.text + caplog.text
+
+    client.portal.call(simulate)
+    recovered = item(client, "agy")
+    assert recovered["runtime"]["pid"] == failed["runtime"]["pid"]
+    assert recovered["link_config"]["last_error"] == ""
+    assert r.simulator.history[-1]["text"].endswith("你好，在的，请问有什么事？")
+    assert r.audit.recent()["outbound"][0]["model_used"] == model
+    config = next(x for x in calls(tmp_path) if x["method"] == "session/set_config_option")
+    assert config["params"] == {"sessionId": "session", "configId": "model", "value": model}
+
+
+@pytest.mark.parametrize(
+    "failure,kind",
+    [
+        ({"chunks": ['{"action":"private-response-body"}']}, "ValidationError"),
+        ({"acp_error": {"body": "private-response-body"}}, "RuntimeError"),
+        ({"acp_error": 'denied {"body":"private-response-body"}'}, "RuntimeError"),
+        ({"acp_error": "denied · PROVIDER_API_KEY=private-response-body"}, "RuntimeError"),
+        ({"acp_error": "denied · Authorization: Basic private-response-body"}, "RuntimeError"),
+        ({"acp_error": "denied · Cookie: first=one; second=private-response-body"}, "RuntimeError"),
+        ({"acp_error": "denied · https://user:private-response-body@example.org"}, "RuntimeError"),
+    ],
+)
+async def test_generation_error_hides_invalid_response(runtime, tmp_path, failure, kind):
+    install(tmp_path)
+    host = runtime.hosting
+    await host.link("agy", AgentLinkInput(**ACP))
+    scenario(tmp_path, **failure)
+    await host.start("agy", switch=True)
+    events = asyncio.Queue()
+    runtime.clients.add(events)
+    with pytest.raises(HostingError):
+        await host.generate_for_role("recall", req())
+    message = host.item("agy")["link_config"]["last_error"]
+    assert events.get_nowait()["last_error"] == message
+    assert kind in message and "private-response-body" not in message
+    runtime.clients.remove(events)
+
+
+async def test_oneshot_failure_and_recovery_events(runtime, tmp_path):
+    install(tmp_path, mode="exit")
+    host = runtime.hosting
+    await host.link("agy", AgentLinkInput(**CLI))
+    await host.start("agy", switch=True)
+    events = asyncio.Queue()
+    runtime.clients.add(events)
+    with pytest.raises(RuntimeError):
+        await host.generate("agy", req())
+    failed = events.get_nowait()
+    assert failed["type"] == "agent_state" and failed["agent_id"] == "agy"
+    assert "退出码 1" in failed["last_error"] == host.item("agy")["link_config"]["last_error"]
+    install(tmp_path)
+    assert (await host.generate("agy", req())).reply_text == "single"
+    assert events.get_nowait()["last_error"] == host.item("agy")["link_config"]["last_error"] == ""
+    runtime.clients.remove(events)
+
+
+@pytest.mark.parametrize("link", [ACP, STREAM, CLI])
+async def test_generation_timeout_preserves_cause(runtime, tmp_path, link):
+    install(tmp_path, mode="slow")
+    host = runtime.hosting
+    await host.link("agy", AgentLinkInput(**link, timeout_sec=0.2))
+    scenario(tmp_path, acp_delay=10)
+    await host.start("agy", switch=True)
+    host.bind_connector("simulator", "agy", reassign=True)
+    await runtime.scheduler.inbound(runtime.simulator.make(text="hi"), window=0.01)
+    if link != CLI:
+        handle = host._handles["agy"]
+        await wait_until(handle.transport.lock.locked)
+        queued = runtime.simulator.make(text="hi", conversation_id="queued")
+        await runtime.scheduler.inbound(queued, window=0.01)
+        await wait_until(lambda: len(handle.requests) == 2)
+    await settle(runtime)
+    if link != CLI:
+        await wait_until(lambda: host.item("agy")["status"] == "error")
+    error = host.item("agy")["link_config"]["last_error"]
+    assert "TimeoutError" in error and "超时" in error
+    audit = runtime.audit.recent()
+    outcomes = [
+        (d["outcome"], d["reason_code"]) for d in audit["decisions"] if d["stage"] == "generate"
+    ]
+    assert outcomes == [("FAILED", "AGENT_FAILED")] * (1 if link == CLI else 2)
+    assert not audit["outbound"]
+
+
+@pytest.mark.parametrize("link", [ACP, STREAM])
+async def test_queued_role_requests_return_502_after_timeout(tmp_path, link):
+    install(tmp_path, mode="slow")
+    app = create_app()
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as api,
+    ):
+        host = app.state.runtimes["default"].hosting
+        await host.link("agy", AgentLinkInput(**link, timeout_sec=0.2))
+        scenario(tmp_path, acp_delay=10)
+        await host.start("agy", switch=True)
+        handle = host._handles["agy"]
+        first = asyncio.create_task(host.generate("agy", req()))
+        await wait_until(handle.transport.lock.locked)
+        queued = asyncio.gather(
+            api.post("/api/knowledge/recall", json={"query": "test"}),
+            api.post("/api/context/curate", json={"source_text": "test"}),
+        )
+        await wait_until(lambda: len(handle.requests) == 3)
+        with pytest.raises(TimeoutError):
+            await first
+        for response, role in zip(await queued, ("recall", "graph"), strict=True):
+            failure = error(response, "AGENT_GENERATION_FAILED", 502)
+            assert failure["model_role"] == role and failure["agent_id"] == "agy"
+        await wait_until(lambda: host.item("agy")["status"] == "error")
+        assert host.item("agy")["link_config"]["last_error"] == "TimeoutError · Agent 生成超时"
+
+
+async def test_acp_takeover_does_not_reuse_previous_error(runtime, tmp_path):
+    install(tmp_path)
+    host = runtime.hosting
+    await host.link("agy", AgentLinkInput(**ACP))
+    scenario(tmp_path, acp_error="Authentication required", acp_delay=0.2)
+    await host.start("agy", switch=True)
+    host.bind_connector("simulator", "agy", reassign=True)
+    with pytest.raises(RuntimeError, match="Authentication required"):
+        await host.generate("agy", req())
+    assert "Authentication required" in host.item("agy")["link_config"]["last_error"]
+    await runtime.scheduler.inbound(runtime.simulator.make(text="hello"), window=0.01)
+    await wait_until(host._handles["agy"].transport.lock.locked)
+    await runtime.scheduler.inbound(runtime.simulator.make(action="read"))
+    await settle(runtime)
+    await wait_until(lambda: host.item("agy")["status"] == "error")
+    message = host.item("agy")["link_config"]["last_error"]
+    assert "Authentication required" not in message and "退出" in message
+    assert not runtime.audit.recent()["outbound"]
+
+
+async def test_closing_cli_rejects_new_graph_child_and_preserves_failure(runtime, tmp_path):
+    install(tmp_path)
+    host = runtime.hosting
+    await host.link("agy", AgentLinkInput(**STREAM, reply_model="reply", graph_model="graph"))
+    scenario(tmp_path, stream_error="private-response-body")
+    await host.start("agy", switch=True)
+    handle = host._handles["agy"]
+    first = asyncio.create_task(host.generate("agy", req()))
+    await wait_until(lambda: handle.transport.worker is None)
+    graph = asyncio.create_task(runtime.curate_graph("test"))
+    with pytest.raises(RuntimeError, match="底座返回错误"):
+        await first
+    with pytest.raises(HostingError) as failure:
+        await graph
+    assert failure.value.status_code == 502 and failure.value.code == "AGENT_GENERATION_FAILED"
+    assert [call["stream"] for call in calls(tmp_path)] == [True]
+    await wait_until(lambda: host.item("agy")["status"] == "error")
+    assert host.item("agy")["link_config"]["last_error"] == "RuntimeError · 底座返回错误"
+
+
+async def test_watchdog_release_fails_pending_roles_and_im(runtime, tmp_path):
+    install(tmp_path, mode="slow")
+    host = runtime.hosting
+    await host.link("agy", AgentLinkInput(**STREAM))
+    await host.start("agy", switch=True)
+    host.bind_connector("simulator", "agy", reassign=True)
+    handle = host._handles["agy"]
+    # Hold the queue until the watchdog, rather than a turn, observes the exit.
+    async with handle.transport.lock:
+        recall = asyncio.create_task(runtime.recall_knowledge("test"))
+        await runtime.scheduler.inbound(runtime.simulator.make(text="hi"), window=0.01)
+        await wait_until(lambda: len(handle.requests) == 2)
+        os.kill(handle.transport.pid, signal.SIGKILL)
+        await wait_until(lambda: handle.stopping)
+    with pytest.raises(HostingError) as failure:
+        await recall
+    assert failure.value.status_code == 502 and failure.value.code == "AGENT_GENERATION_FAILED"
+    await settle(runtime)
+    assert runtime.audit.recent()["decisions"][0]["reason_code"] == "AGENT_FAILED"
+    assert not runtime.audit.recent()["outbound"]
+    await wait_until(lambda: host.item("agy")["status"] == "error")
+    assert "退出码" in host.item("agy")["link_config"]["last_error"]
 
 
 async def test_stream_rotation_and_watchdog(runtime, tmp_path):
@@ -620,6 +846,31 @@ async def test_ma_inflight_cancel(runtime, ma, operation):
     assert len(ma.matching("/cancel")) == 1
     assert ma.matching("/cancel")[0]["body"] == {"turn_id": next(iter(ma.sessions.values()))["turn_id"]}
     assert not runtime.audit.counts()["sent"]
+    if operation == "timeout":
+        assert "超时" in runtime.hosting.item(MA_ID)["link_config"]["last_error"]
+
+
+@pytest.mark.parametrize("during_submit", [False, True])
+async def test_ma_timeout_preserves_unconfirmed_cancel_warning(runtime, ma, during_submit):
+    ma.mode = "slow"
+    ma.cancel_status = 503
+    await start_ma(runtime, ma)
+    host = runtime.hosting
+    # The turn deadline can expire before the HTTP request's own timeout.
+    host._handles[MA_ID].transport.timeout_sec = 0.2
+    if during_submit:
+        ma.submit_delay = 0.4
+    await runtime.scheduler.inbound(runtime.simulator.make(text="hi"), window=0.01)
+    await settle(runtime)
+    assert len(ma.matching("/cancel")) == 1
+    message = host.item(MA_ID)["link_config"]["last_error"]
+    assert "远端轮次取消未确认，请在千问办公核对" in message and ma.token not in message
+    assert runtime.audit.recent()["decisions"][0]["reason_code"] == "AGENT_FAILED"
+    assert not runtime.audit.recent()["outbound"]
+    ma.mode = "reply"
+    ma.submit_delay = 0
+    assert (await host.generate(MA_ID, req())).reply_text
+    assert not host.item(MA_ID)["link_config"]["last_error"]
 
 
 def test_ma_start_missing_and_stale_recovery(client, ma, monkeypatch):
@@ -717,25 +968,29 @@ async def test_ma_rejects_unsafe_or_failed_turn(runtime, ma, case):
     last = runtime.audit.recent()["decisions"][0]
     assert last["reason_code"] == "AGENT_FAILED" and not runtime.audit.recent()["outbound"]
     message = runtime.hosting.item(MA_ID)["link_config"]["last_error"]
-    assert message and ma.token not in message
+    assert "MAOpenAPIError" in message and ma.token not in message
     if case == "archived":
         assert "归档" in message
 
 
-async def test_cli_takeover_rotates_without_false_crash(tmp_path, runtime):
+@pytest.mark.parametrize("role", ["reply", "recall"])
+async def test_cli_takeover_rotates_without_false_crash(tmp_path, runtime, role):
     install(tmp_path, help_text="--input-format stream-json", mode="slow")
     host = runtime.hosting
     await host.link("agy", AgentLinkInput(**STREAM))
     await host.start("agy", switch=True)
     pid = host.active_agent()["pid"]
-    task = asyncio.create_task(host.generate("agy", req()))
-    await asyncio.sleep(0.05)
+    task = asyncio.create_task(
+        host.generate("agy", req()) if role == "reply" else host.generate_for_role(role, req())
+    )
+    await wait_until(host._handles["agy"].transport.lock.locked)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     gone(pid)
     current = host.active_agent()
     assert current["id"] == "agy" and current["pid"] != pid
+    assert not host.item("agy")["link_config"]["last_error"]
     await host.stop("agy")
     gone(current["pid"])
 
@@ -805,30 +1060,50 @@ def catalog_ids(catalog, source):
     return ids
 
 
-@pytest.mark.parametrize(
-    "aid,link,source",
-    [("agy", ACP, "acp_protocol"), ("agy", ACP, "cli_command"), ("opencode", CLI, "cli_command")],
-)
-async def test_model_discovery_user_profile(runtime, tmp_path, monkeypatch, aid, link, source):
-    install(tmp_path, aid)
+@pytest.fixture
+def user_profile(tmp_path, monkeypatch):
     profile = {
         "HOME": str(tmp_path),
         "PATH": str(tmp_path),
+        "LANG": "en_US.UTF-8",
+        "HTTPS_PROXY": "http://127.0.0.1:3141",
+        "http_proxy": "http://127.0.0.1:3142",
         "XDG_CONFIG_HOME": str(tmp_path / "config"),
         "XDG_DATA_HOME": str(tmp_path / "data"),
         "XDG_CACHE_HOME": str(tmp_path / "cache"),
+        "XDG_STATE_HOME": str(tmp_path / "state"),
         "CODEX_HOME": str(tmp_path / "custom-codex"),
         "CLAUDE_CONFIG_DIR": str(tmp_path / "claude"),
         "HERMES_HOME": str(tmp_path / "hermes"),
+        "OPENCODE_CONFIG": str(tmp_path / "opencode.json"),
+        "OPENCODE_CONFIG_DIR": str(tmp_path / "opencode"),
+        "GEMINI_API_KEY": "synthetic-opaque-key",
         "TEST_PASSTHROUGH": "allowed",
     }
     for key, value in profile.items():
         monkeypatch.setenv(key, value)
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated-provider")
+    monkeypatch.setenv("MA_WORKSPACE_TOKEN", "unrelated-workspace")
     monkeypatch.setenv("TEST_UNRELATED", "excluded")
+    return {
+        **profile,
+        "OPENAI_API_KEY": None,
+        "MA_WORKSPACE_TOKEN": None,
+        "TWINFORGE_HOME": None,
+        "TEST_UNRELATED": None,
+    }
+
+
+@pytest.mark.parametrize(
+    "aid,link,source",
+    [("agy", ACP, "acp_protocol"), ("agy", ACP, "cli_command"), ("opencode", CLI, "cli_command")],
+)
+async def test_model_discovery_user_profile(runtime, tmp_path, user_profile, aid, link, source):
+    install(tmp_path, aid)
     scenario(
         tmp_path,
         aid,
-        profile={**profile, "TEST_UNRELATED": None},
+        profile={**user_profile, "GEMINI_API_KEY": None},
         new={"availableModels": ["profile/model"]},
         acp_error="Authentication required" if source == "cli_command" else None,
         output="profile/model\tModel",
@@ -844,6 +1119,35 @@ async def test_model_discovery_user_profile(runtime, tmp_path, monkeypatch, aid,
     assert isolated["HOME"] == str(folder) and isolated["CODEX_HOME"] == str(folder / ".codex")
     assert isolated["XDG_CONFIG_HOME"] == str(folder / ".config")
     assert "XDG_DATA_HOME" not in isolated and "XDG_CACHE_HOME" not in isolated
+
+
+@pytest.mark.parametrize("link", [ACP, CLI, STREAM])
+@pytest.mark.parametrize("custom_workdir", [False, True])
+async def test_hosted_profile_and_workdir(runtime, tmp_path, user_profile, link, custom_workdir):
+    install(tmp_path)
+    host = runtime.hosting
+    workdir = ""
+    passthrough = ["GEMINI_API_KEY", "TEST_PASSTHROUGH"]
+    if custom_workdir:
+        folder = tmp_path / "custom-workdir"
+        folder.mkdir()
+        workdir = str(folder)
+        passthrough = []
+        user_profile.update(GEMINI_API_KEY=None, TEST_PASSTHROUGH=None)
+    config = AgentLinkInput(
+        **link, env_passthrough=passthrough, workdir=workdir, reply_model="r", graph_model="g"
+    )
+    await host.link("agy", config)
+    cwd = workdir or str(runtime.folder / "runtime" / "agy" / "im_reply")
+    scenario(tmp_path, profile=user_profile, cwd=cwd)
+    await host.start("agy", switch=True)
+    assert (await host.generate("agy", req())).model_used == "r"
+    if link == ACP:
+        new = next(call for call in calls(tmp_path) if call["method"] == "session/new")
+        assert new["params"]["cwd"] == cwd
+    if link == STREAM:
+        assert (await host.generate_for_role("graph", req())).model_used == "g"
+        assert [call["stream"] for call in calls(tmp_path)] == [True, False]
 
 
 def test_model_discovery_timeout_overrides(monkeypatch):
@@ -1443,8 +1747,9 @@ async def test_t40_t42_rotating_worker_does_not_interrupt_graph_child(runtime, t
     assert current != worker and child.returncode is None and not task.done()
     gone(worker)
     await host.stop("agy")
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(HostingError) as failure:
         await task
+    assert failure.value.status_code == 502 and failure.value.code == "AGENT_GENERATION_FAILED"
     gone(child.pid)
     gone(current)
     assert not transport.active_subprocesses

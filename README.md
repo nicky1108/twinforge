@@ -139,7 +139,7 @@ orchestration:
 - **钉钉机器人模式**。`mode: webhook` 在 `POST /api/webhooks/dingtalk` 校验机器人回调时间戳与签名，经 OpenAPI 发送文本。该模式无法主动查询本人已读状态，可见的真人介入信息取决于平台推送范围。
 - **飞书**。`POST /api/webhooks/feishu` 支持 v2、URL 验证、Verification Token 和[签名验证](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/receive-and-handle-callbacks)。配置 Encrypt Key 时填写 `signing_secret_ref`，否则保留默认 `null`。使用应用机器人 Open ID 匹配群 @。配置主人 Open ID 及读取权限后，通过历史发言和撤回事件复检，普通会话不假设有本人已读能力。发送走消息回复接口。可提供访问令牌，也可设置 `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET` 自动获取应用令牌。可选[官方 SDK 长连接](https://open.feishu.cn/document/server-side-sdk/python--sdk/handle-events)使用 `.venv/bin/pip install -e ".[feishu]"`，设置上述两个环境变量和 `mode: ws`。
 - **媒体**。可给 `media.voice_to_text` 和 `media.image_to_text` 分别配置受信任本机可执行文件的绝对路径。处理器接收一个临时文件路径，向标准输出写 UTF-8 转写或摘要。支持含媒体句柄的 dws 和飞书消息，默认超时 20 秒，未配置时保守跳过。仓库不捆绑 ASR 或视觉模型。
-- **本地 Agent**。在「Agent 底座」选择 ACP 或 CLI。探针依据版本、帮助输出与 ACP `initialize` 握手识别能力。CLI 的常驻模式需要支持双向 `stream-json`。每个本地底座执行任务时使用隔离的 HOME，按需指定透传的环境变量名。链接校验不代表模型有调用权限或额度。仅配置受信任的可执行文件与工作目录。
+- **本地 Agent**。在「Agent 底座」选择 ACP 或 CLI。常规能力探针使用隔离的 `HOME`，依据版本、帮助输出与 ACP `initialize` 握手识别能力。CLI 的常驻模式需要支持双向 `stream-json`。托管进程默认在工作区的独立目录运行，复用运行 TwinForge 的系统账号的登录配置。额外环境变量按 Agent 配置的白名单透传。仅配置受信任的可执行文件与工作目录。
 - **模板与扩展**。`opencode/hermes/dsh/codebuddy/qoder` 使用[声明式模板](backend/twinforge/agents/templates.yaml)，需针对本机版本验证参数与权限。注册表支持全局和工作区声明，同名工作区声明优先。`env_refs` 格式如 `{"API_KEY":"${MY_API_KEY}"}`。控制台生成配置与技能文件预览，保留凭据引用，不执行 MCP 服务、不修改宿主 CLI 全局配置。在线文档四类适配器为预留接口，当前不联网同步。
 
 ### 托管与连接器归属
@@ -149,6 +149,8 @@ orchestration:
 1. 在「Agent 底座」测试握手并链接，点击「启动」。如果已有运行中的 Agent，确认切换会先停止旧实例。新实例启动失败时，当前工作区暂停代回，可手动启动旧实例。
 2. 在「管理连接器」或「IM 连接器」分配归属。每个连接器只能绑定一个 Agent，同一 Agent 可以管理多个连接器。启动或切换 Agent 不会自动换绑。平台就绪状态与归属分别显示。
 3. 入站、静默到期和发送前检查路由。未绑定或归属 Agent 未启动时，查看「运行总览 → 决策记录」中的 `UNBOUND_CONNECTOR` 或 `BOUND_AGENT_NOT_RUNNING`。编辑、解除链接前请先停止 Agent。
+
+握手成功后，模型调用仍可能因认证、权限或额度问题失败。决策记录显示 `AGENT_FAILED` 时，可在「Agent 底座」卡片或 `GET /api/agents` 对应项的 `link_config.last_error` 查看脱敏原因。下一次生成成功后，运行期错误会清除。
 
 ### 选择与切换双模型
 

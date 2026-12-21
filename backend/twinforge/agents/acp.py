@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import signal
 import time
 from contextlib import suppress
@@ -11,9 +12,17 @@ from dataclasses import asdict, dataclass, field
 from twinforge.config import AgentSettings
 from twinforge.privacy import redact
 
-from .base import decode
+from .base import WorkerClosedError, decode
 
 PIPE = asyncio.subprocess.PIPE
+
+# A credential can span multiple words or cookie pairs. Keep only the
+# diagnostic prefix before the first credential, even after partial redaction.
+_DIAGNOSTIC_SECRET = re.compile(
+    r"""\[已脱敏\]|\b[\w-]{0,64}(?:authorization|cookie|token|api[_-]?key|password|secret)["']?\s*[:=]"""
+    r"|\b[a-z][\w+.-]{0,20}://[^\s/]*@",
+    re.IGNORECASE,
+)
 
 
 class ACPMethodUnsupported(RuntimeError):
@@ -131,6 +140,16 @@ def sanitize(text, env):
     return redact(text)
 
 
+def diagnostic_message(message, env):
+    """Keep a single redacted line without any appended JSON or traceback."""
+    if not isinstance(message, str):
+        return ""
+    text = sanitize(message, env)
+    if credential := _DIAGNOSTIC_SECRET.search(text):
+        text = text[: credential.start()] + "[已脱敏]"
+    return re.split(r'[\r\n{]|\[\s*["\[]', text, maxsplit=1)[0].strip()[:300]
+
+
 def _metadata(value, env):
     if isinstance(value, dict):
         return {
@@ -165,11 +184,14 @@ class ACPHandshakeResult:
 
 
 class ACPClient:
-    def __init__(self, argv, cwd, env, settings=None, *, name="", process_factory=None):
+    def __init__(
+        self, argv, cwd, env, settings=None, *, name="", process_factory=None, on_worker_failure=None
+    ):
         self.argv, self.cwd, self.env = argv, cwd, env
         self.settings = settings or AgentSettings()
         self.name = name
         self.factory = process_factory
+        self.on_worker_failure = on_worker_failure
         self.worker = None
         self.lock = asyncio.Lock()
         self.tail = bytearray()
@@ -276,12 +298,13 @@ class ACPClient:
             if frame.get("id", 1 if expected == 1 else None) != expected:
                 continue
             if "error" in frame:
-                if frame["error"].get("code") == -32601:
+                error = frame["error"]
+                if not isinstance(error, dict):
+                    raise RuntimeError("ACP 错误响应格式异常")
+                if error.get("code") == -32601:
                     raise ACPMethodUnsupported("ACP 不支持该方法")
-                raise RuntimeError(
-                    "ACP 请求失败 · "
-                    + sanitize(str(frame["error"].get("message", "协议错误")), self.env)[:300]
-                )
+                detail = diagnostic_message(error.get("message"), self.env)
+                raise RuntimeError("ACP 请求失败 · " + (detail or "协议错误"))
             if isinstance(frame.get("result"), dict):
                 return frame["result"]
             raise RuntimeError("ACP 响应格式错误")
@@ -362,6 +385,8 @@ class ACPClient:
     async def generate(self, request):
         model = request.effective_model(self.settings.model)
         async with self.lock:
+            if self.worker is None or self.worker.returncode is not None:
+                raise WorkerClosedError("ACP 托管进程已关闭")
             chunks = []
             prompting = False
             try:
@@ -377,11 +402,13 @@ class ACPClient:
                         },
                         chunks,
                     )
-            except (TimeoutError, asyncio.CancelledError):
+            except (TimeoutError, asyncio.CancelledError) as exc:
                 if prompting:
                     await finish(self._cancel())
                 else:
                     await self.close()
+                if isinstance(exc, TimeoutError) and self.worker is None and self.on_worker_failure:
+                    self.on_worker_failure(exc)
                 raise
             if response.get("stopReason", "end_turn") != "end_turn":
                 raise RuntimeError("ACP 轮次未正常结束")

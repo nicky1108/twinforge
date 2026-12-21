@@ -6,8 +6,8 @@ from collections import defaultdict
 from twinforge.config import AgentSettings
 
 from .acp import spawn, stop_process
-from .base import MockBackend, decode
-from .probe import BINARIES, TEMPLATES, CapabilityProbe, environment
+from .base import MockBackend, WorkerClosedError, decode
+from .probe import BINARIES, TEMPLATES, CapabilityProbe, discovery_environment
 
 
 def command(name, settings, stream=False):
@@ -81,6 +81,7 @@ class CLIBackend:
         env_passthrough=None,
         process_factory=None,
         on_rotate=None,
+        on_worker_failure=None,
     ):
         self.name = name
         self.settings = settings
@@ -94,6 +95,7 @@ class CLIBackend:
         )
         self.factory = process_factory
         self.on_rotate = on_rotate
+        self.on_worker_failure = on_worker_failure
         self.lock = asyncio.Lock()
         self.worker = None
         self.worker_model = ""
@@ -116,10 +118,11 @@ class CLIBackend:
         pos = -1 if self.name == "codex" else len(args)
         args[pos:pos] = self.command_args
         argv = [prompt if arg == "{prompt}" else arg for arg in args]
+        self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         proc = await spawn(
             argv,
             self.cwd,
-            environment(self.folder, self.env_names),
+            discovery_environment(self.env_names),
             stderr=asyncio.subprocess.DEVNULL,
             factory=self.factory,
         )
@@ -155,7 +158,7 @@ class CLIBackend:
         try:
             out, _ = await proc.communicate(None if arg else prompt.encode())
             if proc.returncode:
-                raise RuntimeError("调用失败")
+                raise RuntimeError(f"CLI 调用失败（退出码 {proc.returncode}）")
             if answer := decode(out):
                 return answer
             for line in reversed(out.splitlines()):
@@ -219,9 +222,20 @@ class CLIBackend:
             else:
                 await self._close_worker()
             raise
-        except Exception:
+        except Exception as exc:
             await self._close_worker()
+            if self.on_worker_failure:
+                self.on_worker_failure(exc)
             raise
+
+    def _check_hosted_worker(self):
+        if (
+            self.stream
+            and self.on_rotate
+            and not self.rotating
+            and (self.worker is None or self.worker.returncode is not None)
+        ):
+            raise WorkerClosedError("CLI 托管进程已关闭")
 
     async def generate(self, request):
         model = request.effective_model(self.settings.model)
@@ -229,10 +243,12 @@ class CLIBackend:
             async with self.lock:
                 # A queued request can straddle a controlled model rotation.
                 if model == self.settings.model:
+                    self._check_hosted_worker()
                     result = await self._generate_stream(request)
                     return result.record_model(request, self.name, "cli", self.worker_model)
 
-        # This child is independent of the main worker, including during rotate().
+        # Independent children may run across rotation, but not after worker failure.
+        self._check_hosted_worker()
         async with asyncio.timeout(self.settings.timeout_sec):
             result = await self.oneshot(request.prompt(), model)
         return result.record_model(request, self.name, "cli", model)

@@ -40,7 +40,7 @@ def _base_environment(passthrough):
 
 
 def discovery_environment(passthrough=()):
-    """Let read-only model queries see the user's existing agent profiles."""
+    """Share the user's allowlisted profile between model queries and hosted agents."""
     profiles = {
         "HOME",
         "XDG_CONFIG_HOME",

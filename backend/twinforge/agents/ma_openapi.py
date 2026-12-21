@@ -391,6 +391,7 @@ class MAOpenAPIClient(_Transport):
         self._locks = defaultdict(asyncio.Lock)
         self._active_turns = set()
         self._tasks = set()
+        self._interrupted_submissions = {}
         self._closed = False
 
     async def _exchange(self, method, path, headers, params, body):
@@ -403,7 +404,9 @@ class MAOpenAPIClient(_Transport):
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
-            await finish(self._cancel_submission(task, path))
+            # Finish this POST in the owning turn's cleanup, after the turn
+            # timeout is reported. A failed cancellation must remain visible.
+            self._interrupted_submissions[asyncio.current_task()] = (task, path)
             raise
 
     async def _cancel_submission(self, task, path):
@@ -666,14 +669,17 @@ class MAOpenAPIClient(_Transport):
                     if not answer.reason_code:
                         self._active_turns.discard(active)
                     return answer.record_model(request, MA_ID, "ma_openapi", request.model_override)
-            except MAOpenAPIError as exc:
+            except (MAOpenAPIError, TimeoutError) as exc:
                 if self.on_error:
-                    self.on_error(str(exc))
+                    reason = "Agent 生成超时" if isinstance(exc, TimeoutError) else str(exc)
+                    self.on_error(f"{type(exc).__name__} · {reason}")
                 raise
             finally:
                 if not active or active in self._active_turns:
                     self._sessions.pop(key, None)
-                if active and active in self._active_turns:
+                if pending := self._interrupted_submissions.pop(asyncio.current_task(), None):
+                    await finish(self._cancel_submission(*pending))
+                elif active and active in self._active_turns:
                     await finish(self._end_turn(turn))
 
     async def generate(self, request):

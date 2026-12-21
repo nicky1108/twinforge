@@ -1,8 +1,23 @@
+import asyncio
+import socket
+
 import pytest
 from fastapi.testclient import TestClient
 from twinforge.api import create_app
 from twinforge.config import Settings
 from twinforge.runtime import Runtime
+
+
+def pytest_configure():
+    # Some network-isolated runners block even asyncio's socketpair wakeup.
+    try:
+        reader, writer = socket.socketpair()
+        with reader, writer:
+            writer.send(b"\0")
+    except PermissionError:
+        import uvloop
+
+        asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 
 
 @pytest.fixture(autouse=True)

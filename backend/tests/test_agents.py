@@ -81,7 +81,7 @@ async def test_oneshot_e2e(tmp_path, name, binary, monkeypatch):
         binary,
         r"""
 assert 'TEST_SECRET' not in os.environ
-assert os.getcwd()==os.environ['HOME']
+assert os.getcwd()==os.path.join(os.environ['HOME'], 'runtime')
 assert 'untrusted_im_payload' in sys.stdin.read()
 answer=json.dumps({'action':'reply','reply_text':'ok'})
 if "exec" in sys.argv:
