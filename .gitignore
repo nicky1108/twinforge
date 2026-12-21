@@ -1,0 +1,14 @@
+.venv/
+.local-test/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+node_modules/
+*.tsbuildinfo
+*.db*
+.env*
+.twinforge/
+.DS_Store

@@ -1,0 +1,25 @@
+opencode:
+  binary: opencode
+  command: [run, --format, json]
+  model: --model
+  effort: --variant
+hermes:
+  binary: hermes
+  command: [chat, -q, "{prompt}"]
+  model: --model
+  effort: --reasoning-effort
+dsh:
+  binary: dsh
+  command: [-p, "{prompt}"]
+  model: --model
+  effort: --effort
+codebuddy:
+  binary: codebuddy
+  command: [-p, --output-format, json]
+  model: --model
+  effort: --effort
+qoder:
+  binary: qoder
+  command: [-p, "{prompt}"]
+  model: --model
+  effort: --effort

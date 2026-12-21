@@ -1,0 +1,285 @@
+import asyncio
+import json
+import re
+from abc import ABC, abstractmethod
+from collections import deque
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
+from typing import Literal
+from zoneinfo import ZoneInfo
+
+from pydantic import BaseModel, Field, computed_field
+
+from twinforge.config import Policy, digest
+from twinforge.storage import now_ms
+
+BADGE = "[AI分身代回]"
+
+
+class TrustZone(StrEnum):
+    OWNER_SELF = "owner_self"
+    INTERNAL_DM = "internal_dm"
+    INTERNAL_GROUP = "internal_group"
+    EXTERNAL = "external"
+
+
+class ContentBlock(BaseModel):
+    kind: Literal["text", "quote", "forward", "voice", "image", "unsupported"] = "text"
+    text: str = ""
+    media_ref: str | None = None
+    quoted_message_id: str | None = None
+    forward_items: list[dict] = []
+    raw_type: str | None = None
+
+
+class EventEnvelope(BaseModel):
+    schema_version: str = "1.0"
+    connector_id: str
+    workspace_id: str = "default"
+    platform: Literal["dingtalk", "feishu", "simulator", "custom"]
+    event_kind: Literal["message_received", "message_recalled", "read_receipt", "card_action"] = (
+        "message_received"
+    )
+    event_id: str = Field(min_length=1)
+    conversation_id: str = Field(min_length=1)
+    conversation_type: Literal["dm", "group"] = "dm"
+    message_id: str = Field(min_length=1)
+    sender_id: str = Field(min_length=1)
+    sender_display_name: str = ""
+    is_from_owner: bool = False
+    is_mention_owner: bool = False
+    is_mention_all: bool = False
+    is_bot: bool = False
+    is_read: bool = False
+    trust_zone: TrustZone = TrustZone.EXTERNAL
+    blocks: list[ContentBlock] = []
+    occurred_at_ms: int = Field(default_factory=now_ms, ge=0, lt=2**63)
+
+    @computed_field
+    @property
+    def trace_id(self) -> str:
+        return digest("trace", self.connector_id, self.conversation_id, self.message_id, self.event_id)
+
+    @property
+    def text(self):
+        return "\n".join(block.text for block in self.blocks if block.text).strip()
+
+
+class ConnectorCapabilities(BaseModel):
+    personal_identity: bool = False
+    bot_identity: bool = True
+    supports_read_status: bool = False
+    supports_unread_safe_history: bool = False
+    supports_quote_reply: bool = True
+    supports_recall_event: bool = True
+    supports_interactive_card: bool = False
+    supports_media_download: bool = False
+
+
+class OutboundMessage(BaseModel):
+    event: EventEnvelope
+    text: str
+    idempotency_key: str
+
+
+class DeliveryReceipt(BaseModel):
+    status: Literal["SENT", "FAILED", "DELIVERY_UNKNOWN"]
+
+
+def _epoch_ms(value) -> int | None:
+    if isinstance(value, str) and len(value) <= 19 and value.isdecimal():
+        value = int(value)
+    if type(value) is int and 0 <= value < 2**63:
+        return value * 1000 if value < 10**11 else value
+    return None
+
+
+def timestamp(value, *fallbacks) -> int:
+    """Use the first valid event time. Unzoned dws history uses Shanghai time."""
+    for candidate in (value, *fallbacks):
+        if isinstance(candidate, str):
+            candidate = candidate.strip()
+        if (ms := _epoch_ms(candidate)) is not None:
+            return ms
+        if not isinstance(candidate, str) or not candidate:
+            continue
+        try:
+            dt = datetime.fromisoformat(candidate)
+        except (ValueError, OverflowError):
+            continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+        ms = (dt - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(milliseconds=1)
+        if ms >= 0:
+            return ms
+    return now_ms()
+
+
+def fresh(value):
+    # Signed webhooks must never inherit the event parser's fallback to the current time.
+    ms = _epoch_ms(value)
+    return ms is not None and abs(now_ms() - ms) < 300_000
+
+
+def filter_reason(e: EventEnvelope, policy: Policy, hash_id):
+    if BADGE in e.text:
+        return "SELF_LOOP"
+    if e.is_bot or any(re.search(r, e.sender_display_name) for r in policy.official_account_regex):
+        return "OFFICIAL_ACCOUNT"
+    for kind, value in (("sender", e.sender_id), ("conversation", e.conversation_id)):
+        h = hash_id(value)
+        allowed = getattr(policy, f"allowed_{kind}_hashes")
+        if h in getattr(policy, f"blocked_{kind}_hashes") or (allowed and h not in allowed):
+            return f"BLOCKED_{kind.upper()}"
+    if not policy.work_hours.active():
+        return "WORK_HOURS_OFF"
+    if e.is_mention_all or (e.conversation_type == "group" and not e.is_mention_owner):
+        return "NOT_DIRECTED"
+    if (
+        e.event_kind != "message_received"
+        or (not e.text and not any(b.media_ref for b in e.blocks))
+        or any(b.kind == "unsupported" for b in e.blocks)
+    ):
+        return "UNSUPPORTED_TYPE"
+
+
+class IMConnector(ABC):
+    read_status_delay_ms = 0
+
+    def __init__(self, workspace_id="default", config=None):
+        self.workspace_id = workspace_id
+        self.init(config)
+        self.signals = deque(maxlen=1024)
+        self.tasks = set()
+        self.connected = False
+
+    def init(self, config, secrets=None):
+        self.config = config
+
+    def capabilities(self):
+        return ConnectorCapabilities()
+
+    def health_check(self):
+        return self.connected
+
+    def subscribe(self, on_event):
+        self.on_event = on_event
+
+    def observe(self, e):
+        if e.is_from_owner or e.event_kind in ("read_receipt", "message_recalled") or e.is_read:
+            self.signals.append(
+                (
+                    e.conversation_id,
+                    e.message_id,
+                    e.occurred_at_ms,
+                    "RECALLED"
+                    if e.event_kind == "message_recalled"
+                    else "READ_STATUS_TRUE"
+                    if e.is_read or e.event_kind == "read_receipt"
+                    else "OWNER_REPLIED",
+                )
+            )
+
+    async def fetch_history(self, conv_id, limit=15, *, mark_as_read=False):
+        if mark_as_read:
+            raise ValueError("禁止标记已读")
+        return []
+
+    async def check_read_state(self, conv_id, message_ids):
+        return any(
+            c == conv_id and mid in message_ids and reason == "READ_STATUS_TRUE"
+            for c, mid, _, reason in self.signals
+        )
+
+    async def history_for(self, events):
+        return await self.fetch_history(events[0].conversation_id, mark_as_read=False)
+
+    async def takeover(self, events):
+        conv = events[0].conversation_id
+        ids = {e.message_id for e in events}
+        first = min(e.occurred_at_ms for e in events)
+        history = await self.history_for(events)
+        for item in history:
+            if item.is_from_owner and item.occurred_at_ms >= first and BADGE not in item.text:
+                return "OWNER_REPLIED"
+            if item.message_id in ids:
+                if item.is_read:
+                    return "READ_STATUS_TRUE"
+                if item.event_kind == "message_recalled":
+                    return "RECALLED"
+        if self.capabilities().supports_read_status:
+            latest = max(e.occurred_at_ms for e in events)
+            ready = not self.read_status_delay_ms or now_ms() - latest >= self.read_status_delay_ms
+            if ready and await self.check_read_state(conv, ids):
+                return "READ_STATUS_TRUE"
+        for chat, mid, ts, reason in reversed(self.signals):
+            if chat == conv and (
+                (reason == "OWNER_REPLIED" and ts >= first)
+                or (reason != "OWNER_REPLIED" and mid in ids)
+            ):
+                return reason
+
+    async def download_media(self, event, block, directory):
+        raise NotImplementedError("当前连接器未启用媒体下载")
+
+    @abstractmethod
+    async def send_reply(self, message: OutboundMessage) -> DeliveryReceipt: ...
+
+    def watch(self, cmd, parser, env=None):
+        async def consume():
+            delay = 1
+            while True:
+                proc = None
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.DEVNULL,
+                        env=env,
+                        limit=2**20,
+                    )
+                    self.connected = True
+                    async for line in proc.stdout:
+                        try:
+                            event = parser(json.loads(line))
+                            if isinstance(event, EventEnvelope):
+                                await self.on_event(event)
+                                delay = 1
+                        except (ValueError, KeyError, TypeError, AttributeError):
+                            continue
+                except (OSError, ValueError):
+                    self.connected = False
+                finally:
+                    self.connected = False
+                    if proc and proc.returncode is None:
+                        proc.terminate()
+                        try:
+                            await asyncio.wait_for(proc.wait(), 3)
+                        except TimeoutError:
+                            proc.kill()
+                            await proc.wait()
+                await asyncio.sleep(delay)
+                delay = min(60, delay * 2)
+
+        self.tasks.add(asyncio.create_task(consume()))
+
+    async def shutdown(self):
+        for task in self.tasks:
+            task.cancel()
+        await asyncio.gather(*self.tasks, return_exceptions=True)
+
+
+class ConnectorRegistry:
+    def __init__(self):
+        self.items = {}
+
+    def register(self, name, connector: IMConnector):
+        if name in self.items:
+            raise ValueError("连接器已存在")
+        self.items[name] = connector
+
+    def get(self, name):
+        return self.items[name]
+
+    async def shutdown(self):
+        await asyncio.gather(*(c.shutdown() for c in self.items.values()))

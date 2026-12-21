@@ -1,0 +1,185 @@
+import json
+import os
+import sqlite3
+import time
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+
+from twinforge.config import atomic_write, digest
+
+
+def now_ms():
+    return time.time_ns() // 1_000_000
+
+
+class Database:
+    """Short transactions, one connection per reader/writer (including worker threads)."""
+
+    def __init__(self, path: Path, schema: str):
+        self.path = path
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.touch(mode=0o600, exist_ok=True)
+        path.chmod(0o600)
+        with self.connect() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript(schema)
+
+    @contextmanager
+    def connect(self, *, write=False):
+        db = sqlite3.connect(self.path, timeout=10)
+        db.row_factory = sqlite3.Row
+        try:
+            with db:
+                db.execute("PRAGMA foreign_keys=ON")
+                if write:
+                    db.execute("BEGIN IMMEDIATE")
+                yield db
+        finally:
+            db.close()
+
+    def rows(self, query, params=()):
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(query, params)]
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS events (
+ id INTEGER PRIMARY KEY, trace_id TEXT UNIQUE NOT NULL, event_hash TEXT NOT NULL,
+ dedup_hash TEXT UNIQUE NOT NULL, workspace_id TEXT, connector_id TEXT,
+ conv_hash TEXT NOT NULL, msg_hash TEXT NOT NULL, sender_hash TEXT NOT NULL,
+ conv_type TEXT, trust_zone TEXT, event_kind TEXT, msg_kind TEXT,
+ preview_text TEXT, occurred_at_ms INTEGER, created_at_ms INTEGER,
+ UNIQUE(connector_id,event_hash)
+);
+CREATE INDEX IF NOT EXISTS events_time ON events(created_at_ms DESC);
+CREATE TABLE IF NOT EXISTS decisions (
+ id INTEGER PRIMARY KEY, trace_id TEXT NOT NULL REFERENCES events(trace_id),
+ batch_id TEXT, stage TEXT, outcome TEXT, reason_code TEXT, created_at_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS decisions_trace ON decisions(trace_id,id DESC);
+CREATE TABLE IF NOT EXISTS outbound (
+ id INTEGER PRIMARY KEY, trace_id TEXT NOT NULL REFERENCES events(trace_id),
+ batch_id TEXT UNIQUE NOT NULL, idempotency_key TEXT UNIQUE NOT NULL,
+ agent_profile TEXT, model_used TEXT, delivery_status TEXT, reply_preview TEXT,
+ citations_json TEXT, latency_ms INTEGER, created_at_ms INTEGER
+);
+CREATE TABLE IF NOT EXISTS feedback (
+ id INTEGER PRIMARY KEY, outbound_id INTEGER NOT NULL UNIQUE REFERENCES outbound(id),
+ trace_id TEXT NOT NULL REFERENCES events(trace_id), rating TEXT, created_at_ms INTEGER
+);
+"""
+
+
+class Audit(Database):
+    def __init__(self, folder: Path, salt: str, publish=lambda event: None):
+        super().__init__(folder / "audit.db", SCHEMA)
+        self.salt = salt
+        self.publish = publish
+        self.folder = folder
+
+    def hash(self, value):
+        return digest(self.salt, value)
+
+    def _emit(self, table, record):
+        data = {"type": table, **record}
+        self.publish(data)
+        path = self.folder / datetime.now().strftime("audit-%Y%m%d-%H.jsonl")
+        try:
+            with os.fdopen(os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600), "a") as f:
+                f.write(json.dumps(data, ensure_ascii=False) + "\n")
+            atomic_write(self.folder / "dashboard-snapshot.json", json.dumps(self.counts()))
+        except OSError:
+            self.publish({"type": "backup_failed"})
+
+    def _add(self, table, **fields):
+        fields["created_at_ms"] = now_ms()
+        with self.connect(write=True) as db:
+            row = db.execute(
+                f"INSERT INTO {table} ({','.join(fields)}) VALUES ({','.join('?' for _ in fields)}) ON CONFLICT DO NOTHING RETURNING *",
+                tuple(fields.values()),
+            ).fetchone()
+        if row:
+            if table != "outbound":  # Publish once, after the transport returns.
+                self._emit(table, dict(row))
+            return row["id"]
+
+    def inbound(self, e):
+        # Audit records contain length metadata only. Even arbitrary IDs embedded in text stay in memory.
+        return self._add(
+            "events",
+            trace_id=e.trace_id,
+            event_hash=self.hash(e.event_id),
+            dedup_hash=self.hash(digest(e.connector_id, e.conversation_id, e.event_kind, e.message_id)),
+            workspace_id=e.workspace_id,
+            connector_id=e.connector_id,
+            conv_hash=self.hash(e.conversation_id),
+            msg_hash=self.hash(e.message_id),
+            sender_hash=self.hash(e.sender_id),
+            conv_type=e.conversation_type,
+            trust_zone=e.trust_zone,
+            event_kind=e.event_kind,
+            msg_kind=e.blocks[0].kind if e.blocks else "signal",
+            preview_text=f"{len(e.text)} 字",
+            occurred_at_ms=e.occurred_at_ms,
+        )
+
+    def decision(self, e, stage, outcome, reason, batch=None):
+        self._add(
+            "decisions",
+            trace_id=e.trace_id,
+            batch_id=batch,
+            stage=stage,
+            outcome=outcome,
+            reason_code=reason,
+        )
+
+    def reserve(self, event, batch, key, response):
+        return self._add(
+            "outbound",
+            trace_id=event.trace_id,
+            batch_id=batch,
+            idempotency_key=key,
+            agent_profile=response.backend,
+            model_used=response.model_used,
+            delivery_status="DELIVERY_UNKNOWN",
+            reply_preview=f"{len(response.reply_text)} 字",
+            latency_ms=response.latency_ms,
+            citations_json=json.dumps([self.hash(c) for c in response.citations]),
+        )
+
+    def finish(self, key, status):
+        with self.connect(write=True) as db:
+            row = db.execute(
+                "UPDATE outbound SET delivery_status=? WHERE idempotency_key=? RETURNING *",
+                (status, key),
+            ).fetchone()
+        self._emit("outbound", dict(row))
+
+    def rate(self, outbound_id, rating):
+        with self.connect(write=True) as db:
+            row = db.execute(
+                """INSERT INTO feedback(outbound_id,trace_id,rating,created_at_ms)
+              SELECT id,trace_id,?,? FROM outbound WHERE id=? AND delivery_status='SENT'
+              ON CONFLICT(outbound_id) DO UPDATE SET rating=excluded.rating,created_at_ms=excluded.created_at_ms RETURNING *""",
+                (rating, now_ms(), outbound_id),
+            ).fetchone()
+        if not row:
+            raise ValueError("未找到已投递的回复")
+        self._emit("feedback", dict(row))
+        return dict(row)
+
+    def counts(self):
+        return self.rows("""SELECT
+          (SELECT count(*) FROM events) events,
+          (SELECT count(*) FROM decisions) decisions,
+          (SELECT count(*) FROM outbound WHERE delivery_status='SENT') sent,
+          (SELECT count(*) FROM decisions WHERE outcome LIKE 'ABORTED%') aborted,
+          (SELECT count(*) FROM decisions WHERE outcome='SKIPPED') skipped,
+          (SELECT count(*) FROM feedback) feedback""")[0]
+
+    def recent(self, limit=100):
+        return {
+            key: self.rows(f"SELECT * FROM {key} ORDER BY id DESC LIMIT ?", (limit,))
+            for key in ("events", "decisions", "outbound", "feedback")
+        }
