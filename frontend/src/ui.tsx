@@ -7,6 +7,16 @@ export function url(path: string) {
   if (workspace()) u.searchParams.set("workspace", workspace());
   return u;
 }
+export class ApiError extends Error {
+  code: string;
+  constructor(
+    public status: number,
+    public payload: Record<string, unknown>,
+  ) {
+    super(String(payload.detail || payload.message || "请求失败"));
+    this.code = String(payload.code || "");
+  }
+}
 export async function api<T = unknown>(
   path: string,
   method = "GET",
@@ -18,7 +28,7 @@ export async function api<T = unknown>(
     body: JSON.stringify(data),
   });
   const body = await res.json();
-  if (!res.ok) throw Error(body.detail || "请求失败");
+  if (!res.ok) throw new ApiError(res.status, body);
   return body;
 }
 export function useData<T>(path: string, rev = 0) {
@@ -40,6 +50,9 @@ export function useData<T>(path: string, rev = 0) {
 }
 export type RevProps = { rev: number };
 export type Health = {
+  twin_id: string;
+  active_agent: ActiveAgentSummary | null;
+  managed_connectors: ConnectorBinding[];
   workspace_id: string;
   display_name: string;
   pending: number;
@@ -49,6 +62,7 @@ export type Health = {
   vault_path: string;
 };
 export type Connector = {
+  binding: ConnectorBinding;
   id: string;
   available: boolean;
   config: Record<string, string | boolean | number>;
@@ -59,6 +73,7 @@ export const names: Record<string, string> = {
   dingtalk: "钉钉",
   feishu: "飞书",
   mock: "Mock",
+  "qwenwork-ma": "千问办公 MA",
   agy: "agy",
   "claude-code": "Claude Code",
   codex: "Codex",
@@ -71,7 +86,10 @@ export const names: Record<string, string> = {
 export const clock = (ms: number) =>
   new Date(ms).toLocaleTimeString("zh-CN", { hour12: false });
 export const query = (s: string) => encodeURIComponent(s);
-export const targets = Object.keys(names).slice(4);
+export const targets = Object.keys(names).filter(
+  (key) =>
+    !["mock", "simulator", "dingtalk", "feishu", "qwenwork-ma"].includes(key),
+);
 export function notify(message: unknown) {
   window.dispatchEvent(
     new CustomEvent("notice", {
@@ -230,4 +248,272 @@ export function Tabs({
       ))}
     </div>
   );
+}
+
+export type Protocol = "mock" | "cli" | "acp" | "ma_openapi";
+export type CLIMode = "oneshot_exec" | "stream_json_daemon";
+type Lifecycle =
+  "uninstalled" | "detected" | "linked_stopped" | "running" | "error";
+type RuntimeInfo = {
+  hosted_mode: "subprocess" | "logical" | "in_process";
+  pid: number | null;
+  started_at_ms: number;
+  uptime_sec: number;
+};
+export type ActiveAgentSummary = RuntimeInfo & {
+  id: string;
+  display_name: string;
+  status: "running";
+  protocol: Protocol;
+  cli_mode: CLIMode | null;
+  bound_connectors: string[];
+  token_configured: boolean | null;
+};
+export type ConnectorBinding = {
+  connector_id: string;
+  agent_id: string | null;
+  agent_name: string | null;
+  agent_status: Lifecycle | null;
+  agent_protocol: Protocol | null;
+  bound_at_ms: number | null;
+  routable: boolean;
+  route_block_reason: "UNBOUND_CONNECTOR" | "BOUND_AGENT_NOT_RUNNING" | null;
+};
+type RemoteAgent = {
+  id: string;
+  name: string;
+  version: number;
+  model_mode?: string;
+  archived_at?: string;
+};
+export type HandshakeResult = {
+  protocol: Protocol;
+  latency_ms: number;
+  version: string;
+  token_configured?: boolean;
+  handshake: {
+    protocol_version?: number;
+    agent_info?: { name?: string };
+    access_checked?: boolean;
+    remote_agent?: RemoteAgent;
+    available_agents?: RemoteAgent[];
+  };
+};
+export type AgentItem = {
+  id: string;
+  display_name: string;
+  binary: string;
+  version: string;
+  path: string | null;
+  reason: string;
+  status: Lifecycle;
+  linked: boolean;
+  supported_protocols: Protocol[];
+  recommended_protocol: Protocol | null;
+  supported_cli_modes: CLIMode[];
+  recommended_cli_mode: CLIMode | null;
+  env_passthrough_defaults: string[];
+  bound_connectors: string[];
+  token_configured: boolean | null;
+  ma_info: {
+    default_base_url?: string;
+    default_token_env_var?: string;
+    remote_agent?: RemoteAgent;
+    last_action_required?: { summary: string; at_ms: number };
+  };
+  runtime: RuntimeInfo | null;
+  link_config: {
+    protocol: Protocol;
+    cli_mode: CLIMode | null;
+    binary_path: string;
+    command_args: string[];
+    model: string;
+    reasoning_effort: string;
+    workdir: string;
+    env_passthrough: string[];
+    base_url: string;
+    workspace_id: string;
+    remote_agent_id: string;
+    token_env_var: string;
+    token_configured: boolean | null;
+    max_turns: number;
+    timeout_sec: number;
+    last_error: string;
+  } | null;
+};
+export type AgentList = {
+  items: AgentItem[];
+  active_agent: ActiveAgentSummary | null;
+};
+export const statusLabels: Record<Lifecycle, string> = {
+  running: "运行中",
+  linked_stopped: "已链接 · 已停止",
+  error: "异常",
+  detected: "已识别 · 未链接",
+  uninstalled: "未识别",
+};
+export function protocolLabel(protocol: Protocol, mode?: CLIMode | null) {
+  if (protocol === "cli" && mode)
+    return mode === "oneshot_exec" ? "CLI · 单次" : "CLI · 常驻";
+  return { acp: "ACP", cli: "CLI", ma_openapi: "MA OpenAPI", mock: "Mock" }[
+    protocol
+  ];
+}
+export function ProtocolTag({
+  protocol,
+  mode,
+  selected,
+}: {
+  protocol: Protocol;
+  mode?: CLIMode | null;
+  selected?: boolean;
+}) {
+  return (
+    <Tag
+      color={
+        { acp: "purple", cli: "blue", ma_openapi: "teal", mock: "" }[protocol]
+      }
+    >
+      {selected && <Check size={13} />}
+      {protocolLabel(protocol, mode)}
+    </Tag>
+  );
+}
+export function TokenStatus({ configured }: { configured?: boolean | null }) {
+  return (
+    <Tag color={configured ? "green" : "amber"}>
+      Token {configured == null ? "待验证" : configured ? "已配置" : "未配置"}
+    </Tag>
+  );
+}
+export function RunningAgent({ agent }: { agent: ActiveAgentSummary }) {
+  const [now, tick] = useState(Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => tick(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const seconds = Math.max(0, Math.floor((now - agent.started_at_ms) / 1000));
+  const uptime = [
+    Math.floor(seconds / 3600),
+    Math.floor(seconds / 60) % 60,
+    seconds % 60,
+  ]
+    .map((n) => String(n).padStart(2, "0"))
+    .join(":");
+  return (
+    <div className="host-summary">
+      <div className="row wrap">
+        <span className="dot" />
+        <b>{agent.display_name}</b>
+        <ProtocolTag protocol={agent.protocol} mode={agent.cli_mode} />
+        {agent.protocol === "ma_openapi" && (
+          <TokenStatus configured={agent.token_configured} />
+        )}
+      </div>
+      <small>
+        {agent.pid
+          ? "PID " + agent.pid
+          : agent.protocol === "ma_openapi"
+            ? "逻辑托管 · 云端会话"
+            : agent.protocol === "mock"
+              ? "进程内托管"
+              : "逻辑托管 · 单次执行"}{" "}
+        · 运行 {uptime}
+      </small>
+    </div>
+  );
+}
+
+export function ConfirmModal({
+  title,
+  children,
+  confirm,
+  busy,
+  onClose,
+  onConfirm,
+}: {
+  title: string;
+  children: ReactNode;
+  confirm: string;
+  busy: boolean;
+  onClose: () => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <Modal
+      title={title}
+      onClose={() => {
+        if (!busy) onClose();
+      }}
+    >
+      <div className="form host-confirm">
+        <div>{children}</div>
+        <div className="row wrap">
+          <button disabled={busy} onClick={onClose}>
+            取消
+          </button>
+          <button disabled={busy} className="primary" onClick={onConfirm}>
+            {busy ? "处理中…" : confirm}
+          </button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+// Shared by the connector editor and the quick management dialog.
+export function useBindingEditor(refresh: () => void) {
+  const [busy, setBusy] = useState(false);
+  const [conflict, setConflict] = useState<{
+    cid: string;
+    aid: string;
+    current: string;
+  }>();
+  async function save(
+    cid: string,
+    aid: string,
+    reassign = false,
+    fromAgent?: string,
+  ) {
+    setBusy(true);
+    try {
+      const path = "connectors/" + cid + "/binding";
+      if (aid) await api(path, "PUT", { agent_id: aid, reassign });
+      else
+        await api(
+          fromAgent ? "agents/" + fromAgent + "/connectors/" + cid : path,
+          "DELETE",
+        );
+      setConflict(undefined);
+      refresh();
+      notify(names[cid] + (aid ? " 已分配给 " + names[aid] : " 已解绑"));
+    } catch (e) {
+      if (aid && e instanceof ApiError && e.code === "CONNECTOR_ALREADY_BOUND")
+        setConflict({
+          cid,
+          aid,
+          current: String(e.payload.current_agent_name),
+        });
+      else {
+        notify(e);
+        refresh();
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+  const modal = conflict && (
+    <ConfirmModal
+      title="确认换绑连接器"
+      confirm="确认换绑"
+      busy={busy}
+      onClose={() => setConflict(undefined)}
+      onConfirm={() => save(conflict.cid, conflict.aid, true)}
+    >
+      <b>{names[conflict.cid]}</b> 当前由 <b>{conflict.current}</b>{" "}
+      独占管理。确认换绑至 <b>{names[conflict.aid]}</b> 吗？新消息将交由新的
+      Agent 处理。如果它尚未启动，代回将暂停。
+    </ConfirmModal>
+  );
+  return { busy, save, modal };
 }

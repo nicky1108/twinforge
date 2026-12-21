@@ -281,5 +281,22 @@ class ConnectorRegistry:
     def get(self, name):
         return self.items[name]
 
+    def describe(self, routes, simulator_window_sec):
+        """Keep platform availability separate from hosted Agent routability."""
+        items = []
+        for route in routes:
+            name = route["connector_id"]
+            conn = self.get(name)
+            items.append(
+                {
+                    "id": name,
+                    "available": route["available"],
+                    "capabilities": conn.capabilities(),
+                    "config": conn.config or {"silence_sec": simulator_window_sec, "enabled": True},
+                    "binding": {k: v for k, v in route.items() if k != "available"},
+                }
+            )
+        return items
+
     async def shutdown(self):
         await asyncio.gather(*(c.shutdown() for c in self.items.values()))

@@ -8,16 +8,16 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, 
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from twinforge.config import AgentName, Config, Routing, Settings, Slug, Workspace
+from twinforge.config import AgentLinkInput, AgentName, Config, Routing, Settings, Slug, Workspace
 from twinforge.connectors import TrustZone
 from twinforge.knowledge import ONLINE, KnowledgeSource
 from twinforge.knowledge import Scope as Disclosure
 from twinforge.registry import Entry, ProjectionCompiler, Scope
 from twinforge.runtime import Runtime
-from twinforge.storage import now_ms
+from twinforge.storage import HostingError, now_ms
 
 
 class WorkspaceInput(Config):
@@ -36,6 +36,27 @@ class Simulation(Config):
     mention: bool = True
     is_read: bool = False
     silence_sec: float | None = Field(None, ge=2, le=10)
+
+
+class StartRequest(Config):
+    switch: bool = False
+
+
+class BindingInput(Config):
+    agent_id: str
+    reassign: bool = False
+
+
+class ConnectorBatch(Config):
+    connector_id: str | None = None
+    connector_ids: list[str] | None = None
+    reassign: bool = False
+
+    @model_validator(mode="after")
+    def one_selection(self):
+        if (self.connector_id is None) == (self.connector_ids is None) or self.connector_ids == []:
+            raise ValueError("请选择一个或多个连接器")
+        return self
 
 
 class Toggle(Config):
@@ -97,6 +118,10 @@ def create_app(home: Path | None = None):
     async def validation(request, exc):
         return JSONResponse({"detail": "参数格式不正确，请检查输入及凭据引用"}, 422)
 
+    @app.exception_handler(HostingError)
+    async def hosting_error(request, exc):
+        return JSONResponse(exc.payload, exc.status_code)
+
     @app.exception_handler(ValueError)
     async def invalid(request, exc):
         return JSONResponse({"detail": str(exc)[:100]}, 400)
@@ -108,7 +133,7 @@ def create_app(home: Path | None = None):
     def select(workspace: str | None = None):
         runtime = runtimes.get(workspace or settings.config.default_workspace)
         if not runtime:
-            raise HTTPException(404, "未知工作区")
+            raise HostingError(404, "UNKNOWN_WORKSPACE", "未知工作区", resource_id=workspace)
         return runtime
 
     Local = Annotated[Runtime, Depends(select)]
@@ -177,15 +202,32 @@ def create_app(home: Path | None = None):
 
     @app.get("/api/connectors")
     async def connectors(r: Local):
-        return [
-            {
-                "id": name,
-                "available": conn.health_check(),
-                "capabilities": conn.capabilities(),
-                "config": conn.config or {"silence_sec": r.ws.simulator_window_sec, "enabled": True},
-            }
-            for name, conn in r.connectors.items.items()
-        ]
+        return r.connectors.describe(r.hosting.managed_connectors(), r.ws.simulator_window_sec)
+
+    @app.get("/api/connectors/{connector_id}/binding")
+    async def binding(connector_id: str, r: Local):
+        return r.hosting.resolve_route(connector_id)
+
+    @app.put("/api/connectors/{connector_id}/binding")
+    async def bind(connector_id: str, body: BindingInput, r: Local):
+        old = await r.hosting.update_bindings([connector_id], body.agent_id, reassign=body.reassign)
+        return {
+            "ok": True,
+            "twin_id": r.ws.workspace_id,
+            "changed": old[connector_id] != body.agent_id,
+            "previous_agent_id": old[connector_id],
+            "binding": r.hosting.resolve_route(connector_id),
+        }
+
+    @app.delete("/api/connectors/{connector_id}/binding")
+    async def unbind(connector_id: str, r: Local):
+        old = await r.hosting.update_bindings([connector_id], remove=True)
+        return {
+            "ok": True,
+            "twin_id": r.ws.workspace_id,
+            "connector_id": connector_id,
+            "previous_agent_id": old[connector_id],
+        }
 
     @app.post("/api/webhooks/{platform}")
     async def webhook(platform: Literal["dingtalk", "feishu"], request: Request, r: Local):
@@ -239,7 +281,7 @@ def create_app(home: Path | None = None):
 
     @app.post("/api/agents/probe")
     async def probe(r: Local):
-        await r.router.probe.run()
+        await r.hosting.refresh()
         return r.agents()
 
     @app.put("/api/agents")
@@ -250,8 +292,65 @@ def create_app(home: Path | None = None):
             raise HTTPException(409, "请待当前会话处理完毕后切换")
         r.ws.agents = body
         settings.save(r.ws)
+        r.hosting_store.sync_profiles(body.profiles)
         await r.router.configure(body)
         return r.agents()
+
+    @app.post("/api/agents/{agent_id}/verify")
+    async def verify(agent_id: str, body: AgentLinkInput, r: Local):
+        return await r.hosting.verify(agent_id, body)
+
+    @app.post("/api/agents/{agent_id}/link")
+    @app.put("/api/agents/{agent_id}/link")
+    async def link(agent_id: str, body: AgentLinkInput, r: Local):
+        return await r.hosting.link(agent_id, body)
+
+    @app.delete("/api/agents/{agent_id}/link")
+    async def unlink(agent_id: str, r: Local, force: bool = False):
+        return await r.hosting.unlink(agent_id, force)
+
+    @app.post("/api/agents/{agent_id}/start")
+    async def start(agent_id: str, r: Local, body: StartRequest | None = None):
+        return await r.hosting.start(agent_id, switch=body.switch if body else False)
+
+    @app.post("/api/agents/{agent_id}/stop")
+    async def stop(agent_id: str, r: Local):
+        return await r.hosting.stop(agent_id)
+
+    @app.get("/api/agents/{agent_id}/connectors")
+    async def managed(agent_id: str, r: Local):
+        return {
+            "twin_id": r.ws.workspace_id,
+            "agent_id": agent_id,
+            "agent_status": r.hosting.item(agent_id)["status"],
+            "items": r.hosting.managed_connectors(agent_id),
+        }
+
+    @app.post("/api/agents/{agent_id}/connectors")
+    async def assign(agent_id: str, body: ConnectorBatch, r: Local):
+        ids = body.connector_ids or [body.connector_id]
+        old = await r.hosting.update_bindings(ids, agent_id, reassign=body.reassign)
+        return {
+            "ok": True,
+            "twin_id": r.ws.workspace_id,
+            "agent_id": agent_id,
+            "bound_connectors": r.hosting.item(agent_id)["bound_connectors"],
+            "reassigned": [
+                {"connector_id": cid, "previous_agent_id": prev}
+                for cid, prev in old.items()
+                if prev and prev != agent_id
+            ],
+        }
+
+    @app.delete("/api/agents/{agent_id}/connectors/{connector_id}")
+    async def unassign(agent_id: str, connector_id: str, r: Local):
+        await r.hosting.update_bindings([connector_id], agent_id, remove=True)
+        return {
+            "ok": True,
+            "twin_id": r.ws.workspace_id,
+            "agent_id": agent_id,
+            "connector_id": connector_id,
+        }
 
     @app.get("/api/context/graph")
     def graph(r: Local):

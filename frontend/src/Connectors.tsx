@@ -12,6 +12,11 @@ import {
   UserRound,
 } from "lucide-react";
 import {
+  AgentList,
+  ProtocolTag,
+  statusLabels,
+  useBindingEditor,
+  protocolLabel,
   api,
   clock,
   Connector,
@@ -32,8 +37,99 @@ type History = {
   now_ms: number;
 };
 
+function OwnerRow({
+  connector: c,
+  agents,
+  save,
+  busy,
+}: {
+  connector: Connector;
+  agents: AgentList["items"];
+  save: ReturnType<typeof useBindingEditor>["save"];
+  busy: boolean;
+}) {
+  const b = c.binding;
+  const [choice, setChoice] = useState(b.agent_id || "");
+  return (
+    <div className="owner-row">
+      <div className="row">
+        <b>{names[c.id]}</b>
+        <Tag color={c.available ? "green" : ""}>
+          {c.available ? "就绪" : c.config.enabled ? "待配置" : "未启用"}
+        </Tag>
+      </div>
+      <div className="row wrap owner-state">
+        {b.agent_status && b.agent_protocol ? (
+          <>
+            <Tag
+              color={
+                b.routable
+                  ? "green"
+                  : b.agent_status === "error"
+                    ? "red"
+                    : "purple"
+              }
+            >
+              {b.agent_name} ·{" "}
+              {b.agent_status === "linked_stopped"
+                ? "已停止"
+                : statusLabels[b.agent_status]}
+            </Tag>
+            <ProtocolTag protocol={b.agent_protocol} />
+          </>
+        ) : (
+          <Tag>未绑定</Tag>
+        )}
+        <small>{b.routable ? "可路由" : "暂停代回"}</small>
+      </div>
+      <div className="row wrap owner-edit">
+        <select
+          aria-label={names[c.id] + "归属 Agent"}
+          id={"owner-" + c.id}
+          value={choice}
+          onChange={(e) => setChoice(e.target.value)}
+        >
+          <option value="">未绑定</option>
+          {agents
+            .filter((a) => a.linked)
+            .map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.display_name}
+              </option>
+            ))}
+        </select>
+        <button
+          disabled={busy || choice === (b.agent_id || "")}
+          onClick={() => save(c.id, choice)}
+        >
+          保存归属
+        </button>
+        {b.agent_id && (
+          <button
+            className="link"
+            disabled={busy}
+            onClick={() => save(c.id, "")}
+          >
+            解绑
+          </button>
+        )}
+      </div>
+      <details>
+        <summary>
+          查看配置
+          <ChevronDown size={15} />
+        </summary>
+        <pre>{JSON.stringify(c.config, null, 2)}</pre>
+      </details>
+    </div>
+  );
+}
+
 export default function Connectors({ rev }: RevProps) {
-  const [connectors] = useData<Connector[]>("connectors", rev);
+  const [agents] = useData<AgentList>("agents", rev);
+  const [connectors, refresh] = useData<Connector[]>("connectors", rev);
+  const editor = useBindingEditor(refresh);
+  const binding = connectors?.find((c) => c.id === "simulator")?.binding;
   const [type, setType] = useState("单聊");
   const group = type === "群聊 @";
   const id = group ? "demo-group" : "demo-dm";
@@ -66,12 +162,24 @@ export default function Connectors({ rev }: RevProps) {
   async function act(action: string, content = "") {
     setBusy(true);
     try {
-      await api("simulator/" + action, "POST", {
+      const result = await api<{
+        status: string;
+        reason?: string;
+        message?: string;
+      }>("simulator/" + action, "POST", {
         conversation_id: id,
         conversation_type: group ? "group" : "dm",
         text: content,
         silence_sec: duration,
       });
+      if (
+        result.status === "skipped" &&
+        (result.reason === "UNBOUND_CONNECTOR" ||
+          result.reason === "BOUND_AGENT_NOT_RUNNING")
+      ) {
+        notify(new Error(result.message));
+        refresh();
+      }
       if (action === "inbound") setText("");
       reload();
     } catch (e) {
@@ -80,7 +188,7 @@ export default function Connectors({ rev }: RevProps) {
       setBusy(false);
     }
   }
-  if (!history || !connectors) return <Loading />;
+  if (!history || !connectors || !agents || !binding) return <Loading />;
   const remaining = pending
     ? Math.max(0, (pending.deadline_ms - now) / 1000)
     : 0;
@@ -99,6 +207,33 @@ export default function Connectors({ rev }: RevProps) {
             </h2>
             <Tabs tabs={["单聊", "群聊 @"]} current={type} onChange={setType} />
           </header>
+          <div className="sim-route">
+            {binding.routable && binding.agent_protocol ? (
+              <Tag color="green">
+                归属 · {binding.agent_name} ·{" "}
+                {protocolLabel(binding.agent_protocol)} · 运行中
+              </Tag>
+            ) : binding.agent_id ? (
+              <div className="host-note">
+                归属 Agent（{binding.agent_name}）当前未启动，消息将暂停代回。{" "}
+                <a className="link" href="#agents">
+                  前往启动
+                </a>
+              </div>
+            ) : (
+              <div className="host-note">
+                本地模拟器尚未绑定 Agent，消息不会被代回。{" "}
+                <button
+                  className="link"
+                  onClick={() =>
+                    document.getElementById("owner-simulator")?.focus()
+                  }
+                >
+                  立即绑定
+                </button>
+              </div>
+            )}
+          </div>
           <div className="history" ref={box}>
             {!history.items.length && (
               <Empty>
@@ -233,28 +368,26 @@ export default function Connectors({ rev }: RevProps) {
                 平台连接
               </h2>
             </header>
+            <p className="owner-help">
+              每个连接器只能归属一个 Agent。一个 Agent 可以管理多个连接器。
+            </p>
             {connectors.map((c) => (
-              <details key={c.id}>
-                <summary>
-                  {names[c.id]}
-                  <Tag color={c.available ? "green" : ""}>
-                    {c.available
-                      ? "就绪"
-                      : c.config.enabled
-                        ? "待配置"
-                        : "未启用"}
-                  </Tag>
-                  <ChevronDown size={15} />
-                </summary>
-                <pre>{JSON.stringify(c.config, null, 2)}</pre>
-              </details>
+              <OwnerRow
+                key={c.id + "-" + c.binding.agent_id}
+                connector={c}
+                agents={agents.items}
+                save={editor.save}
+                busy={editor.busy}
+              />
             ))}
             <p className="footnote">
-              在工作区 workspace.yaml 中配置，重启服务后生效。
+              归属保存后立即生效。平台接入参数在工作区 workspace.yaml
+              中配置，重启服务后生效。
             </p>
           </section>
         </div>
       </div>
+      {editor.modal}
     </>
   );
 }

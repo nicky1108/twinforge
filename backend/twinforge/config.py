@@ -8,6 +8,7 @@ from datetime import datetime, time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import yaml
@@ -18,8 +19,26 @@ from twinforge.privacy import redact
 Slug = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")]
 SecretRef = Annotated[str, Field(pattern=r"^\$\{[A-Za-z_][A-Za-z_0-9]*\}$")]
 AgentName = Literal[
-    "agy", "claude-code", "codex", "opencode", "hermes", "dsh", "codebuddy", "qoder", "mock"
+    "agy",
+    "claude-code",
+    "codex",
+    "opencode",
+    "hermes",
+    "dsh",
+    "codebuddy",
+    "qoder",
+    "mock",
+    "qwenwork-ma",
 ]
+ProtocolType = Literal["acp", "cli", "mock", "ma_openapi"]
+CLIMode = Literal["stream_json_daemon", "oneshot_exec"]
+AgentLifecycleStatus = Literal["uninstalled", "detected", "linked_stopped", "running", "error"]
+EnvVarName = Annotated[str, Field(pattern=r"^[A-Z_][A-Z0-9_]{0,63}$")]
+UUIDStr = Annotated[
+    str, Field(pattern=r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+]
+MA_BASE_URL = "https://managed-agent.qwenwork.cn/v1/managed-agent"
+MA_TOKEN_ENV = "MA_WORKSPACE_TOKEN"
 Target = Literal["dingtalk", "feishu", "simulator"]
 Param = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._:/@+-]{0,119}$|^$")]
 
@@ -77,6 +96,119 @@ class AgentSettings(Config):
         if redact(value) != value:
             raise ValueError("禁止将凭据作为底座参数")
         return value
+
+
+def normalize_ma_base_url(value: str) -> str:
+    url = value.rstrip("/")
+    parsed = urlsplit(url)
+    local = re.fullmatch(
+        r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?", parsed.netloc, re.IGNORECASE
+    )
+    if (
+        not parsed.hostname
+        or parsed.port == 0
+        or (parsed.scheme != "https" and not (local and parsed.scheme == "http"))
+        or parsed.username is not None
+        or re.search(r"[?#\\\s\x00-\x1f]", value)
+        or parsed.path.count("/v1/managed-agent") > 1
+        or redact(value) != value
+    ):
+        raise ValueError("MA API 基础地址无效，须使用 HTTPS 或本机回环测试地址")
+    return url
+
+
+class AgentLinkInput(Config):
+    protocol: ProtocolType
+    cli_mode: CLIMode | None = None
+    binary_path: str = ""
+    command_args: list[str] = []
+    model: Param = ""
+    reasoning_effort: Param = ""
+    workdir: str = ""
+    env_passthrough: list[EnvVarName] = []
+    max_turns: int = Field(25, ge=1, le=500)
+    timeout_sec: float = Field(45, gt=0, le=600)
+
+    base_url: str = MA_BASE_URL
+    workspace_id: UUIDStr | None = None
+    remote_agent_id: UUIDStr | None = None
+    token_env_var: EnvVarName = MA_TOKEN_ENV
+
+    @field_validator("remote_agent_id", mode="before")
+    @classmethod
+    def optional_remote_id(cls, value):
+        return None if value == "" else value
+
+    @field_validator("base_url")
+    @classmethod
+    def valid_base(cls, value):
+        return normalize_ma_base_url(value)
+
+    @field_validator("model", "reasoning_effort", "binary_path", "workdir")
+    @classmethod
+    def safe_value(cls, value):
+        if redact(value) != value or "\x00" in value:
+            raise ValueError("底座配置不能包含凭据或空字符")
+        return value
+
+    @field_validator("command_args")
+    @classmethod
+    def safe_arguments(cls, args):
+        forbidden = re.compile(
+            r"(?i)(?:^|\s)(?:-c|--(?:continue|remote-control|dangerously-skip-permissions|"
+            r"[\w-]*(?:token|api[-_]?key|password|secret|cookie|authorization))|bearer)(?:[=\s]|$)"
+        )
+        for arg in args:
+            if (
+                redact(arg) != arg
+                or forbidden.search(arg)
+                or re.search(r"^(?:[A-Z_][A-Z_0-9]*=)|[\r\n\x00]", arg)
+            ):
+                raise ValueError("禁止危险参数或明文凭据")
+        return args
+
+    @field_validator("workdir")
+    @classmethod
+    def valid_directory(cls, value):
+        if not value:
+            return ""
+        try:
+            path = Path(value).expanduser().resolve()
+            if path.is_dir() and redact(str(path)) == str(path):
+                return str(path)
+        except (OSError, RuntimeError):
+            pass
+        raise ValueError("工作目录不可用")
+
+    @model_validator(mode="after")
+    def mode_matches_protocol(self):
+        if (self.protocol == "cli") != (self.cli_mode is not None):
+            raise ValueError("仅 CLI 协议必须指定运行模式")
+        if self.protocol == "ma_openapi":
+            if (
+                not self.workspace_id
+                or self.binary_path
+                or self.command_args
+                or self.env_passthrough
+                or self.workdir
+            ):
+                raise ValueError("MA 需要工作空间 ID 且不接受本地运行参数")
+            # Reject accidentally pasted literal credentials, including upstream echoes.
+            for name in {MA_TOKEN_ENV, self.token_env_var}:
+                token = os.environ.get(name, "").strip()
+                if token and any(
+                    token in v
+                    for v in (
+                        self.base_url,
+                        self.model,
+                        self.reasoning_effort,
+                        self.token_env_var,
+                        self.workspace_id,
+                        self.remote_agent_id or "",
+                    )
+                ):
+                    raise ValueError("请仅填写凭据变量名")
+        return self
 
 
 class Routing(Config):

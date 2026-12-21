@@ -1,0 +1,341 @@
+"""ACP JSON-RPC over stdio and shared POSIX child process lifetime helpers."""
+
+import asyncio
+import json
+import os
+import signal
+import time
+from contextlib import suppress
+from dataclasses import asdict, dataclass, field
+
+from twinforge.config import AgentSettings
+from twinforge.privacy import redact
+
+from .base import decode
+
+PIPE = asyncio.subprocess.PIPE
+
+
+async def finish(coro):
+    """Do not let request cancellation interrupt cleanup or leave a detached task."""
+    task = asyncio.ensure_future(coro)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await task
+        raise
+
+
+async def spawn(argv, cwd, env, *, stdin=PIPE, stderr=PIPE, factory=None):
+    create = factory or asyncio.create_subprocess_exec
+    task = asyncio.create_task(
+        create(
+            *argv,
+            cwd=cwd,
+            env=env,
+            stdin=stdin,
+            stdout=PIPE,
+            stderr=stderr,
+            start_new_session=True,
+            limit=2**20,
+        )
+    )
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        proc = await task
+        await stop_process(proc, graceful=False)
+        raise
+
+
+async def drain(reader, tail=None):
+    while chunk := await reader.read(8192):
+        if tail is not None:
+            tail.extend(chunk)
+            del tail[:-8192]
+
+
+async def stop_process(proc, *, graceful=True, read_stderr=True):
+    if proc is None:
+        return
+
+    async def reap():
+        # Drain unread stdout even on a line-limit violation. The stderr reader may
+        # still be collecting diagnostics in a separate task.
+        readers = [
+            asyncio.create_task(drain(s))
+            for s in (proc.stdout, proc.stderr if read_stderr else None)
+            if s and not s.at_eof()
+        ]
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+                if graceful and proc.returncode is None:
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(proc.wait(), 1)
+            try:
+                # Descendants can survive their parent and keep its pipes open.
+                os.killpg(proc.pid, signal.SIGTERM)
+                async with asyncio.timeout(2):
+                    await proc.wait()
+                    while True:
+                        os.killpg(proc.pid, 0)
+                        await asyncio.sleep(0.03)
+            except TimeoutError:
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+        finally:
+            for t in readers:
+                t.cancel()
+            await asyncio.gather(*readers, return_exceptions=True)
+
+    await finish(reap())
+
+
+def sanitize(text, env):
+    for key, value in env.items():
+        if value and key not in {
+            "PATH",
+            "LANG",
+            "LC_ALL",
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "CODEX_HOME",
+            "HERMES_HOME",
+            "CLAUDE_CONFIG_DIR",
+        }:
+            text = text.replace(value, "[已脱敏]")
+    return redact(text)
+
+
+def _metadata(value, env):
+    if isinstance(value, dict):
+        return {
+            sanitize(k, env): _metadata(v, env)
+            for k, v in value.items()
+            if k.lower() not in {"token", "password", "secret", "apikey", "api_key", "access_token"}
+        }
+    if isinstance(value, list):
+        return [_metadata(v, env) for v in value]
+    return sanitize(value, env) if isinstance(value, str) else value
+
+
+@dataclass
+class ACPHandshakeResult:
+    ok: bool = False
+    protocol_version: int | None = None
+    agent_info: dict = field(default_factory=dict)
+    agent_capabilities: dict = field(default_factory=dict)
+    auth_methods: list = field(default_factory=list)
+    latency_ms: int = 0
+    error: str = ""
+    stderr_tail: str = ""
+
+    def info(self):
+        if not self.ok:
+            return {"error": self.error}
+        return {
+            key: value
+            for key, value in asdict(self).items()
+            if key not in ("ok", "error", "stderr_tail")
+        }
+
+
+class ACPClient:
+    def __init__(self, argv, cwd, env, settings=None, *, name="", process_factory=None):
+        self.argv, self.cwd, self.env = argv, cwd, env
+        self.settings = settings or AgentSettings()
+        self.name = name
+        self.factory = process_factory
+        self.worker = None
+        self.lock = asyncio.Lock()
+        self.tail = bytearray()
+        self.stderr_task = None
+        self.sequence = 0
+        self.session = self.session_id = None
+        self.turns = 0
+        self.capabilities = {}
+
+    @property
+    def pid(self):
+        return self.worker.pid if self.worker else None
+
+    async def wait_exit(self):
+        return await self.worker.wait()
+
+    async def close(self):
+        proc, self.worker = self.worker, None
+        if proc:
+            await stop_process(proc, read_stderr=False)
+            await self.stderr_task
+
+    async def start(self, timeout=8.0):
+        start = time.monotonic()
+        self.worker = await spawn(self.argv, self.cwd, self.env, factory=self.factory)
+        self.stderr_task = asyncio.create_task(drain(self.worker.stderr, self.tail))
+        try:
+            async with asyncio.timeout(timeout):
+                data = await self._call(
+                    "initialize",
+                    {
+                        "protocolVersion": 1,
+                        "clientCapabilities": {},
+                        "clientInfo": {"name": "twinforge", "version": "0.1.0"},
+                    },
+                )
+            if not any(k in data for k in ("protocolVersion", "agentCapabilities", "agentInfo")):
+                raise RuntimeError("ACP initialize 缺少协议信息")
+            data = _metadata(data, self.env)
+            self.capabilities = data.get("agentCapabilities") or {}
+            return ACPHandshakeResult(
+                ok=True,
+                protocol_version=data.get("protocolVersion"),
+                agent_info=data.get("agentInfo") or {},
+                agent_capabilities=self.capabilities,
+                auth_methods=data.get("authMethods") or [],
+                latency_ms=int((time.monotonic() - start) * 1000),
+            )
+        except BaseException:
+            await self.close()
+            raise
+
+    async def _write(self, **frame):
+        writer = self.worker.stdin
+        writer.write((json.dumps({"jsonrpc": "2.0", **frame}, ensure_ascii=False) + "\n").encode())
+        await writer.drain()
+
+    async def _call(self, method, params, chunks=None):
+        self.sequence += 1
+        await self._write(id=self.sequence, method=method, params=params)
+        return await self._response(self.sequence, chunks)
+
+    async def _response(self, expected, chunks=None):
+        banners = 0
+        size = 0
+        while line := await self.worker.stdout.readline():
+            try:
+                frame = json.loads(line)
+            except ValueError:
+                banners += 1
+                if banners > 64:
+                    raise RuntimeError("ACP 非协议输出过多") from None
+                continue
+            if not isinstance(frame, dict) or frame.get("jsonrpc", "2.0") != "2.0":
+                continue
+            if method := frame.get("method"):
+                if "id" in frame:
+                    if method == "session/request_permission":
+                        await self._write(id=frame["id"], result={"outcome": {"outcome": "cancelled"}})
+                    else:
+                        await self._write(
+                            id=frame["id"],
+                            error={"code": -32601, "message": "Method not supported by TwinForge host"},
+                        )
+                elif method == "session/update" and chunks is not None:
+                    params = frame.get("params", {})
+                    if params.get("sessionId", self.session_id) != self.session_id:
+                        continue
+                    update = params.get("update", {})
+                    if (update.get("sessionUpdate") or update.get("type")) == "agent_message_chunk":
+                        text = update.get("content", {}).get("text", "")
+                        size += len(text)
+                        if size > 2**20:
+                            raise RuntimeError("ACP 回复过长")
+                        chunks.append(text)
+                continue
+            if frame.get("id", 1 if expected == 1 else None) != expected:
+                continue
+            if "error" in frame:
+                raise RuntimeError(
+                    "ACP 请求失败 · "
+                    + sanitize(str(frame["error"].get("message", "协议错误")), self.env)[:300]
+                )
+            if isinstance(frame.get("result"), dict):
+                return frame["result"]
+            raise RuntimeError("ACP 响应格式错误")
+        raise BrokenPipeError("ACP 进程退出")
+
+    async def _session(self, key):
+        if self.session_id and self.session == key and self.turns < self.settings.max_turns:
+            return
+        if self.session_id and self.capabilities.get("sessionCapabilities", {}).get("close"):
+            await self._call("session/close", {"sessionId": self.session_id})
+        result = await self._call("session/new", {"cwd": str(self.cwd), "mcpServers": []})
+        if not result.get("sessionId"):
+            raise RuntimeError("ACP 未返回会话 ID")
+        self.session_id = result["sessionId"]
+        self.session = key
+        self.turns = 0
+
+    async def _cancel(self):
+        try:
+            async with asyncio.timeout(2):
+                await self._write(method="session/cancel", params={"sessionId": self.session_id})
+                await self._response(self.sequence)
+        except (OSError, TimeoutError, RuntimeError, ValueError, TypeError, AttributeError, KeyError):
+            await self.close()
+        self.session = None
+
+    async def generate(self, request):
+        async with self.lock:
+            chunks = []
+            prompting = False
+            try:
+                async with asyncio.timeout(self.settings.timeout_sec):
+                    await self._session(request.session)
+                    prompting = True
+                    response = await self._call(
+                        "session/prompt",
+                        {
+                            "sessionId": self.session_id,
+                            "prompt": [{"type": "text", "text": request.prompt()}],
+                        },
+                        chunks,
+                    )
+            except (TimeoutError, asyncio.CancelledError):
+                if prompting:
+                    await finish(self._cancel())
+                else:
+                    await self.close()
+                raise
+            if response.get("stopReason", "end_turn") != "end_turn":
+                raise RuntimeError("ACP 轮次未正常结束")
+            self.turns += 1
+            text = "".join(chunks).strip().removeprefix("```json").removesuffix("```").strip()
+            result = decode(text)
+            if not result:
+                raise ValueError("缺少结构化结果")
+            result.backend = self.name
+            result.model_used = self.settings.model or self.name
+            return result
+
+
+async def probe_acp_initialize(argv, cwd, env, timeout=5.0, process_factory=None):
+    client = ACPClient(argv, cwd, env, process_factory=process_factory)
+    try:
+        return await client.start(timeout)
+    except (
+        OSError,
+        TimeoutError,
+        RuntimeError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        KeyError,
+    ) as exc:
+        reason = (
+            "ACP 握手超时"
+            if isinstance(exc, TimeoutError)
+            else str(exc)
+            if isinstance(exc, RuntimeError)
+            else "ACP 握手失败"
+        )
+        return ACPHandshakeResult(
+            error=sanitize(reason, env)[:400],
+            stderr_tail=sanitize(client.tail.decode(errors="replace"), env)[-8192:],
+        )
+    finally:
+        await client.close()

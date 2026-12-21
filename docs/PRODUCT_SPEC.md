@@ -179,27 +179,32 @@ from enum import Enum
 from typing import Literal, Optional, Sequence
 from pydantic import BaseModel, Field
 
+
 class TrustZone(str, Enum):
-    OWNER_SELF = "owner_self"          # 主人自己与分身的私密对话
-    INTERNAL_DM = "internal_dm"        # 同组织内部单聊
+    OWNER_SELF = "owner_self"  # 主人自己与分身的私密对话
+    INTERNAL_DM = "internal_dm"  # 同组织内部单聊
     INTERNAL_GROUP = "internal_group"  # 同组织内部群
-    EXTERNAL = "external"              # 外部联系人/客户群
+    EXTERNAL = "external"  # 外部联系人/客户群
+
 
 class ContentBlock(BaseModel):
     kind: Literal["text", "quote", "forward", "image", "voice", "unsupported"]
     text: Optional[str] = None
-    media_ref: Optional[str] = None    # 平台侧临时媒体句柄，仅内存态传递
+    media_ref: Optional[str] = None  # 平台侧临时媒体句柄，仅内存态传递
     quoted_message_id: Optional[str] = None
     forward_items: list[dict] = Field(default_factory=list)
-    raw_type: Optional[str] = None     # 如 red_packet / file / video
+    raw_type: Optional[str] = None  # 如 red_packet / file / video
+
 
 class EventEnvelope(BaseModel):
     schema_version: str = "1.0"
-    connector_id: str                  # e.g. "dingtalk:work" / "feishu:corp"
+    connector_id: str  # e.g. "dingtalk:work" / "feishu:corp"
     workspace_id: str
-    platform: Literal["dingtalk", "feishu", "wecom", "slack", "telegram", "discord", "whatsapp", "custom"]
+    platform: Literal[
+        "dingtalk", "feishu", "wecom", "slack", "telegram", "discord", "whatsapp", "custom"
+    ]
     event_kind: Literal["message_received", "message_recalled", "card_action", "read_receipt"]
-    event_id: str                      # 原始平台事件 ID（仅内存态，落库前哈希）
+    event_id: str  # 原始平台事件 ID（仅内存态，落库前哈希）
     conversation_id: str
     conversation_type: Literal["dm", "group"]
     message_id: str
@@ -211,13 +216,14 @@ class EventEnvelope(BaseModel):
     trust_zone: TrustZone
     blocks: list[ContentBlock]
     occurred_at_ms: int
-    trace_id: str                      # SHA-256("trace|connector|conv|msg|event")
+    trace_id: str  # SHA-256("trace|connector|conv|msg|event")
+
 
 class ConnectorCapabilities(BaseModel):
-    personal_identity: bool            # 是否支持个人身份收发（如 dws）
-    bot_identity: bool                 # 是否支持机器人身份（如飞书 App Bot）
-    supports_read_status: bool         # 是否支持查询消息级 readStatus=READ
-    supports_unread_safe_history: bool # 拉取历史是否支持 mark_as_read=false
+    personal_identity: bool  # 是否支持个人身份收发（如 dws）
+    bot_identity: bool  # 是否支持机器人身份（如飞书 App Bot）
+    supports_read_status: bool  # 是否支持查询消息级 readStatus=READ
+    supports_unread_safe_history: bool  # 拉取历史是否支持 mark_as_read=false
     supports_quote_reply: bool
     supports_recall_event: bool
     supports_interactive_card: bool
@@ -270,26 +276,29 @@ class ConnectorCapabilities(BaseModel):
 ```python
 class TransportMode(str, Enum):
     STREAM_JSON_DAEMON = "stream_json_daemon"  # 常驻双向 JSONL（零冷启动）
-    ONESHOT_EXEC = "oneshot_exec"              # 单次执行结构化输出
-    ACP_STDIO = "acp_stdio"                    # Agent Client Protocol / JSON-RPC stdio
-    PTY_FALLBACK = "pty_fallback"              # 伪终端哨兵兜底
+    ONESHOT_EXEC = "oneshot_exec"  # 单次执行结构化输出
+    ACP_STDIO = "acp_stdio"  # Agent Client Protocol / JSON-RPC stdio
+    PTY_FALLBACK = "pty_fallback"  # 伪终端哨兵兜底
+
 
 class AgentRequest(BaseModel):
     trace_id: str
     workspace_id: str
     role: Literal["im_reply", "context_extract", "knowledge_qa", "owner_command"]
     system_instructions: str
-    context_blocks: list[dict]                 # 预算裁剪后的上下文块
-    user_payload: str                          # 包裹在 untrusted fence 中的消息
+    context_blocks: list[dict]  # 预算裁剪后的上下文块
+    user_payload: str  # 包裹在 untrusted fence 中的消息
     image_paths: list[str] = Field(default_factory=list)
     tool_policy: Literal["none", "read_only", "controlled_write"]
     timeout_sec: int = 60
-    response_schema: Optional[dict] = None     # 期望的结构化决策输出契约
+    response_schema: Optional[dict] = None  # 期望的结构化决策输出契约
+
 
 class AgentStreamChunk(BaseModel):
     kind: Literal["thinking", "tool_call", "tool_result", "text_delta", "usage", "final", "error"]
     content: str = ""
     metadata: dict = Field(default_factory=dict)
+
 
 class AgentResponse(BaseModel):
     action: Literal["reply", "skip", "escalate_to_owner"]

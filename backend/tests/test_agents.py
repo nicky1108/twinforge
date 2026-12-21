@@ -60,7 +60,7 @@ else:
     )
     try:
         caps = await router.probe.run()
-        assert len(caps) == 9
+        assert len(caps) == 10
         assert caps["agy"].version == "1.2.3"
         assert caps["agy"].protocol == "stream_json_daemon"
         assert caps["mock"].available and not caps["codex"].available

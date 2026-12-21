@@ -227,6 +227,7 @@ def test_peer_reading_owner_message_is_not_owner_takeover(dws):
 
 
 async def test_unread_to_read_aborts_before_reply(runtime, monkeypatch):
+    runtime.hosting.bind_connector("dingtalk", "mock")
     monkeypatch.setenv("DING_OWNER_ID", "owner")
     conn = runtime.connectors.get("dingtalk")
     conn.config.mode = "dws"

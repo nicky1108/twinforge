@@ -1,24 +1,62 @@
+agy:
+  display_name: agy
+  acp_candidates: [[acp, --stdio, --sandbox], [--acp]]
+  cli_modes: [stream_json_daemon, oneshot_exec]
+  env_passthrough_defaults: [GEMINI_API_KEY]
+  binary: agy
+codex:
+  display_name: Codex
+  acp_candidates: [[acp, --stdio, --sandbox], [--acp]]
+  cli_modes: [oneshot_exec]
+  env_passthrough_defaults: [OPENAI_API_KEY, CODEX_API_KEY]
+  binary: codex
+claude-code:
+  display_name: Claude Code
+  acp_candidates: [[acp, --stdio, --sandbox], [--acp]]
+  cli_modes: [stream_json_daemon, oneshot_exec]
+  env_passthrough_defaults: [ANTHROPIC_API_KEY]
+  binary: claude
 opencode:
+  display_name: OpenCode
+  acp_candidates: [[acp, --stdio, --sandbox], [--acp]]
+  cli_modes: [oneshot_exec]
+  env_passthrough_defaults: [OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY]
   binary: opencode
   command: [run, --format, json]
   model: --model
   effort: --variant
 hermes:
+  display_name: Hermes
+  acp_candidates: [[acp, --stdio, --sandbox], [--acp]]
+  cli_modes: [oneshot_exec]
+  env_passthrough_defaults: [OPENAI_API_KEY, ANTHROPIC_API_KEY]
   binary: hermes
   command: [chat, -q, "{prompt}"]
   model: --model
   effort: --reasoning-effort
 dsh:
+  display_name: dsh
+  acp_candidates: [[acp, --stdio, --sandbox], [--acp]]
+  cli_modes: [oneshot_exec]
+  env_passthrough_defaults: []
   binary: dsh
   command: [-p, "{prompt}"]
   model: --model
   effort: --effort
 codebuddy:
+  display_name: CodeBuddy
+  acp_candidates: [[acp, --stdio, --sandbox], [--acp]]
+  cli_modes: [oneshot_exec]
+  env_passthrough_defaults: []
   binary: codebuddy
   command: [-p, --output-format, json]
   model: --model
   effort: --effort
 qoder:
+  display_name: Qoder
+  acp_candidates: [[acp, --stdio, --sandbox], [--acp]]
+  cli_modes: [oneshot_exec]
+  env_passthrough_defaults: []
   binary: qoder
   command: [-p, "{prompt}"]
   model: --model

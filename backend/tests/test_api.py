@@ -10,8 +10,8 @@ def test_api_static_and_stream(client):
     assert client.get("/").status_code == 200
     assert "/assets/" in client.get("/").text
     assert client.get("/api/health").json()["graph"]["entities"] >= 10
-    assert len(client.get("/api/agents").json()["items"]) == 9
-    assert len(client.post("/api/agents/probe").json()["items"]) == 9
+    assert len(client.get("/api/agents").json()["items"]) == 10
+    assert len(client.post("/api/agents/probe").json()["items"]) == 10
     assert client.get("/api/context/search", params={"q": "小林"}).json()["items"][0]["name"] == "小林"
     assert client.get("/api/context/neighbors", params={"id": "people/lin"}).json()["items"]
     assembled = client.get("/api/context/assemble", params={"max_tokens": 50, "q": "星桥"}).json()

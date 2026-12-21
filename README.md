@@ -1,6 +1,6 @@
 # TwinForge
 
-TwinForge 是一套本地优先的个人 IM 代回服务。守护进程负责收消息、等待真人介入、检索本地材料、调用 CLI Agent 和记录决策。浏览器直接访问同一个进程托管的中文控制台。
+TwinForge 是一套本地优先的个人 IM 代回服务。守护进程负责收消息、等待真人介入、检索本地材料、调用绑定的 Agent 和记录决策。浏览器直接访问同一个进程托管的中文控制台。
 
 **初始配置只启用本地模拟器与确定性的 `mock`。** 默认示例完全虚构。演示不需要模型密钥、IM 登录、云端数据库或前端开发服务器。
 
@@ -20,7 +20,7 @@ python3 -m venv .venv
 | --- | --- |
 | `twinforge serve --host 127.0.0.1 --port 18787` | 在其他本地端口运行，同一数据目录只允许一个守护进程 |
 | `twinforge status` | 读取运行中服务的健康信息，停机时显示离线数据库摘要 |
-| `twinforge probe` | 探测 8 类外部 CLI 及内置 Mock，显示路径、版本和协议 |
+| `twinforge probe` | 探测 8 类本地 Agent 的 ACP / CLI 能力，列出内置 Mock 与千问办公 MA。探测 MA 时仅检查凭据是否已配置 |
 | `twinforge index` | 从 Markdown 重建图谱，并增量同步已挂载的本地源 |
 
 表中命令假设已 `source .venv/bin/activate`。后三个命令支持 `--workspace <id>`。
@@ -38,7 +38,7 @@ python3 -m venv .venv
 backend/twinforge/
   cli.py  config.py  runtime.py     启动、配置及工作区生命周期
   connectors/  silence.py          平台协议、过滤、批次、三段复检与投递
-  agents/                          探针、CLI 进程、主备路由、声明式模板
+  agents/                          探针、ACP / CLI 进程、MA 客户端和托管器
   context/  knowledge/             Markdown 图谱和本地文档检索
   registry/                        MCP、Skill 注册及配置投影
   storage/  api/                   SQLite WAL、审计、REST 与 WebSocket
@@ -62,6 +62,7 @@ $TWINFORGE_HOME/
   registry/entries.yaml             全局声明，首次添加时创建
   workspaces/<id>/
     workspace.yaml                  vault_path、agents、orchestration、平台设置
+    runtime.db                      Agent 链接、能力快照、运行态和连接器归属
     audit.db                        events、decisions、outbound、feedback
     audit-YYYYMMDD-HH.jsonl         分时审计备份
     dashboard-snapshot.json          计数快照
@@ -70,10 +71,10 @@ $TWINFORGE_HOME/
 ```
 
 - 左上角工作区菜单可新建与切换。每个工作区独立保存索引、策略、会话和审计。REST 与 WebSocket 均支持 `?workspace=<id>`，省略则使用全局默认工作区。手工修改 YAML 后重启服务。
-- 凭据字段只能填写 `${ENV_VAR}` 引用，按需在内存解析。启动前通过进程管理器或本机环境注入。不要把令牌粘到命令、模型名、参数、Skill 正文、挂载材料或聊天中。
+- 平台凭据字段使用 `${ENV_VAR}` 引用，Agent 托管表单只填写环境变量名，按需在内存解析。启动前通过进程管理器或本机环境注入。不要把令牌粘到命令、模型名、参数、Skill 正文、挂载材料或聊天中。
 - SQLite 启用 WAL 和外键，文件权限 `0600`。外部事件、会话、消息及发送者 ID 只以加盐 SHA-256 摘要进入审计，正文只记录长度。可在全局配置设置 `hash_salt_ref: '${TWINFORGE_HASH_SALT}'`。自行计算名单时使用 `SHA256(盐 + "|" + 原始 ID)` 的 UTF-8 十六进制摘要。保留原盐，轮换会影响名单和历史去重。
 - 控制台只监听本机回环地址并检查 Host 与浏览器同源。它具有本机文件挂载权限，仅供受信任用户操作。没有面向公网的用户认证。不要把整个服务暴露到公网。需要平台回调时只转发对应 Webhook 路径并保留原始请求体和签名头。
-- 审计不包含消息正文，**图谱和知识索引会保存本地材料正文**。请妥善保护数据目录，备份时停服或使用 SQLite 的一致性备份。调用外部 CLI 后，提示内容可能由其发送给模型提供方。
+- 审计不包含消息正文，**图谱和知识索引会保存本地材料正文**。请妥善保护数据目录，备份时停服或使用 SQLite 的一致性备份。本地 CLI 或 ACP 工具可能向模型提供方发送提示内容。使用 MA 时，绑定通道的消息和选取的上下文将发送到配置的远端服务。
 
 ### 挂载 Markdown 个人知识图谱
 
@@ -138,8 +139,31 @@ orchestration:
 - **钉钉机器人模式**。`mode: webhook` 在 `POST /api/webhooks/dingtalk` 校验机器人回调时间戳与签名，经 OpenAPI 发送文本。该模式无法主动查询本人已读状态，可见的真人介入信息取决于平台推送范围。
 - **飞书**。`POST /api/webhooks/feishu` 支持 v2、URL 验证、Verification Token 和[签名验证](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/receive-and-handle-callbacks)。配置 Encrypt Key 时填写 `signing_secret_ref`，否则保留默认 `null`。使用应用机器人 Open ID 匹配群 @。配置主人 Open ID 及读取权限后，通过历史发言和撤回事件复检，普通会话不假设有本人已读能力。发送走消息回复接口。可提供访问令牌，也可设置 `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET` 自动获取应用令牌。可选[官方 SDK 长连接](https://open.feishu.cn/document/server-side-sdk/python--sdk/handle-events)使用 `.venv/bin/pip install -e ".[feishu]"`，设置上述两个环境变量和 `mode: ws`。
 - **媒体**。可给 `media.voice_to_text` 和 `media.image_to_text` 分别配置受信任本机可执行文件的绝对路径。处理器接收一个临时文件路径，向标准输出写 UTF-8 转写或摘要。支持含媒体句柄的 dws 和飞书消息，默认超时 20 秒，未配置时保守跳过。仓库不捆绑 ASR 或视觉模型。
-- **Agent 底座**。在同名页面配置主备、模型、思考档位、超时和轮次。`agy` 支持常驻 `stream-json` 或单次模式，`claude-code` 调用 `claude`，`codex` 调用只读 `codex exec`。探针仅运行版本及帮助命令，不验证付费调用权限。每个底座使用独立 HOME，按需配置对应 CLI 支持的环境认证或在隔离目录完成登录。主底座不可用、超时或输出无效时尝试备用，连续失败 3 次熔断 60 秒。常驻会话切换会话标识、达到默认 25 轮或异常时重置。
+- **本地 Agent**。在「Agent 底座」选择 ACP 或 CLI。探针依据版本、帮助输出与 ACP `initialize` 握手识别能力。CLI 的常驻模式需要支持双向 `stream-json`。每个本地底座使用隔离的 HOME，按需指定透传的环境变量名。链接校验不代表模型有调用权限或额度。仅配置受信任的可执行文件与工作目录。
 - **模板与扩展**。`opencode/hermes/dsh/codebuddy/qoder` 使用[声明式模板](backend/twinforge/agents/templates.yaml)，需针对本机版本验证参数与权限。注册表支持全局和工作区声明，同名工作区声明优先。`env_refs` 格式如 `{"API_KEY":"${MY_API_KEY}"}`。控制台生成配置与技能文件预览，保留凭据引用，不执行 MCP 服务、不修改宿主 CLI 全局配置。在线文档四类适配器为预留接口，当前不联网同步。
+
+### 托管与连接器归属
+
+每个工作区同时最多运行一个 Agent。新工作区首次启动会自动链接并启动 Mock，模拟器归属 Mock。升级旧工作区时，原主底座和已启用平台的归属会迁入 `runtime.db`。外部 Agent 在服务重启后需手动启动。首次迁移后，旧版 `PUT /api/agents` 仍可保存配置和同步模型参数，IM 入站只调用当前绑定的 Agent。
+
+1. 在「Agent 底座」测试握手并链接，点击「启动」。如果已有运行中的 Agent，确认切换会先停止旧实例。新实例启动失败时，当前工作区暂停代回，可手动启动旧实例。
+2. 在「管理连接器」或「IM 连接器」分配归属。每个连接器只能绑定一个 Agent，同一 Agent 可以管理多个连接器。启动或切换 Agent 不会自动换绑。平台就绪状态与归属分别显示。
+3. 入站、静默到期和发送前检查路由。未绑定或归属 Agent 未启动时，查看「运行总览 → 决策记录」中的 `UNBOUND_CONNECTOR` 或 `BOUND_AGENT_NOT_RUNNING`。编辑、解除链接前请先停止 Agent。
+
+### 千问办公 MA
+
+在服务端通过受保护环境注入 Workspace Token 或具备相应权限的用户凭据。控制台的「千问办公 MA」固定显示在 10 个底座中，只显示凭据配置状态。选择「配置链接」，填写以下参数。
+
+| 字段 | 含义 |
+| --- | --- |
+| `base_url` | 默认 `https://managed-agent.qwenwork.cn/v1/managed-agent`，仅使用可信服务地址。HTTP 仅供本机回环测试 |
+| `workspace_id` | 千问办公工作空间 UUID，独立于本地工作区名称 |
+| `remote_agent_id` | 远端 Agent UUID。测试连接时可留空，先从列表中选择 |
+| `token_env_var` | 只填变量名，默认 `MA_WORKSPACE_TOKEN`。严禁粘贴 Token |
+
+连接校验使用只读的准入、空间 Agent 列表和目标详情接口。用户级准入查询返回 403 或 404 时，仍会验证空间与目标权限。链接成功后，按上面的步骤启动并绑定。建议先用模拟器和虚构内容验证远端 Agent 能按要求返回结构化 JSON。
+
+MA 采用逻辑托管，首轮创建会话，后续任务在同一对话内复用，默认 25 轮后轮换。默认轮询事件。需要接收实时撤回通知时，在服务端设置 `TWINFORGE_MA_SSE=1` 启用 SSE。撤回帧不会在轮询或断线后重放。遇到人工确认时，服务记录脱敏提示、拒绝代答并取消轮次。审计中的 `MA_ACTION_REQUIRED` 和 `MA_CONTENT_BLOCKED` 均表示未外发。停止或切换会定向取消在途轮次，远端发生网络故障时需核对取消结果。
 
 ## 接口与测试
 
@@ -156,11 +180,22 @@ curl -fsS "$base/api/simulator/history"
 curl -fsS "$base/api/audit"
 ```
 
-接口清单可在 `/openapi.json` 查看。`/ws/events` 按工作区推送审计变更。`POST /api/simulator/reply`、`/read`、`/recall` 与入站接口使用相同的会话标识。API 调用 `GET /api/registry/projection?target=codex` 可查看投影。
+完整接口见 [Agent 托管规范](docs/AGENT_HOSTING_SPEC.md) 和 `/openapi.json`。以下路径均支持 `?workspace=<id>`。
+
+| 接口 | 用途 |
+| --- | --- |
+| `GET /api/agents`、`POST /api/agents/probe` | 查询目录与运行态、重新探测 |
+| `POST /api/agents/{id}/verify`、`POST/PUT/DELETE /api/agents/{id}/link` | 预检、链接、编辑和解除链接。解除已有绑定需确认 `?force=true` |
+| `POST /api/agents/{id}/start`、`POST /api/agents/{id}/stop` | 启停。冲突返回 409 `TWIN_AGENT_ALREADY_RUNNING`，确认后发送 `{"switch":true}` |
+| `GET/PUT/DELETE /api/connectors/{cid}/binding` | 查询、分配或解除归属。冲突返回 409 `CONNECTOR_ALREADY_BOUND`，确认换绑时在 `agent_id` 外加 `"reassign":true` |
+| `GET/POST /api/agents/{id}/connectors`、`DELETE /api/agents/{id}/connectors/{cid}` | 查询受管连接器、按 `connector_ids` 原子批量绑定或逐项解绑 |
+
+`/ws/events` 按工作区推送审计变更及 `agent_state`、`connector_binding`、`agent_action_required`。`POST /api/simulator/reply`、`/read`、`/recall` 与入站接口使用相同的会话标识。API 调用 `GET /api/registry/projection?target=codex` 可查看投影。
 
 ```bash
 .venv/bin/pytest -q
 .venv/bin/ruff check backend
+.venv/bin/ruff format --check backend
 cd frontend
 npm install
 npm run build

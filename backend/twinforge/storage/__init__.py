@@ -183,3 +183,21 @@ class Audit(Database):
             key: self.rows(f"SELECT * FROM {key} ORDER BY id DESC LIMIT ?", (limit,))
             for key in ("events", "decisions", "outbound", "feedback")
         }
+
+
+from .hosting import (
+    ConnectorAlreadyBoundError,
+    HostingError,
+    HostingStore,
+    TwinAgentAlreadyRunningError,
+)
+
+__all__ = [
+    "Audit",
+    "ConnectorAlreadyBoundError",
+    "Database",
+    "HostingError",
+    "HostingStore",
+    "TwinAgentAlreadyRunningError",
+    "now_ms",
+]

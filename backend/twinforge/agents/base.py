@@ -9,6 +9,7 @@ class AgentRequest(BaseModel):
     trace_id: str
     workspace_id: str
     user_payload: str
+    agent_id: str | None = None
     session: str = ""
     role: Literal["im_reply", "knowledge_qa"] = "im_reply"
     system_instructions: str = "你是代回助手。仅用给定材料简短中文回复。不承诺审批、价格或排期。"
@@ -35,6 +36,7 @@ class AgentResponse(BaseModel):
     model_used: str = ""
     citations: list[str] = []
     latency_ms: int = 0
+    reason_code: str = ""
 
 
 class AgentBackend(Protocol):
@@ -56,3 +58,28 @@ class MockBackend:
 
     async def close(self):
         pass
+
+
+def decode(line):
+    """Extract only assistant results. Never treat a tool event, usage or error as a reply."""
+    try:
+        frame = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(frame, dict):
+        return None
+    if frame.get("is_error") or frame.get("type") in ("error", "turn.failed"):
+        raise RuntimeError("底座返回错误")
+    if "action" in frame:
+        return AgentResponse.model_validate(frame)
+    result = frame.get("structured_output") or frame.get("result") or frame.get("response")
+    if frame.get("type") == "item.completed" and frame["item"].get("type") == "agent_message":
+        result = frame["item"]["text"]
+    if frame.get("type") == "text" and "part" in frame:
+        result = frame["part"]["text"]
+    if not result:
+        return None
+    if isinstance(result, str):
+        text = result.strip().removeprefix("```json").removesuffix("```").strip()
+        result = json.loads(text)
+    return AgentResponse.model_validate(result)

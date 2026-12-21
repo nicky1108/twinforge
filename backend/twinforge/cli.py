@@ -12,6 +12,7 @@ from .agents import CapabilityProbe
 from .api import create_app
 from .config import Settings, atomic_write
 from .runtime import Runtime
+from .storage import HostingStore
 
 
 @contextmanager
@@ -69,7 +70,10 @@ def main():
         return
     ws = settings.load(args.workspace)
     if args.command == "probe":
-        results = asyncio.run(CapabilityProbe(settings.directory(ws.workspace_id) / "runtime").run())
+        folder = settings.directory(ws.workspace_id)
+        results = asyncio.run(
+            CapabilityProbe(folder / "runtime", HostingStore(folder, ws.workspace_id)).run()
+        )
         result = [r.model_dump() for r in results.values()]
     elif args.command == "status" and (live := live_status(settings, ws.workspace_id)):
         result = live

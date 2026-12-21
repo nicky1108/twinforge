@@ -24,7 +24,8 @@ class Batch:
 
 
 class SilenceScheduler:
-    def __init__(self, ws, audit, connectors, router, graph, knowledge):
+    def __init__(self, ws, audit, connectors, router, graph, knowledge, hosting):
+        self.hosting = hosting
         self.ws = ws
         self.audit = audit
         self.connectors = connectors
@@ -74,6 +75,26 @@ class SilenceScheduler:
             else:
                 self._schedule(key, b)
 
+    def _route(self, event, batch_id=None):
+        route = self.hosting.resolve_route(event.connector_id)
+        reason = route["route_block_reason"]
+        if not reason:
+            return route
+        self.audit.decision(event, "route", "SKIPPED", reason, batch_id)
+        message = (
+            "连接器尚未绑定 Agent，请先分配归属"
+            if reason == "UNBOUND_CONNECTOR"
+            else f"归属 Agent（{route['agent_name']}）未启动，消息已暂停代回"
+        )
+        return {
+            **route,
+            "status": "skipped",
+            "reason": reason,
+            "code": reason,
+            "message": message,
+            "trace_id": event.trace_id,
+        }
+
     async def inbound(self, e, window=None):
         if e.workspace_id != self.ws.workspace_id or e.platform != e.connector_id:
             raise ValueError("事件不属于当前工作区或连接器")
@@ -109,6 +130,9 @@ class SilenceScheduler:
             return done("SKIPPED" if e.is_read else "SIGNAL", reason)
         if reason := filter_reason(e, self.policy, self.audit.hash):
             return done("SKIPPED", reason)
+        route = self._route(e)
+        if not route["routable"]:
+            return route
         if key in self.sending:
             return done("SKIPPED", "IN_FLIGHT")
         until, count = self.cooldowns.get(key, (0, 0))
@@ -188,9 +212,13 @@ class SilenceScheduler:
             if not await guard("silence_expire"):
                 return
             self._decision(b, "PROCEED", "NO_TAKEOVER")
+            route = self._route(event, b.id)
+            if not route["routable"]:
+                return
             b.stage = "generate"
             request = AgentRequest(
                 trace_id=event.trace_id,
+                agent_id=route["agent_id"],
                 workspace_id=event.workspace_id,
                 session=self.audit.hash(digest(*key, event.trust_zone)),
                 context_blocks=context["blocks"],
@@ -199,6 +227,12 @@ class SilenceScheduler:
             answer = await self.router.generate(request)
             if not current():
                 return
+            if request.agent_id == "qwenwork-ma" and answer.reason_code in (
+                "MA_ACTION_REQUIRED",
+                "MA_CONTENT_BLOCKED",
+            ):
+                self._decision(b, "SKIPPED", answer.reason_code)
+                return
             if redact(answer.reply_text) != answer.reply_text:
                 self._decision(b, "SKIPPED", "SENSITIVE_REPLY")
                 return
@@ -206,6 +240,12 @@ class SilenceScheduler:
                 self._decision(b, "SKIPPED", "AGENT_DECLINED")
                 return
             if not await guard("pre_send"):
+                return
+            current_route = self._route(event, b.id)
+            if not current_route["routable"]:
+                return
+            if current_route["agent_id"] != request.agent_id:
+                self._decision(b, "SKIPPED", "ROUTE_CHANGED")
                 return
             if not self.policy.work_hours.active():
                 self._decision(b, "SKIPPED", "WORK_HOURS_OFF")
@@ -235,6 +275,10 @@ class SilenceScheduler:
                     )
                 self.audit.finish(idem, status)
                 self._decision(b, status, "AUTO_REPLY" if status == "SENT" else status)
+        except asyncio.CancelledError:
+            if current() and b.stage == "generate":
+                self._decision(b, "SKIPPED", "AGENT_CANCELLED")
+            raise
         except Exception:  # noqa: BLE001 - fail closed without logging third-party payloads
             if current():
                 self._decision(
