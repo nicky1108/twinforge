@@ -9,7 +9,8 @@ TwinForge 是一套本地优先的个人 IM 代回服务。守护进程负责收
 使用 macOS 或 Linux、Python 3.12+ 及带 FTS5 的 SQLite。仓库随附已构建的控制台，直接运行只需 Python。
 
 ```bash
-cd /workspace/twinforge
+git clone https://github.com/nicky1108/twinforge.git
+cd twinforge
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 .venv/bin/twinforge serve

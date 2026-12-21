@@ -1,9 +1,9 @@
 ---
 project: twinforge
-stage: READY_FOR_REVIEW
-updated_at: 2026-12-21 11:12 +08:00
+stage: PHASE1_ACCEPTED
+updated_at: 2026-12-21 13:40 +08:00
 updated_by: Linux / Codex
-next_owner: agy
+next_owner: maintainer
 ttl_days: 7
 ---
 
@@ -23,7 +23,7 @@ ttl_days: 7
 
 ## 4. 验证结果
 
-- `.venv/bin/pytest -q` 通过 49 项。`ruff check backend`、`ruff format --check backend` 与 `pip check` 通过。
+- `.venv/bin/pytest -q` 通过 104 项。`ruff check backend`、`ruff format --check backend` 与 `pip check` 通过。
 - `cd frontend && npm install && npm run build` 成功，产物为 `backend/twinforge/web_static/`。wheel 含控制台、声明式模板与 19 份示例 Markdown。
 - `twinforge serve --host 127.0.0.1 --port 18787` 实测首页、静态资源、健康、底座、图谱、模拟入站、已读打断和审计。重复入站去重，连续追问合并，确认只外发一次。测试结束已停服。
 - Chrome 桌面与手机宽度均能访问全部六页。已实操工作区切换、消息打断、合并追踪、反馈、底座配置、图谱重建、知识增量索引与配置启停。
@@ -31,7 +31,7 @@ ttl_days: 7
 
 ## 5. 分支和提交
 
-独立仓库 `twinforge`，分支 `main`，初始无提交。本次文件留在工作树，未提交、未推送。主要改动在 `backend/`、`frontend/`、`examples/sample-graph/` 和根目录项目配置。
+独立仓库 `twinforge`，分支 `main`，Phase 1 已本地提交；开源发布到 GitHub `nicky1108/twinforge`。主要改动在 `backend/`、`frontend/`、`examples/sample-graph/` 和根目录项目配置。
 
 ## 6. 阻塞项与风险
 
@@ -41,5 +41,5 @@ ttl_days: 7
 
 - [x] 已按产品规格和任务中确认的架构实施
 - [x] Codex 实现与本地自测完成
-- [ ] agy 目标环境验收与合并
+- [x] agy 验收通过（钉钉 dws 契约修复后二次验收 PASS）
 
