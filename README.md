@@ -139,7 +139,7 @@ orchestration:
 - **钉钉机器人模式**。`mode: webhook` 在 `POST /api/webhooks/dingtalk` 校验机器人回调时间戳与签名，经 OpenAPI 发送文本。该模式无法主动查询本人已读状态，可见的真人介入信息取决于平台推送范围。
 - **飞书**。`POST /api/webhooks/feishu` 支持 v2、URL 验证、Verification Token 和[签名验证](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/receive-and-handle-callbacks)。配置 Encrypt Key 时填写 `signing_secret_ref`，否则保留默认 `null`。使用应用机器人 Open ID 匹配群 @。配置主人 Open ID 及读取权限后，通过历史发言和撤回事件复检，普通会话不假设有本人已读能力。发送走消息回复接口。可提供访问令牌，也可设置 `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET` 自动获取应用令牌。可选[官方 SDK 长连接](https://open.feishu.cn/document/server-side-sdk/python--sdk/handle-events)使用 `.venv/bin/pip install -e ".[feishu]"`，设置上述两个环境变量和 `mode: ws`。
 - **媒体**。可给 `media.voice_to_text` 和 `media.image_to_text` 分别配置受信任本机可执行文件的绝对路径。处理器接收一个临时文件路径，向标准输出写 UTF-8 转写或摘要。支持含媒体句柄的 dws 和飞书消息，默认超时 20 秒，未配置时保守跳过。仓库不捆绑 ASR 或视觉模型。
-- **本地 Agent**。在「Agent 底座」选择 ACP 或 CLI。探针依据版本、帮助输出与 ACP `initialize` 握手识别能力。CLI 的常驻模式需要支持双向 `stream-json`。每个本地底座使用隔离的 HOME，按需指定透传的环境变量名。链接校验不代表模型有调用权限或额度。仅配置受信任的可执行文件与工作目录。
+- **本地 Agent**。在「Agent 底座」选择 ACP 或 CLI。探针依据版本、帮助输出与 ACP `initialize` 握手识别能力。CLI 的常驻模式需要支持双向 `stream-json`。每个本地底座执行任务时使用隔离的 HOME，按需指定透传的环境变量名。链接校验不代表模型有调用权限或额度。仅配置受信任的可执行文件与工作目录。
 - **模板与扩展**。`opencode/hermes/dsh/codebuddy/qoder` 使用[声明式模板](backend/twinforge/agents/templates.yaml)，需针对本机版本验证参数与权限。注册表支持全局和工作区声明，同名工作区声明优先。`env_refs` 格式如 `{"API_KEY":"${MY_API_KEY}"}`。控制台生成配置与技能文件预览，保留凭据引用，不执行 MCP 服务、不修改宿主 CLI 全局配置。在线文档四类适配器为预留接口，当前不联网同步。
 
 ### 托管与连接器归属
@@ -162,6 +162,10 @@ orchestration:
 两项都可手动输入模型 ID，千问办公 MA 使用会话模式值。留空表示使用底座默认值。图谱槽位独立，留空时不会继承回复模型。升级至 `runtime.db` v3 时，旧 `model` 回填至 `reply_model` 并继续镜像，图谱槽位留空。
 
 控制台展示实际来源与获取时间。ACP 优先读取协议返回的模型信息，缺失时尝试对应 CLI。agy 和 OpenCode 执行 `models`，Codex 优先只读 `${CODEX_HOME:-~/.codex}/models_cache.json`，其他 CLI 依据帮助中声明的查询命令探测。MA 读取 `/session-modes` 并结合远端 Agent 的 `model.mode`。只有 Mock 提供内置演示选项。列表为空时，界面会说明原因并提供手动输入。点击「重新获取模型列表」可跳过 5 分钟的内存缓存。目录只表示上游返回的选项，实际权限以调用结果为准。
+
+查询本地模型时，TwinForge 保留当前系统账号的 `HOME`、XDG 目录及 `CODEX_HOME` 等配置，让 Agent 能读取已有登录状态和提供商配置。出现认证提示时，请用运行 TwinForge 的系统账号登录对应 CLI，再重新获取列表。
+
+模型查询默认超时为 CLI 20 秒、ACP 12 秒。在 TwinForge 进程环境中设置 `TWINFORGE_MODEL_DISCOVERY_TIMEOUT` 可统一调整，也可用 `TWINFORGE_CLI_MODEL_DISCOVERY_TIMEOUT` 和 `TWINFORGE_ACP_MODEL_DISCOVERY_TIMEOUT` 分别设置。分项设置优先，单位为秒，非法值回退到相应的默认值。
 
 知识召回将指定披露域内检索到的片段交给运行中的 Agent。图谱梳理使用脱敏材料及关联图谱上下文，只返回实体、关系与洞察建议，不改写 Markdown。两个接口在没有运行中 Agent 时均返回 409 `NO_RUNNING_AGENT`。
 

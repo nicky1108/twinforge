@@ -20,8 +20,7 @@ NAMES = {key: value["display_name"] for key, value in TEMPLATES.items()} | {
 }
 
 
-def environment(folder, passthrough=()):
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+def _base_environment(passthrough):
     allowed = {
         "PATH",
         "LANG",
@@ -37,8 +36,30 @@ def environment(folder, passthrough=()):
         "SSL_CERT_FILE",
         *passthrough,
     }
+    return {key: value for key, value in os.environ.items() if key in allowed}
+
+
+def discovery_environment(passthrough=()):
+    """Let read-only model queries see the user's existing agent profiles."""
+    profiles = {
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "CODEX_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "HERMES_HOME",
+        "OPENCODE_CONFIG",
+        "OPENCODE_CONFIG_DIR",
+    }
+    return _base_environment(profiles.union(passthrough))
+
+
+def environment(folder, passthrough=()):
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     return {
-        **{key: value for key, value in os.environ.items() if key in allowed},
+        **_base_environment(passthrough),
         "HOME": str(folder),
         "CODEX_HOME": str(folder / ".codex"),
         "XDG_CONFIG_HOME": str(folder / ".config"),

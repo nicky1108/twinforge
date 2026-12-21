@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 import os
 import re
 from contextlib import suppress
@@ -16,11 +17,17 @@ from twinforge.storage import now_ms
 
 from .acp import ACPClient, ACPMethodUnsupported, declares, sanitize
 from .ma_openapi import MA_ID, MAOpenAPIError, fetch_ma_session_modes
-from .probe import TEMPLATES, inspect_command
+from .probe import TEMPLATES, discovery_environment, inspect_command
 
 _MAX_BYTES = 2 * 1024 * 1024
 _MODEL_ID = TypeAdapter(ModelId)
 _ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
+_AUTH_REQUIRED = re.compile(
+    r"\b(?:sign[\s-]?in|log[\s-]?in|not (?:logged|signed) in|unauthori[sz]ed|unauthenticated|"
+    r"auth(?:entication)? (?:is )?(?:required|failed))\b|未登录|请(?:先)?登录|需要认证|认证失败",
+    re.IGNORECASE,
+)
+_DISCOVERY_TIMEOUTS = {"cli": 20.0, "acp": 12.0}
 _FAST = {"mini", "flash", "lite", "haiku", "nano", "fast", "economy"}
 _LIGHT = _FAST | {"turbo", "small", "quick", "spark", "7b", "8b"}
 _HIGH = {
@@ -72,6 +79,18 @@ def unavailable(reason, status="error"):
         model_list_status=status,
         model_list_message=f"未从该 Agent 获取到模型列表（{redact(reason)[:240]}），请手动输入模型 ID 或点击重新获取",
     )
+
+
+def _discovery_timeout(protocol):
+    raw = os.getenv(
+        f"TWINFORGE_{protocol.upper()}_MODEL_DISCOVERY_TIMEOUT",
+        os.getenv("TWINFORGE_MODEL_DISCOVERY_TIMEOUT", ""),
+    )
+    with suppress(ValueError):
+        seconds = float(raw)
+        if math.isfinite(seconds) and seconds > 0:
+            return seconds
+    return _DISCOVERY_TIMEOUTS[protocol]
 
 
 def _words(option):
@@ -193,10 +212,11 @@ def _acp_options(payload):
 
 async def _acp_models(argv, cwd, env, factory, initialized):
     client = initialized or ACPClient(argv, cwd, env, process_factory=factory)
+    timeout = _discovery_timeout("acp")
     try:
-        async with asyncio.timeout(6):
+        async with asyncio.timeout(timeout):
             if not initialized:
-                await client.start(timeout=6)
+                await client.start(timeout=timeout)
             caps = client.capabilities
             items = [*_acp_options(client.initial_models), *_acp_options(caps)]
             if not items:
@@ -267,6 +287,7 @@ def _command_rows(text, parser):
         uid = parts[0].strip()
         if (
             (parser == "tsv" and len(parts) < 2)
+            or (len(parts) == 1 and _AUTH_REQUIRED.fullmatch(uid.rstrip(".!")))
             or uid.lower().rstrip(":")
             in {
                 "id",
@@ -297,17 +318,23 @@ def _command_rows(text, parser):
     return rows
 
 
-async def _cli_models(aid, binary, cwd, env, factory):
+async def _cli_models(aid, binary, cwd, env, factory, *, acp_error=""):
+    def failure(reason, status="error"):
+        if acp_error:
+            return unavailable(f"{acp_error}，{reason}")
+        return unavailable(reason, status)
+
     manifest = TEMPLATES[aid]
     empty_cache = False
     if aid == "codex":
         override = os.getenv("TWINFORGE_CODEX_MODELS_CACHE")
-        home = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex")
+        codex_home = env.get("CODEX_HOME")
+        home = Path(codex_home) if codex_home else Path(env.get("HOME") or Path.home()) / ".codex"
         path = Path(override) if override else home / manifest["local_models_cache"]
         try:
             rows = await asyncio.to_thread(_read_cache, path)
         except (ValueError, TypeError, OSError, RecursionError):
-            return unavailable("Codex 本地模型缓存损坏、过大或无法读取")
+            return failure("Codex 本地模型缓存损坏、过大或无法读取")
         if rows is not None:
             items = list(_options(rows, "cli_local_cache", env=env))
             if items:
@@ -317,34 +344,48 @@ async def _cli_models(aid, binary, cwd, env, factory):
             empty_cache = True
     if not binary:
         if empty_cache:
-            return unavailable("本地缓存没有可见模型", "empty")
-        return unavailable("未找到可执行文件或可用的本地模型缓存", "unsupported")
+            return failure("CLI 本地缓存没有可见模型", "empty")
+        return failure("未找到 CLI 可执行文件或可用的本地模型缓存", "unsupported")
+    timeout = _discovery_timeout("cli")
     args = manifest.get("models_command")
     if not args:
-        ok, help_text, _ = await inspect_command([binary, "--help"], cwd, env, factory=factory)
+        ok, help_text, err = await inspect_command([binary, "--help"], cwd, env, timeout, factory)
         if not ok:
-            return unavailable("无法读取 CLI 帮助信息")
+            if err == "探测超时":
+                return failure("CLI 模型查询超时（读取帮助信息）")
+            if _AUTH_REQUIRED.search(_ANSI.sub("", help_text)):
+                return failure("CLI 未登录或需要认证")
+            return failure("无法读取 CLI 帮助信息")
         if re.search(r"(?m)^\s*models(?:\s|$)|\bcommands:\s*models\b", help_text, re.IGNORECASE):
             args = ["models"]
         elif re.search(r"(?:^|\s)--list-models(?:[\s,=]|$)", help_text):
             args = ["--list-models"]
         else:
-            return unavailable("当前 CLI 未提供模型查询接口", "unsupported")
+            return failure("当前 CLI 未提供模型查询接口", "unsupported")
     ok, output, err = await inspect_command(
-        [binary, *args], cwd, env, 6, factory, stdout_only=True, limit=_MAX_BYTES
+        [binary, *args], cwd, env, timeout, factory, stdout_only=True, limit=_MAX_BYTES
     )
+    if not ok and err == "探测超时":
+        return failure("CLI 模型查询超时")
+    diagnostic = _ANSI.sub("", output + "\n" + err)
     unknown = re.search(
         r"(?i)(?:unknown|unrecognized|invalid|unexpected|no such) (?:sub)?(?:command|argument|option)|未知命令",
-        output + "\n" + err,
+        diagnostic,
     )
-    if unknown or not ok:
+    if ok and not unknown:
+        rows = _command_rows(output, manifest["models_parser"])
+        items = list(_options(rows, "cli_command", env=env))
+        if items:
+            return _catalog(items)
+    if _AUTH_REQUIRED.search(diagnostic):
+        return failure("CLI 未登录或需要认证")
+    if unknown or (aid == "codex" and not ok and not err):
         if empty_cache:
-            return unavailable("本地缓存没有可见模型，命令查询也未返回模型", "empty")
-        if unknown or (aid == "codex" and not ok and not err):
-            return unavailable("当前 CLI 不支持模型查询命令", "unsupported")
-        return unavailable("CLI 模型查询超时" if err == "探测超时" else "CLI 模型查询命令执行失败")
-    rows = _command_rows(output, manifest["models_parser"])
-    return _catalog(_options(rows, "cli_command", env=env))
+            return failure("本地缓存没有可见模型，当前 CLI 不支持模型查询命令", "empty")
+        return failure("当前 CLI 不支持模型查询命令", "unsupported")
+    if not ok:
+        return failure("CLI 模型查询命令执行失败")
+    return failure("CLI 查询成功，但没有返回可用的模型项", "empty")
 
 
 async def discover_models(
@@ -380,19 +421,24 @@ async def discover_models(
                     *_options([mode], "ma_openapi_agent", current=mode),
                 ]
             )
-        acp_failed = False
+        if env is None:
+            env = discovery_environment()
+        acp_error = ""
         if protocol == "acp" and (acp_client or (acp_command and binary)):
             try:
                 items = await _acp_models(acp_command, cwd, env, process_factory, acp_client)
-            except (OSError, ValueError, RuntimeError, TimeoutError, TypeError, AttributeError):
-                acp_failed = True
+            except TimeoutError:
+                acp_error = "ACP 模型查询超时"
+            except (OSError, ValueError, RuntimeError, TypeError, AttributeError, KeyError) as exc:
+                # Only report a fixed category. Protocol errors can contain credentials.
+                if _AUTH_REQUIRED.search(_ANSI.sub("", str(exc))):
+                    acp_error = "ACP 认证失败"
+                else:
+                    acp_error = "ACP 模型查询失败"
             else:
                 if items:
                     return _catalog(items)
-        result = await _cli_models(agent_id, binary, cwd, env, process_factory)
-        if acp_failed and not result.available_models:
-            return unavailable("ACP 模型查询失败，CLI 也未获取到模型")
-        return result
+        return await _cli_models(agent_id, binary, cwd, env, process_factory, acp_error=acp_error)
     except MAOpenAPIError as exc:
         return unavailable(str(exc))
     except (ValueError, OSError, TypeError, AttributeError, KeyError, RuntimeError):

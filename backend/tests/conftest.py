@@ -12,8 +12,19 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
-    monkeypatch.delenv("TWINFORGE_CODEX_MODELS_CACHE", raising=False)
     for name in (
+        "TWINFORGE_CODEX_MODELS_CACHE",
+        "TWINFORGE_MODEL_DISCOVERY_TIMEOUT",
+        "TWINFORGE_CLI_MODEL_DISCOVERY_TIMEOUT",
+        "TWINFORGE_ACP_MODEL_DISCOVERY_TIMEOUT",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "HERMES_HOME",
+        "OPENCODE_CONFIG",
+        "OPENCODE_CONFIG_DIR",
         "MA_WORKSPACE_TOKEN",
         "MA_TEST_TOKEN",
         "GEMINI_API_KEY",

@@ -14,7 +14,15 @@ from .acp import ACPClient, finish, probe_acp_initialize
 from .base import AgentBackend, MockBackend, model_slot
 from .ma_openapi import MA_ID, MAOpenAPIClient, resolve_ma_token, verify_ma_connection
 from .models import ModelCatalogResult, discover_models, unavailable
-from .probe import BINARIES, NAMES, TEMPLATES, CapabilityProbe, environment, executable
+from .probe import (
+    BINARIES,
+    NAMES,
+    TEMPLATES,
+    CapabilityProbe,
+    discovery_environment,
+    environment,
+    executable,
+)
 from .runtime import CLIBackend
 
 
@@ -257,8 +265,8 @@ class AgentHostManager:
             )
         try:
             binary = self._binary(aid, config["binary_path"])
-            folder, cwd = self._paths(aid, config["workdir"])
-            env = environment(folder, config["env_passthrough"])
+            _, cwd = self._paths(aid, config["workdir"])
+            env = discovery_environment(config["env_passthrough"])
         except (RuntimeError, OSError):
             return unavailable("无法访问可执行文件或工作目录")
         return await discover_models(
@@ -410,14 +418,16 @@ class AgentHostManager:
                 if not item.acp_command:
                     raise failed("未检测到 ACP 启动命令", stderr_tail=stderr)
 
+                # This temporary process also serves the model query after initialize.
+                model_env = discovery_environment(link.env_passthrough)
+
                 async def read_models(client):
-                    # Probe the verified process once. No inference prompt is sent.
                     response["model_catalog"] = await discover_models(
                         aid,
                         protocol,
                         binary=binary,
                         cwd=cwd,
-                        env=env,
+                        env=model_env,
                         acp_client=client,
                         process_factory=self._process_factory,
                     )
@@ -425,7 +435,7 @@ class AgentHostManager:
                 handshake = await probe_acp_initialize(
                     [*item.acp_command, *link.command_args],
                     cwd,
-                    env,
+                    model_env,
                     timeout=8,
                     process_factory=self._process_factory,
                     on_ready=read_models,

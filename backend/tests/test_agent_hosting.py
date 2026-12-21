@@ -14,6 +14,8 @@ from fastapi.testclient import TestClient
 from ma_openapi_stub import MAStub
 from twinforge.agents import AgentRequest, CapabilityProbe, MAOpenAPIError
 from twinforge.agents.ma_openapi import MA_ID
+from twinforge.agents.models import _discovery_timeout, discover_models
+from twinforge.agents.probe import environment, inspect_command
 from twinforge.api import create_app
 from twinforge.config import AgentLinkInput, AgentSettings, Routing, Settings
 from twinforge.connectors.base import DeliveryReceipt
@@ -44,12 +46,17 @@ def result(i,data):
 def pid():
     with open(__file__+".pid","w") as f:
         f.write(str(os.getpid()))
+def check_profile():
+    for name, value in scenario.get("profile", {}).items():
+        assert os.environ.get(name) == value, name
 if "--version" in args:
     print("1.2.3")
 elif "--help" in args:
     print("--stdio --sandbox" if "acp" in args else HELP)
 elif args in (["models"],["--list-models"]):
     log(query=args)
+    check_profile()
+    time.sleep(scenario.get("cli_delay", 0))
     if scenario.get("check_proxy"):
         assert os.environ["HTTPS_PROXY"] == "http://127.0.0.1:3141"
         assert os.environ["http_proxy"] == "http://127.0.0.1:3142"
@@ -71,6 +78,11 @@ elif "acp" in args or "--acp" in args:
             result(i,{"protocolVersion":1,"agentInfo":{"name":"local"},"agentCapabilities":{},
                       **scenario.get("initialize",{})})
         elif method=="session/new":
+            check_profile()
+            time.sleep(scenario.get("acp_delay", 0))
+            if scenario.get("acp_error"):
+                emit({"jsonrpc":"2.0","id":i,"error":{"message":scenario["acp_error"]}})
+                continue
             result(i,{"sessionId":"session",**scenario.get("new",{})})
         elif method=="models/list":
             result(i,scenario["list"])
@@ -794,6 +806,152 @@ def catalog_ids(catalog, source):
 
 
 @pytest.mark.parametrize(
+    "aid,link,source",
+    [("agy", ACP, "acp_protocol"), ("agy", ACP, "cli_command"), ("opencode", CLI, "cli_command")],
+)
+async def test_model_discovery_user_profile(runtime, tmp_path, monkeypatch, aid, link, source):
+    install(tmp_path, aid)
+    profile = {
+        "HOME": str(tmp_path),
+        "PATH": str(tmp_path),
+        "XDG_CONFIG_HOME": str(tmp_path / "config"),
+        "XDG_DATA_HOME": str(tmp_path / "data"),
+        "XDG_CACHE_HOME": str(tmp_path / "cache"),
+        "CODEX_HOME": str(tmp_path / "custom-codex"),
+        "CLAUDE_CONFIG_DIR": str(tmp_path / "claude"),
+        "HERMES_HOME": str(tmp_path / "hermes"),
+        "TEST_PASSTHROUGH": "allowed",
+    }
+    for key, value in profile.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("TEST_UNRELATED", "excluded")
+    scenario(
+        tmp_path,
+        aid,
+        profile={**profile, "TEST_UNRELATED": None},
+        new={"availableModels": ["profile/model"]},
+        acp_error="Authentication required" if source == "cli_command" else None,
+        output="profile/model\tModel",
+    )
+    host = runtime.hosting
+    config = AgentLinkInput(**link, env_passthrough=["TEST_PASSTHROUGH"])
+    for action in (host.verify, host.link):
+        result = await action(aid, config)
+        assert catalog_ids(result["model_catalog"], source) == ["profile/model"]
+    assert catalog_ids(await host.get_models(aid, refresh=True), source) == ["profile/model"]
+    folder = host.probe.folder / aid / "im_reply"
+    isolated = environment(folder, config.env_passthrough)
+    assert isolated["HOME"] == str(folder) and isolated["CODEX_HOME"] == str(folder / ".codex")
+    assert isolated["XDG_CONFIG_HOME"] == str(folder / ".config")
+    assert "XDG_DATA_HOME" not in isolated and "XDG_CACHE_HOME" not in isolated
+
+
+def test_model_discovery_timeout_overrides(monkeypatch):
+    assert _discovery_timeout("cli") == 20
+    assert _discovery_timeout("acp") == 12
+    monkeypatch.setenv("TWINFORGE_MODEL_DISCOVERY_TIMEOUT", "25.5")
+    assert _discovery_timeout("cli") == _discovery_timeout("acp") == 25.5
+    monkeypatch.setenv("TWINFORGE_CLI_MODEL_DISCOVERY_TIMEOUT", "30")
+    assert _discovery_timeout("cli") == 30 and _discovery_timeout("acp") == 25.5
+    monkeypatch.setenv("TWINFORGE_ACP_MODEL_DISCOVERY_TIMEOUT", "18")
+    assert _discovery_timeout("cli") == 30 and _discovery_timeout("acp") == 18
+
+
+@pytest.mark.parametrize("value", ["", "bad", "0", "-2", "NaN", "inf"])
+def test_invalid_model_discovery_timeout(monkeypatch, value):
+    monkeypatch.setenv("TWINFORGE_MODEL_DISCOVERY_TIMEOUT", value)
+    assert _discovery_timeout("cli") == 20 and _discovery_timeout("acp") == 12
+    monkeypatch.setenv("TWINFORGE_MODEL_DISCOVERY_TIMEOUT", "30")
+    for protocol in ("CLI", "ACP"):
+        monkeypatch.setenv(f"TWINFORGE_{protocol}_MODEL_DISCOVERY_TIMEOUT", value)
+    assert _discovery_timeout("cli") == 20 and _discovery_timeout("acp") == 12
+
+
+async def test_model_discovery_dual_timeout_and_cleanup(tmp_path, monkeypatch):
+    binary = install(tmp_path)
+    scenario(tmp_path, acp_delay=10, cli_delay=10, output="too-late\tModel")
+    monkeypatch.setenv("TWINFORGE_MODEL_DISCOVERY_TIMEOUT", "0.3")
+    async with asyncio.timeout(5):
+        result = await discover_models(
+            "agy", "acp", binary=binary, acp_command=[binary, "acp"], cwd=tmp_path
+        )
+    empty_catalog(result.model_dump(), "error")
+    assert "ACP 模型查询超时" in result.model_list_message
+    assert "CLI 模型查询超时" in result.model_list_message
+    pids = {call["pid"] for call in calls(tmp_path)}
+    assert len(pids) == 2
+    for pid in pids:
+        gone(pid)
+
+
+@pytest.mark.parametrize(
+    "acp_error,cli_error,acp_reason,cli_reason",
+    [
+        (
+            "Authentication required",
+            "Please sign in to view available models.",
+            "ACP 认证失败",
+            "CLI 未登录",
+        ),
+        ("Unauthorized", "unknown command", "ACP 认证失败", "CLI 不支持"),
+        ("denied", "exit", "ACP 模型查询失败", "CLI 模型查询命令执行失败"),
+    ],
+)
+def test_model_discovery_dual_failure(
+    client, tmp_path, caplog, acp_error, cli_error, acp_reason, cli_reason
+):
+    install(tmp_path)
+    private = "synthetic-diagnostic-only"
+    scenario(
+        tmp_path, acp_error=f"{acp_error} {private}", output="", stderr=f"{cli_error} {private}", exit=1
+    )
+    response = client.post("/api/agents/agy/link", json=ACP)
+    catalog = response.json()["model_catalog"]
+    empty_catalog(catalog, "error")
+    message = catalog["model_list_message"]
+    assert acp_reason in message and cli_reason in message and len(message) <= 240
+    assert private not in response.text and private not in caplog.text
+    folder = client.app.state.runtimes["default"].folder
+    assert all(private.encode() not in file.read_bytes() for file in folder.glob("runtime.db*"))
+
+
+@pytest.mark.parametrize(
+    "text,code",
+    [
+        ("LOGIN required", 1),
+        ("not logged in", 1),
+        ("请先登录", 1),
+        ("Unauthorized", 0),
+        ("Loading...\n\033[31mUnauthorized\033[0m", 0),
+    ],
+)
+async def test_model_discovery_auth_on_stdout(tmp_path, text, code):
+    binary = install(tmp_path, "opencode")
+    scenario(tmp_path, "opencode", output=text, exit=code)
+    result = await discover_models("opencode", "cli", binary=binary, cwd=tmp_path)
+    empty_catalog(result.model_dump(), "error")
+    assert "CLI 未登录或需要认证" in result.model_list_message
+
+
+async def test_model_discovery_partial_provider_auth_warning(tmp_path):
+    binary = install(tmp_path, "opencode")
+    scenario(tmp_path, "opencode", output="configured/model", stderr="Other provider: please login")
+    result = await discover_models("opencode", "cli", binary=binary, cwd=tmp_path)
+    assert catalog_ids(result.model_dump(), "cli_command") == ["configured/model"]
+
+
+async def test_inspect_command_devnull_and_drains_past_output_limit(tmp_path):
+    script = """
+import os, sys
+assert os.path.samefile(0, os.devnull)
+sys.stdout.write("x" * 3_000_000)
+sys.stderr.write("y" * 3_000_000 + "tail")
+"""
+    ok, text, err = await inspect_command([sys.executable, "-c", script], tmp_path, {}, limit=64)
+    assert ok and len(text) < 9000 and err.endswith("tail")
+
+
+@pytest.mark.parametrize(
     "field", ["models", "availableModels", "configOptions", "caps", "list", "fallback"]
 )
 def test_t33_acp_discovery(tmp_path, field):
@@ -839,6 +997,14 @@ def test_t34_agy_tsv_proxy_and_redaction(tmp_path, monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "opaque-synthetic-value")
     scenario(
         tmp_path,
+        profile={
+            "HOME": str(tmp_path),
+            "XDG_CONFIG_HOME": None,
+            "XDG_DATA_HOME": None,
+            "XDG_CACHE_HOME": None,
+            "CLAUDE_CONFIG_DIR": None,
+            "HERMES_HOME": None,
+        },
         check_proxy=True,
         stderr="not-a-model\tprivate",
         output=(
