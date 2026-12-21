@@ -32,7 +32,7 @@ import "./style.css";
 const navigation = [
   ["overview", "运行总览", LayoutDashboard, Dashboard],
   ["connectors", "IM 连接器", MessagesSquare, Connectors],
-  ["agents", "CLI 底座", BotMessageSquare, Agents],
+  ["agents", "Agent 底座", BotMessageSquare, Agents],
   ["context", "个人图谱", Network, Graph],
   ["knowledge", "知识源", Database, Knowledge],
   ["registry", "MCP 与技能", Blocks, Registry],

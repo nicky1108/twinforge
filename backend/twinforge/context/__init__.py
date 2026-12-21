@@ -8,6 +8,7 @@ from pathlib import Path
 import yaml
 
 from twinforge.config import digest
+from twinforge.context.workbench import build_workbench
 from twinforge.privacy import redact
 from twinforge.storage import Database
 from twinforge.storage.fts import expression, terms
@@ -178,6 +179,15 @@ class ContextEngine(Database):
             "relationships": self.rows("SELECT * FROM relationships"),
             "predicates": sorted(self.predicates),
         }
+
+    def workbench(self):
+        # Keep all three reads on one snapshot even if a rebuild commits mid-request.
+        with self.connect() as db:
+            db.execute("BEGIN")
+            entities = [public(row) for row in db.execute("SELECT * FROM entities ORDER BY name,id")]
+            edges = [dict(row) for row in db.execute("SELECT * FROM relationships ORDER BY as_of DESC")]
+            profile = dict(db.execute("SELECT name,content FROM profile"))
+        return build_workbench(entities, edges, profile)
 
     def search(self, q, sender="", limit=20, zone="owner_self"):
         results = {}

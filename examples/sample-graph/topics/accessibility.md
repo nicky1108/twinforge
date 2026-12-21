@@ -10,7 +10,7 @@ graph:
   relationships:
   - predicate: 源自
     object: '[[原型评审]]'
-    evidence: 2026-06-05 · 无障碍设计 · 示例档案登记源自关系：原型评审
+    evidence: 2026-06-05 · 无障碍设计 · 评审现场发现焦点提示过淡，补充了键盘顺序与对比度要求
     confidence: high
     status: confirmed
     as_of: '2026-06-05'

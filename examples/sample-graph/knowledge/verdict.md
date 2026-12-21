@@ -11,7 +11,7 @@ graph:
   relationships:
   - predicate: 源自
     object: '[[原型评审]]'
-    evidence: 2026-06-05 · 试点结论 · 示例档案登记源自关系：原型评审
+    evidence: 2026-06-05 · 试点结论 · 评审会上确认首批试点只开放只读检索
     confidence: high
     status: confirmed
     as_of: '2026-06-05'

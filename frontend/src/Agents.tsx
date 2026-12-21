@@ -68,7 +68,7 @@ export default function Agents({ rev }: RevProps) {
         select("");
       }
       load();
-      notify(body ? "底座配置已保存" : "已完成探测");
+      notify(body ? "Agent 底座配置已保存" : "已完成探测");
     } catch (e) {
       notify(e);
     } finally {
@@ -78,8 +78,8 @@ export default function Agents({ rev }: RevProps) {
   return (
     <>
       <Heading
-        title="CLI 底座"
-        subtitle="探测本机可执行文件与协议，登录状态以实际调用为准。"
+        title="Agent 底座"
+        subtitle="配置主备 Agent 底座，探测本机可执行文件与协议。登录状态以实际调用为准。"
       >
         <button onClick={() => submit()} disabled={busy}>
           <RefreshCw className={busy ? "spin" : ""} />
@@ -127,7 +127,7 @@ export default function Agents({ rev }: RevProps) {
             <thead>
               <tr>
                 {[
-                  "底座",
+                  "Agent 底座",
                   "探测状态",
                   "版本",
                   "执行协议",

@@ -6,11 +6,9 @@ TwinForge 是一套本地优先的个人 IM 代回服务。守护进程负责收
 
 ## 快速启动
 
-使用 macOS 或 Linux、Python 3.12+ 及带 FTS5 的 SQLite。仓库随附已构建的控制台，直接运行只需 Python。
+使用 macOS 或 Linux、Python 3.12+ 及带 FTS5 的 SQLite。仓库随附已构建的控制台，直接运行只需 Python。克隆本仓库或下载源码后，在项目根目录执行以下命令。
 
 ```bash
-git clone https://github.com/nicky1108/twinforge.git
-cd twinforge
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 .venv/bin/twinforge serve
@@ -32,7 +30,7 @@ python3 -m venv .venv
 1. 在「运行总览」点击「发送测试消息」。默认等待 5 秒，观察「实时事件」「决策记录」「外发记录」。点开已代回的记录可提交反馈。
 2. 在「IM 连接器」切到「群聊 @」，将静默窗口设为 2～10 秒。连续点两条预设问题，观察合并条数和倒计时重置。等到期后只生成一条带 `[AI分身代回]` 的回复。
 3. 再发一条，在到期前点击「真人手回」或「本人已读」，对应批次立即取消。「撤回」只移除目标消息。单聊和群聊各有独立历史，进程内最多保留 300 项模拟记录。
-4. 在「个人图谱」检索“小林”，点选相邻实体，或对“星桥计划”试装上下文。可在「知识源」挂载 `examples/sample-graph` 的绝对路径，切到外部会话验证披露范围。在「MCP 与技能」新增声明、启停并切换投影目标。
+4. 在「个人图谱」搜索“小林”，查看协作关系的证据。打开“星桥计划”，点「查看原文与上下文」和「试算上下文组装」查看各层内容与 Token 估算。可在「知识源」挂载 `examples/sample-graph` 的绝对路径，切到外部会话验证披露范围。在「MCP 与技能」新增声明、启停并切换投影目标。
 
 ## 运行结构
 
@@ -77,9 +75,9 @@ $TWINFORGE_HOME/
 - 控制台只监听本机回环地址并检查 Host 与浏览器同源。它具有本机文件挂载权限，仅供受信任用户操作。没有面向公网的用户认证。不要把整个服务暴露到公网。需要平台回调时只转发对应 Webhook 路径并保留原始请求体和签名头。
 - 审计不包含消息正文，**图谱和知识索引会保存本地材料正文**。请妥善保护数据目录，备份时停服或使用 SQLite 的一致性备份。调用外部 CLI 后，提示内容可能由其发送给模型提供方。
 
-### 挂载已有杭远关系图谱
+### 挂载 Markdown 个人知识图谱
 
-在控制台新建工作区并填写已有仓库的绝对路径，或在目标 `workspace.yaml` 修改 `vault_path: "~/杭远关系图谱"`，重启后执行 `twinforge index --workspace default`。索引器仅读取源文件，重建会替换派生图表，不改写原 Markdown。可以先对仓库副本验证。
+在控制台新建工作区并填写已有仓库的绝对路径，或在目标 `workspace.yaml` 修改 `vault_path: "~/Vaults/personal-graph"`，重启后执行 `twinforge index --workspace default`。索引器仅读取源文件，重建会替换派生图表，不改写原 Markdown。可以先对仓库副本验证。
 
 - 读取 `people/`、`orgs/`、`projects/`、`topics/`、`knowledge/`、`sources/` 及 `profile/{boundaries,style,habits,ledger}.md`。
 - Frontmatter 支持 `id/type/name/aliases/updated/status`。`graph.relationships[]` 使用 `predicate/object/evidence/confidence/status/as_of/verification`。引用可按相对路径、稳定 ID、名称或唯一别名解析。参见[人物样例](examples/sample-graph/people/owner.md)。重建结果的 `warnings` 列出歧义、无效或缺字段的文件。
@@ -88,7 +86,20 @@ $TWINFORGE_HOME/
 - 本地知识源支持 UTF-8 文本、Markdown、Python、TS/JS、JSON、YAML 等。跳过隐藏文件、符号链接、常见产物、目录内 `.gitignore` 规则命中的文件、二进制和大于 8 MiB 的单文件。挂载后立即索引，后续点击增量索引或执行 `twinforge index`。按 SHA-256 跳过未变文件，清理已删除文档，保留原路径、章节、分块序号及字符偏移。
 - 检索在 SQL 内限定披露范围。`owner_only` 仅主人可查，`workspace_internal` 对内部单聊与内部群可见，`external_safe` 才能用于外部代回。知识源默认仅主人可见。图谱页默认内部可见，草稿仅主人可查，可在 Frontmatter 中指定 `disclosure_scope`。真实 IM 默认按外部处理，只对完全可信的内部连接器设置 `internal: true`。
 
-## 对接平台与底座
+### 使用个人图谱工作台
+
+「个人图谱」读取当前工作区的索引。编辑 Vault 后点击「重建索引」。按 `/` 搜索名称、别名或正文，选中结果可直接查看详情。两张关系图均支持拖拽、滚轮缩放和全屏浏览，按 Esc 收起抽屉或退出弹窗。
+
+| 区域 | 如何准备 Markdown |
+| --- | --- |
+| 我的工作习惯 | 在 `profile/style.md` 写表达风格，在 [habits.md](examples/sample-graph/profile/habits.md) 写工作节奏、决策偏好，在 `profile/ledger.md` 写关注焦点。可用同名小标题或“工作节奏：…”这样的单行标注。 |
+| 协作 | 用 `people/owner.md` 表示本人。本人指向他人的“上级”“下级”“客户”关系决定角色，反向关系会对调上下级。其余人物归入协同方。在人物正文用“职位：…”和“要点”补充介绍。 |
+| 我的工作台账 | 在本人、项目、组织或任务页记录事项。未勾选的 `- [ ]` 进入待办，已勾选的 `- [x]` 进入已完成。风险和未标记完成的普通里程碑进入关注。用 `日期 标题｜摘要` 补充细节，省略日期时沿用页面的 `updated`。 |
+| 项目与客户 | 参考[项目页](examples/sample-graph/projects/bridge.md)和[客户组织页](examples/sample-graph/orgs/spruce.md)，按里程碑、决策、风险、事项分节。参与人取自直接相连的人物，两个节点共享至少两位参与人时显示虚线。 |
+
+点击人物或在项目全景中选择「查看原文与上下文」，可核对索引中的 Markdown 正文和关系证据。「试算上下文组装」默认使用当前实体，可另设问题、发送人和预算。试算只做检索与裁剪，不调用模型或发送消息。
+
+## 对接平台与 Agent 底座
 
 平台开关默认关闭。先使用专用测试账号验证，确认确实允许自动发送后再启用。下面是自动生成的工作区配置中的可选字段示例，修改对应段即可。
 
@@ -127,7 +138,7 @@ orchestration:
 - **钉钉机器人模式**。`mode: webhook` 在 `POST /api/webhooks/dingtalk` 校验机器人回调时间戳与签名，经 OpenAPI 发送文本。该模式无法主动查询本人已读状态，可见的真人介入信息取决于平台推送范围。
 - **飞书**。`POST /api/webhooks/feishu` 支持 v2、URL 验证、Verification Token 和[签名验证](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/receive-and-handle-callbacks)。配置 Encrypt Key 时填写 `signing_secret_ref`，否则保留默认 `null`。使用应用机器人 Open ID 匹配群 @。配置主人 Open ID 及读取权限后，通过历史发言和撤回事件复检，普通会话不假设有本人已读能力。发送走消息回复接口。可提供访问令牌，也可设置 `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET` 自动获取应用令牌。可选[官方 SDK 长连接](https://open.feishu.cn/document/server-side-sdk/python--sdk/handle-events)使用 `.venv/bin/pip install -e ".[feishu]"`，设置上述两个环境变量和 `mode: ws`。
 - **媒体**。可给 `media.voice_to_text` 和 `media.image_to_text` 分别配置受信任本机可执行文件的绝对路径。处理器接收一个临时文件路径，向标准输出写 UTF-8 转写或摘要。支持含媒体句柄的 dws 和飞书消息，默认超时 20 秒，未配置时保守跳过。仓库不捆绑 ASR 或视觉模型。
-- **CLI**。在「CLI 底座」配置主备、模型、思考档位、超时和轮次。`agy` 支持常驻 `stream-json` 或单次模式，`claude-code` 调用 `claude`，`codex` 调用只读 `codex exec`。探针仅运行版本及帮助命令，不验证付费调用权限。每个底座使用独立 HOME，按需配置对应 CLI 支持的环境认证或在隔离目录完成登录。主底座不可用、超时或输出无效时尝试备用，连续失败 3 次熔断 60 秒。常驻会话切换会话标识、达到默认 25 轮或异常时重置。
+- **Agent 底座**。在同名页面配置主备、模型、思考档位、超时和轮次。`agy` 支持常驻 `stream-json` 或单次模式，`claude-code` 调用 `claude`，`codex` 调用只读 `codex exec`。探针仅运行版本及帮助命令，不验证付费调用权限。每个底座使用独立 HOME，按需配置对应 CLI 支持的环境认证或在隔离目录完成登录。主底座不可用、超时或输出无效时尝试备用，连续失败 3 次熔断 60 秒。常驻会话切换会话标识、达到默认 25 轮或异常时重置。
 - **模板与扩展**。`opencode/hermes/dsh/codebuddy/qoder` 使用[声明式模板](backend/twinforge/agents/templates.yaml)，需针对本机版本验证参数与权限。注册表支持全局和工作区声明，同名工作区声明优先。`env_refs` 格式如 `{"API_KEY":"${MY_API_KEY}"}`。控制台生成配置与技能文件预览，保留凭据引用，不执行 MCP 服务、不修改宿主 CLI 全局配置。在线文档四类适配器为预留接口，当前不联网同步。
 
 ## 接口与测试
@@ -136,6 +147,7 @@ orchestration:
 base=http://127.0.0.1:8787
 curl -fsS "$base/api/health"
 curl -fsS "$base/api/agents"
+curl -fsS "$base/api/context/workbench"
 curl -fsSG "$base/api/context/search" --data-urlencode "q=星桥"
 curl -fsS "$base/api/simulator/inbound" -H 'Content-Type: application/json' \
   -d '{"text":"周三谁参加评审？","silence_sec":2}'

@@ -31,7 +31,7 @@ ttl_days: 7
 
 ## 5. 分支和提交
 
-独立仓库 `twinforge`，分支 `main`，Phase 1 已本地提交；开源发布到 GitHub `nicky1108/twinforge`。主要改动在 `backend/`、`frontend/`、`examples/sample-graph/` 和根目录项目配置。
+独立仓库 `twinforge`，分支 `main`，Phase 1 已在 GitHub 开源发布。主要改动在 `backend/`、`frontend/`、`examples/sample-graph/` 和根目录项目配置。
 
 ## 6. 阻塞项与风险
 

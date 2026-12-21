@@ -235,7 +235,7 @@ export default function Registry({ rev }: RevProps) {
     <>
       <Heading
         title="MCP 与技能"
-        subtitle="管理服务与技能声明，预览不同 CLI 的隔离配置。"
+        subtitle="管理服务与技能声明，预览各 Agent 底座的隔离配置。"
       >
         <button className="primary" onClick={() => set(empty)}>
           <Plus />

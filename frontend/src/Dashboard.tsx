@@ -300,7 +300,7 @@ function AuditLog({ data, refresh }: { data: Audit; refresh: () => void }) {
 const steps = [
   [MessagesSquare, "消息接入", "IM 连接器", "blue"],
   [Timer, "静默等待", "真人介入检测", "purple"],
-  [Bot, "生成回复", "CLI Agent", "indigo"],
+  [Bot, "生成回复", "Agent 底座", "indigo"],
   [Send, "安全外发", "发送前复检", "green"],
 ] as const;
 function Pipeline({ health }: { health: Health }) {
@@ -333,12 +333,10 @@ function Pipeline({ health }: { health: Health }) {
               </span>
             )}
             <b>{title}</b>
-            <small>
-              {i === 2
-                ? names[health.primary]
-                : i === 1 && health.pending
-                  ? health.pending + " 个会话等待中"
-                  : desc}
+            <small title={i === 2 ? names[health.primary] : undefined}>
+              {i === 1 && health.pending
+                ? health.pending + " 个会话等待中"
+                : desc}
             </small>
           </div>
         ))}
@@ -369,7 +367,7 @@ export default function Dashboard({ rev }: RevProps) {
         " 已就绪",
       "connectors",
     ],
-    [Bot, "默认底座", names[health.primary], "agents"],
+    [Bot, "Agent 底座", names[health.primary], "agents"],
     [Network, "图谱索引", health.graph.entities + " 个实体", "context"],
   ] as const;
   return (

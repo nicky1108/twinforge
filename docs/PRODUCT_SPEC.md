@@ -4,13 +4,13 @@
 
 ### 1.1 从「个人本机脚本」到「独立产品」的六大跨越
 
-现有 Mac mini 原型（`数字分身` + `杭远关系图谱` + `hangyuan-viewer`）已经验证了**个人身份静默代回、三段式真人接管、Markdown-First 关系图谱、在线空间预取、隐私哈希审计与卡片反馈闭环**等关键产品假设。要将其提炼为可复用、可扩展、可分发的独立产品，必须完成以下六个工程跨越：
+本地原型（个人数字分身、Markdown 个人知识图谱与图谱浏览器）已经验证了**个人身份静默代回、三段式真人接管、Markdown-First 关系图谱、在线空间预取、隐私哈希审计与卡片反馈闭环**等关键产品假设。要将其提炼为可复用、可扩展、可分发的独立产品，必须完成以下六个工程跨越：
 
-| 维度 | 现有 Mac mini 原型 | 产品化目标形态 |
+| 维度 | 本地原型 | 产品化目标形态 |
 | :--- | :--- | :--- |
 | **IM 接入** | 硬编码绑定钉钉 `dws` CLI 个人事件流 | 标准化 `IMConnector` 插件协议，原生支持钉钉、飞书，可平滑扩展企微/Slack/Telegram/Discord/WhatsApp |
 | **推理底座** | 绑定单一 `agy` 常驻 UDS 守护进程 | **BYO-CLI-Agent** 抽象层，统一纳管 `agy` / `Claude Code` / `OpenCode` / `Codex` / `Hermes` / `dsh` / `CodeBuddy` / `Qoder` 等多底座与主备降级 |
-| **个人上下文** | 单人单仓库硬路径（`杭远关系图谱` + `memory.json`） | 多 Workspace 隔离的个人上下文引擎：Markdown SSOT + 可重建派生图索引/FTS + 自动提炼草稿审核闭环 |
+| **个人上下文** | 单人单仓库硬路径（Markdown 个人知识图谱 + `memory.json`） | 多 Workspace 隔离的个人上下文引擎：Markdown SSOT + 可重建派生图索引/FTS + 自动提炼草稿审核闭环 |
 | **知识能力** | 仅支持本地关系图谱 + 单一钉钉知识库预取 | 统一本地文档（MD/PDF/Docx/代码库/听记）与在线文档挂载、增量同步、混合召回与访问披露边界（ACL） |
 | **能力扩展** | 手工维护 `agent-settings.json` 工具白名单 | 统一声明式 MCP/Skill 注册表 + 系统凭据库隔离 + 本地 MCP Broker 跨异构 CLI 统一投影与权限拦截 |
 | **交付与观测** | Python 脚本 + LaunchAgent + 只读页面 | 单命令安装部署（`twin daemon`）+ 集状态观测、图谱治理、草稿审核、MCP/Skill 开关与策略配置于一体的本地控制台 |
@@ -22,7 +22,7 @@
   1. **忙时静默代回**：开会、深度工作或非响应间隙收到私聊或群 `@`，在可配置滑动静默窗口内若本人未已读/未手回，则基于本人语气与真实工作上下文引用回复，并保留透明 AI 标识。
   2. **跨会话上下文连续记忆**：自动将碎片化聊天、会议听记、群工作材料提炼为结构化、人类可读的 Markdown 人物/项目/知识图谱，形成长期可审计的“第二大脑”。
   3. **私有知识按需问答**：挂载本地文档、代码库与在线知识库，支持分身对外按权限边界解答问题，或对内作为主人的个人知识助理。
-  4. **统一 Agent 能力中台**：一次配置 MCP Server 与 Skill，即可在任意切换的 CLI Agent 底座间复用，避免在多套 CLI 工具间重复折腾配置与泄露密钥。
+  4. **统一 Agent 能力中台**：一次配置 MCP Server 与 Skill，即可在不同 Agent 底座间复用，避免在多套 CLI 工具间重复折腾配置与泄露密钥。
 
 ### 1.3 产品边界
 
@@ -35,8 +35,8 @@
 
 ### 1.4 四大核心设计哲学
 
-1. **Local-First（本地优先）**：核心引擎、审计数据库、上下文图谱、知识索引与密钥默认全部留在用户本机或受控私有机（如 Mac mini / Linux 迷你主机），局域网或 Tailscale 可安全访问控制台。
-2. **Markdown-First（Markdown 唯一事实源）**：继承「杭远关系图谱」精髓——人类可读、Git 与 Obsidian 原生兼容的 Markdown 文件是唯一事实源（SSOT）；所有 SQLite 索引、图谱缓存与向量索引均属派生层，可随时无损重建。
+1. **Local-First（本地优先）**：核心引擎、审计数据库、上下文图谱、知识索引与密钥默认全部留在用户本机或受控私有机（如本地服务器），局域网或 Tailscale 可安全访问控制台。
+2. **Markdown-First（Markdown 唯一事实源）**：人类可读、Git 与 Obsidian 原生兼容的 Markdown 文件是唯一事实源（SSOT）；所有 SQLite 索引、图谱缓存与向量索引均属派生层，可随时无损重建。
 3. **Bring-Your-Own-CLI-Agent（自带底座）**：将各类 CLI Agent 视为可热插拔的标准化计算底座，通过能力探针、统一传输抽象与隔离运行目录抹平工具差异。
 4. **Privacy-by-Design & Conservative Autonomy（默认隐私与保守自治）**：外部 ID 强制哈希、日志最小留存、凭据绝不落明文配置、披露边界硬隔离、三段式真人接管检测、未知投递状态禁止盲目重试。
 
@@ -85,7 +85,7 @@ flowchart TB
         UPDATER["异步提炼队列 (聊天 / 听记 / 材料 -> Draft 提案)"]
     end
 
-    subgraph L3["多 CLI Agent 底座适配层 (BYO-Agent Runtime)"]
+    subgraph L3["Agent 底座适配层 (BYO-Agent Runtime)"]
         PROBE["CapabilityProbe 能力探针 & 主备路由器"]
         POOL["Worker 进程池 (stream-json / oneshot / acp / pty)"]
         AGENTS["agy / Claude Code / OpenCode / Codex / Hermes / dsh / CodeBuddy / Qoder"]
@@ -121,7 +121,7 @@ sequenceDiagram
     participant Orch as 编排与静默调度器
     participant Media as 多模态预处理器
     participant Prefetch as 静默期并发预取器
-    participant Agent as CLI_Agent底座池
+    participant Agent as Agent 底座池
     participant Audit as 审计与反馈库
     participant Updater as 异步上下文提炼器
 
@@ -261,7 +261,7 @@ class ConnectorCapabilities(BaseModel):
 
 ---
 
-### 3.2 模块 2：多 CLI Agent 底座适配层
+### 3.2 模块 2：Agent 底座适配层
 
 #### 3.2.1 统一运行时抽象
 
@@ -304,9 +304,9 @@ class AgentResponse(BaseModel):
 
 #### 3.2.2 8 类 CLI Agent 共性抽象与差异适配矩阵
 
-针对发起人指定的全部 8 类 CLI Agent 底座，统一归纳至 4 种传输模式，并明确各底座的差异化适配器策略：
+8 类 Agent 底座使用 4 种传输模式。下表列出各底座的适配策略。
 
-| CLI Agent 底座 | 主传输模式（及降级模式） | 会话与系统指令注入机制 | 权限控制与 MCP/Skill 投影方式 | 工程适配关键点 |
+| Agent 底座 | 主传输模式（及降级模式） | 会话与系统指令注入机制 | 权限控制与 MCP/Skill 投影方式 | 工程适配关键点 |
 | :--- | :--- | :--- | :--- | :--- |
 | **`agy`（反重力）** | `stream_json_daemon`（常驻 Worker + UDS/stdio 双向 JSONL） | `--input-format stream-json --output-format stream-json`，系统指令通过隔离工作区指令文件 + 首轮设定注入 | 编译生成隔离 `agent-settings.json`（`permissions.allow/deny`）+ MCP Broker 配置 + Skill 目录软链 | 完整继承现有 `agy-daemon.py` 能力：支持 `max_turns` 轮次重置与瞬态启动错误检测自动拉起。 |
 | **`Claude Code` (`claude`)** | `stream_json_daemon` / `oneshot_exec`（`-p --output-format stream-json --verbose`） | `--append-system-prompt` 或隔离目录 `CLAUDE.md`；短任务可用 `--resume <session_id>` 复用会话 | `--mcp-config <isolated.mcp.json>` + `--allowedTools` / `--disallowedTools` + `.claude/skills/` 投影 | 严格通过 `--strict-mcp-config` 屏蔽宿主机全局 MCP，防止越权调用个人写工具。 |
@@ -327,7 +327,7 @@ class AgentResponse(BaseModel):
 
 #### 3.2.4 启动期能力探针 `CapabilityProbe` 与降级路由
 
-系统启动、配置变更或新增 CLI 底座时，自动运行异步探针并缓存 `AgentCapabilityManifest`（支持 `twin doctor` 手动触发）：
+系统启动、配置变更或新增 Agent 底座时，自动运行异步探针并缓存 `AgentCapabilityManifest`（支持 `twin doctor` 手动触发）：
 
 1. **二进制与版本探测**：检查可执行文件路径、版本、登录认证状态（避免未登录 CLI 反复报错）。
 2. **协议与参数探测**：解析 `--help` 并运行 1 次无工具轻量 `echo/ping` 探活，判定支持的最高优先级传输模式（`stream_json_daemon > acp_stdio > oneshot_exec > pty_fallback`）。
@@ -338,7 +338,7 @@ class AgentResponse(BaseModel):
 
 ### 3.3 模块 3：个人上下文引擎
 
-本模块完整提炼并产品化「杭远关系图谱」的核心数据契约，将其升级为可复用于任意个人与多工作空间的上下文操作系统。
+本模块以 Markdown 个人知识图谱为核心，按工作区隔离个人档案、协作关系、项目进度与表达偏好。
 
 #### 3.3.1 四层个人上下文模型
 
@@ -389,6 +389,20 @@ class AgentResponse(BaseModel):
 #### 3.3.6 多工作空间隔离
 
 每个 `Workspace`（如 `work-company-a`、`personal`、`consulting`）拥有独立的 Markdown Vault 目录、独立派生索引、独立风格记忆、独立 IM Connector 绑定和独立 Agent Profile。核心引擎在数据访问层强制校验 `workspace_id`，从代码与物理目录双重杜绝工作人脉、内部项目泄露到个人或副业会话中。
+
+#### 3.3.7 个人图谱工作台
+
+`GET /api/context/workbench?workspace=<id>` 在同一 SQLite 只读事务中读取已索引的实体、关系与个人档案。省略工作区参数时使用默认工作区。工作台仅供本机控制台查看，包含主人可见的 Markdown 正文和关系证据。重建索引后立即反映源文件变化，空工作区保留四张习惯提示卡和空列表。
+
+| 返回字段 | 数据与交互 |
+| --- | --- |
+| `habits` | 从档案和本人页的标注或章节提取表达风格、工作节奏、决策偏好、关注焦点。每张卡含 `key`、`title`、`text`。 |
+| `people` | `owner` 为中心，`nodes` 为其他人物，`edges` 为人物之间的协作边。详情保留 `relations` 中谓词的原始方向、证据和相邻实体 ID。 |
+| `ledger` | 按 `updated_at` 倒序展示 `todo`、`watch`、`done`，勾选状态优先于章节。条目以 `entity_id` 跳转回来源页。 |
+| `projects` | `owner`、项目 `items` 和组织 `customers` 组成关联画布。按稳定 ID 去重参与人，共享至少两位参与人时绘制虚线。全景按里程碑、决策、风险、事项和参与人展开，详情抽屉可核对原文。 |
+| `entity_stats` | 保留原始实体类型并分别计数，包含人物和项目之外的知识、主题与来源。 |
+
+全局搜索复用 `GET /api/context/search`。详情页用 `GET /api/context/assemble` 试算上下文块与 Token 预算。原有 `GET /api/context/graph` 与 `POST /api/context/rebuild` 的请求及响应格式保持不变。编写示例见 [README](../README.md#使用个人图谱工作台)。
 
 ---
 
@@ -543,7 +557,7 @@ digital-twin/
 │           │   ├── takeover.py          # 三段式真人接管复检器 (mark_as_read=false)
 │           │   ├── prompt_builder.py    # 分层预算裁剪与安全边界 Prompt 装配
 │           │   └── delivery.py          # 引用回复、AI 标记与未知投递态保护
-│           ├── agents/                  # 模块 2：多 CLI Agent 底座适配层
+│           ├── agents/                  # 模块 2：Agent 底座适配层
 │           │   ├── base.py              # AgentRuntime / AgentRequest / StreamChunk
 │           │   ├── probe.py             # 启动期 CapabilityProbe 与健康熔断路由
 │           │   ├── pool.py              # 常驻 Worker 池、max_turns 回收、进程组超时
@@ -569,7 +583,7 @@ digital-twin/
 │           │   └── tool_shim.py         # 无 MCP 能力底座使用的 twin-tool CLI shim
 │           └── api/                     # 控制面 FastAPI (REST + SSE 实时事件流 + 静态前端托管)
 ├── apps/
-│   └── web-console/                     # React + TS + Vite 本地控制台 (升级版 hangyuan-viewer)
+│   └── web-console/                     # React + TS + Vite 本地控制台
 │       ├── package.json
 │       └── src/
 │           ├── pages/                   # Dashboard / ContextWorkbench / Knowledge / Proposals / McpSkills / Agents / Settings
@@ -634,10 +648,10 @@ workspaces:
 # ~/.digital-twin/workspaces/work-main/workspace.yaml (工作空间级配置)
 workspace_id: "work-main"
 display_name: "主工作空间"
-vault_path: "/Users/owner/Vaults/hangyuan-graph"  # 可直接无缝挂载现有「杭远关系图谱」目录
+vault_path: "~/Vaults/personal-graph"  # 已有 Markdown 个人知识图谱目录
 owner:
   slug: "people/owner.md"
-  display_names: ["杭远"]
+  display_names: ["我"]
 
 im_connectors:
   - id: "dingtalk-work"
@@ -954,16 +968,16 @@ risk_level: read_only
 
 ### Phase 1：最小可用闭环（2~3 周）
 
-**核心目标**：在单机（Mac mini / Linux）上交付可安装、可观测、能安全接管现有原型业务的最小产品闭环。
+**核心目标**：在单机（macOS / Linux）上交付可安装、可观测、能安全接管现有原型业务的最小产品闭环。
 
 - **交付清单**：
   1. **核心守护进程与 CLI**：`twin init / start / stop / status / doctor / daemon install`，统一 YAML 配置加载与 `SecretStore`（macOS Keychain + 加密文件兜底）。
   2. **2 个优先 IM 连接器**：钉钉（`dingtalk_dws` 无缝承接原型个人流）+ 飞书（`feishu_ws` WebSocket 长连接），完整跑通 `EventEnvelope`、静默窗口、三段式真人检测（含飞书无 `readStatus` 降级策略）、语音 ASR 归并与图片预处理。
-  3. **2 个主流 CLI Agent 底座**：`agy`（`stream_json_daemon` 常驻 Worker）+ `Claude Code`（或 `Codex`，`oneshot_exec`），含启动期 `CapabilityProbe` 与主备切换。
-  4. **个人上下文引擎 MVP**：零改造直接挂载现有「杭远关系图谱」目录，完成 Markdown 解析 → SQLite FTS5/邻接派生索引重建 → 发送方高权+1跳召回+预算裁剪+风格记忆注入。
+  3. **2 个主流 Agent 底座**：`agy`（`stream_json_daemon` 常驻 Worker）+ `Claude Code`（或 `Codex`，`oneshot_exec`），含启动期 `CapabilityProbe` 与主备切换。
+  4. **个人上下文引擎 MVP**：零改造直接挂载现有 Markdown 个人知识图谱目录，完成 Markdown 解析 → SQLite FTS5/邻接派生索引重建 → 发送方高权+1跳召回+预算裁剪+风格记忆注入。
   5. **隐私审计与基础 Web 控制台**：SQLite WAL 四表+JSONL 备份+`dashboard-snapshot.json`；内嵌 React 控制台呈现「实时日志看板 + 关系图谱只读工作台 + 服务健康状态」。
 - **验收标准（DoD）**：
-  - 现有 Mac mini 钉钉数字分身可零数据迁移切换至新守护进程连续稳定运行 72 小时无内存泄漏、无双发、无破坏未读态。
+  - 本地钉钉个人数字分身可零数据迁移切换至新守护进程连续稳定运行 72 小时无内存泄漏、无双发、无破坏未读态。
   - 飞书测试群 `@` 触发静默代回与本人介入自动取消全链路通过。
   - 修改配置 1 行即可在 `agy` 与 `Claude Code/Codex` 间无痛切换，且不污染宿主机全局 CLI 配置。
 
@@ -977,7 +991,7 @@ risk_level: read_only
   3. **统一 MCP 与 Skill 管理中心**：内置 `Local MCP Broker`、`Target Config Compiler`、无 MCP 底座的 `twin-tool` shim；Web 控制台支持可视化添加/启停 MCP 与 Skill、管理凭据句柄与查看 `tool_audit_logs`。
   4. **上下文自动提炼与审核闭环**：上线 `ContextUpdater` 异步队列（消费聊天、听记、群材料），生成 Markdown Diff 提案，在 Web 控制台与每小时/每日 IM 卡片中支持一键批准/驳回，并打通 `feedback` 评分自动沉淀至风格记忆。
 - **验收标准（DoD）**：
-  - 同一份只读 MCP + Skill 定义在至少 4 种不同 CLI Agent 底座下无需手工改写即成功调用且受 Broker 权限拦截保护。
+  - 同一份只读 MCP + Skill 定义在至少 4 种不同 Agent 底座下无需手工改写即成功调用且受 Broker 权限拦截保护。
   - 在 `external` 外部群测试中，标记为 `owner_only` / `workspace_internal` 的本地文档 0 泄露。
   - 自动提炼提案应用后，人物页人工手写段落 100% 完整保留，且 `twin context rebuild` 索引重建结果完全一致。
 
@@ -985,7 +999,7 @@ risk_level: read_only
 
 - **连接器市场与开放 SDK**：发布独立 JSON-RPC 连接器模板，扩展企业微信、Slack、Telegram、Discord、WhatsApp 等社区连接器。
 - **桌面端原生分发**：以 **Tauri 2** 轻量封装系统托盘、首次开机引导（Onboarding Wizard：一键扫描本机已安装 CLI Agent、导入 Obsidian 仓库、向导式绑定飞书/钉钉）与自动更新，降低非极客用户门槛。
-- **多端端到端加密同步**：基于 Git / 端到端加密对象存储同步 Markdown Vault 与配置模板，支持 Mac mini 常驻主机 + 笔记本本地控制台协作。
+- **多端端到端加密同步**：基于 Git / 端到端加密对象存储同步 Markdown Vault 与配置模板，支持常驻主机与笔记本上的本地控制台协作。
 - **社区与团队生态**：开放 Skill / Connector 模板仓库，支持小团队共享只读公共知识空间（同时严格保持每个人的私密关系图谱物理隔离）。
 
 ---
@@ -1013,12 +1027,12 @@ risk_level: read_only
 
 ---
 
-## 八、待发起人拍板的 4 个关键决策点
+## 八、产品架构的 4 项决策
 
 以下 4 项顶层决策直接影响仓库初始化与 Phase 1 编码起点，请直接回复序号与选项（例如 `1A 2A 3A 4A`）确认：
 
 1. **产品一期交付形态**
-   - **1A（推荐）**：Local Daemon + 内嵌本地 Web 控制台（零前端部署成本，Mac mini 后台常驻、手机/电脑经局域网或 Tailscale 访问），Phase 3 再套 Tauri 轻量桌面壳。
+   - **1A（推荐）**：Local Daemon + 内嵌本地 Web 控制台（零前端部署成本，本机后台常驻、手机/电脑经局域网或 Tailscale 访问），Phase 3 再套 Tauri 轻量桌面壳。
    - **1B**：Phase 1 直接同步开发 Tauri/Electron 桌面客户端打包分发（初期工程复杂度与跨平台调试成本增加约 40%）。
    - **1C**：纯 CLI + 终端 TUI 工具，不提供 Web 图形控制台。
 
@@ -1028,11 +1042,11 @@ risk_level: read_only
    - **2C**：完全闭源，面向高净值个人与团队做订阅制商业软件。
 
 3. **核心技术栈组合**
-   - **3A（推荐）**：Python 3.12 核心守护进程（`uv` + `FastAPI` + `Pydantic v2` + `SQLite`）+ React/TS Web 控制台（静态嵌入）——最快复用现有 Mac mini 原型资产，文档解析/MCP/AI 生态最完善，Codex 开发效率最高。
+   - **3A（推荐）**：Python 3.12 核心守护进程（`uv` + `FastAPI` + `Pydantic v2` + `SQLite`）+ React/TS Web 控制台（静态嵌入）——最快复用本地原型资产，文档解析/MCP/AI 生态最完善，Codex 开发效率最高。
    - **3B**：TypeScript/Node.js 全栈 + SQLite——前后端同构，但 PDF/Docx/ASR/本地模型处理链路较弱，原型逻辑需全量重写。
    - **3C**：Go 单二进制守护进程 + React/TS 控制台 + Python 文档解析 Sidecar——分发体积小，但双语言运维与前期开发速度偏慢。
 
 4. **项目仓库规划与原型迁移策略**
-   - **4A（推荐）**：新建独立 Monorepo 仓库（建议代号如 `twinforge` / `echo-twin` / `local-twin`），Phase 1 原生兼容「杭远关系图谱」目录规范与 `dws` 契约，直接配置指向现有图谱目录实现零迁移灰度切换。
-   - **4B**：直接在现有 Mac mini `数字分身` 仓库原地重构演进（存在与线上稳定运行脚本互相干扰的风险）。
+   - **4A（推荐）**：新建独立 Monorepo 仓库（建议代号如 `twinforge` / `echo-twin` / `local-twin`），Phase 1 原生兼容 Markdown 个人知识图谱目录规范与 `dws` 契约，直接配置指向现有图谱目录实现零迁移灰度切换。
+   - **4B**：直接在本地原型仓库原地重构演进（存在与线上稳定运行脚本互相干扰的风险）。
    - **4C**：拆分为 Core Engine、Connectors、Web Console 三个独立仓库分别维护（初期联调与 Codex 跨仓修改成本较高）。

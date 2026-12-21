@@ -257,6 +257,10 @@ def create_app(home: Path | None = None):
     def graph(r: Local):
         return r.graph.graph()
 
+    @app.get("/api/context/workbench")
+    def workbench(r: Local):
+        return r.graph.workbench()
+
     @app.post("/api/context/rebuild")
     def rebuild(r: Local):
         r.index_status = r.graph.rebuild_index()

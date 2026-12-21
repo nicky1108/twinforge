@@ -12,7 +12,7 @@ graph:
   relationships:
   - predicate: 涉及
     object: '[[本地检索]]'
-    evidence: 2026-06-05 · 试点手册 · 示例档案登记涉及关系：本地检索
+    evidence: 2026-06-05 · 试点手册 · 手册列出建立离线索引及首次搜索无结果的排查步骤
     confidence: high
     status: confirmed
     as_of: '2026-06-05'
