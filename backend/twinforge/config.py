@@ -22,7 +22,7 @@ from pydantic import (
     model_validator,
 )
 
-from twinforge.privacy import redact
+from twinforge.privacy import credential_values, redact
 
 Slug = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")]
 SecretRef = Annotated[str, Field(pattern=r"^\$\{[A-Za-z_][A-Za-z_0-9]*\}$")]
@@ -323,9 +323,24 @@ class PlatformConfig(Config):
         return resolve(ref) if ref else ""
 
 
+def _no_secret_profile(value: str) -> str:
+    if (
+        redact(value) != value
+        or any(secret in value for secret in credential_values().values())
+        or re.match(r"(?i)^(?:gh[pousr]_|github_pat_|eyJ[\w-]+\.)", value)
+    ):
+        raise ValueError("Profile 标识不能包含凭据")
+    return value
+
+
+DwsProfileId = Annotated[
+    str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"), AfterValidator(_no_secret_profile)
+]
+
+
 class DingConfig(PlatformConfig):
     mode: Literal["dws", "webhook"] = "webhook"
-    dws_profile: Slug | None = None
+    dws_profile: DwsProfileId | None = None
     signing_secret_ref: SecretRef = "${DING_APP_SECRET}"
     access_token_ref: SecretRef = "${DING_ACCESS_TOKEN}"
     bot_id_ref: SecretRef = "${DING_ROBOT_CODE}"
@@ -333,7 +348,7 @@ class DingConfig(PlatformConfig):
 
 
 class FeishuConfig(PlatformConfig):
-    mode: Literal["webhook", "ws"] = "webhook"
+    mode: Literal["webhook", "ws", "cli"] = "webhook"
     verification_token_ref: SecretRef | None = "${FEISHU_VERIFICATION_TOKEN}"
     app_id_ref: SecretRef = "${FEISHU_APP_ID}"
     app_secret_ref: SecretRef = "${FEISHU_APP_SECRET}"
@@ -353,6 +368,7 @@ class Workspace(Config):
     workspace_id: Slug = "default"
     display_name: str = "默认工作区"
     vault_path: Path = Field(default_factory=sample_graph)
+    auto_curate_on_agent_start: bool = True
     orchestration: Policy = Policy()
     agents: Routing = Routing()
     dingtalk: DingConfig = DingConfig()
@@ -362,7 +378,14 @@ class Workspace(Config):
 
     @model_validator(mode="after")
     def absolute_vault(self):
-        self.vault_path = self.vault_path.expanduser().resolve()
+        # Preserve link components for the safety check against the active Settings home.
+        self.vault_path = self.vault_path.expanduser()
+        if (
+            not self.vault_path.is_absolute()
+            or ".." in self.vault_path.parts
+            or redact(str(self.vault_path)) != str(self.vault_path)
+        ):
+            raise ValueError("请输入安全的绝对图谱路径")
         return self
 
 

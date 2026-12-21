@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import os
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock, call
 
 import pytest
@@ -31,6 +33,13 @@ def incoming(**fields):
     }
 
 
+def cli_process(output, code=0):
+    proc = Mock(returncode=code, wait=AsyncMock(return_value=code))
+    proc.stdout.read = AsyncMock(side_effect=[output, b""])
+    proc.stderr.read = AsyncMock(return_value=b"")
+    return proc
+
+
 @pytest.mark.parametrize(
     "result,expected",
     [
@@ -43,7 +52,7 @@ def incoming(**fields):
     ],
 )
 async def test_reply_argv_and_receipt(dws, monkeypatch, result, expected):
-    proc = Mock(returncode=0, communicate=AsyncMock(return_value=(json.dumps(result).encode(), None)))
+    proc = cli_process(json.dumps(result).encode())
     execute = AsyncMock(return_value=proc)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", execute)
     message = OutboundMessage(
@@ -53,8 +62,12 @@ async def test_reply_argv_and_receipt(dws, monkeypatch, result, expected):
     execute.assert_awaited_once()
     assert execute.await_args.args == (
         "dws",
+        "--profile",
+        "test",
         "chat",
         "+messages-reply",
+        "--as",
+        "user",
         "--message-id",
         "msg",
         "--content",
@@ -63,11 +76,10 @@ async def test_reply_argv_and_receipt(dws, monkeypatch, result, expected):
         "key",
         "--wait-delivery",
         "--yes",
-        "--format",
+        "-f",
         "json",
-        "--profile",
-        "test",
     )
+    assert execute.await_args.kwargs["env"]["HOME"] == os.environ["HOME"]
 
 
 @pytest.mark.parametrize(
@@ -164,22 +176,23 @@ async def test_unread_failure_preserves_signals(dws, error):
 
 @pytest.mark.parametrize("code,output", [(1, b'{"conversations":[]}'), (0, b"bad json"), (0, b"[]")])
 async def test_bad_cli_response_is_not_a_read(dws, monkeypatch, code, output):
-    proc = Mock(returncode=code, communicate=AsyncMock(return_value=(output, None)))
+    proc = cli_process(output, code)
     execute = AsyncMock(return_value=proc)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", execute)
     assert not await dws.check_read_state("chat", {"msg"})
     execute.assert_awaited_once()
     assert execute.await_args.args == (
         "dws",
+        "--profile",
+        "test",
         "chat",
         "+unread-chats",
         "--count",
         "100",
-        "--format",
+        "-f",
         "json",
-        "--profile",
-        "test",
     )
+    assert execute.await_args.kwargs["env"]["HOME"] == os.environ["HOME"]
 
 
 async def test_webhook_has_no_remote_read_status():
@@ -254,3 +267,66 @@ async def test_unread_to_read_aborts_before_reply(runtime, monkeypatch):
     assert decision["stage"] == "silence_expire"
     assert decision["reason_code"] == "READ_STATUS_TRUE"
     conn.send_reply.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "profile", ["has space", 'bad"quote', "bad;id", "a\nb", "sk-" + "x" * 16, "token:private"]
+)
+def test_profile_validation(profile):
+    assert DingConfig(dws_profile="corp123:user456").dws_profile == "corp123:user456"
+    with pytest.raises(ValueError):
+        DingConfig(dws_profile=profile)
+
+
+async def test_history_and_download_contract(dws, tmp_path, monkeypatch):
+    binary = Path.home() / ".local/bin/dws"
+    binary.parent.mkdir(parents=True)
+    binary.touch(mode=0o700)
+    execute = AsyncMock(
+        side_effect=[
+            cli_process(b'{"messages":[]}'),
+            cli_process(b'{"messages":[]}'),
+            cli_process(b"{}"),
+        ]
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", execute)
+    await dws.fetch_history("chat", peer="guest")
+    await dws.fetch_history("chat", limit=4)
+    event = dws.parse_dws(incoming(message_type="image", media_id="pic"))
+    path = tmp_path / "downloads" / "image"
+    path.parent.mkdir()
+    path.touch()
+    assert await dws.download_media(event, event.blocks[0], tmp_path) == path
+    prefix = (str(binary), "--profile", "test", "chat")
+    assert [c.args for c in execute.await_args_list] == [
+        (
+            *prefix,
+            "+chat-messages",
+            "--open-dingtalk-id",
+            "guest",
+            "--limit",
+            "15",
+            "--no-reactions",
+            "-f",
+            "json",
+        ),
+        (*prefix, "+chat-messages", "--group", "chat", "--limit", "4", "--no-reactions", "-f", "json"),
+        (
+            *prefix,
+            "+messages-resource-download",
+            "--type",
+            "mediaId",
+            "--resource-id",
+            "pic",
+            "--message-id",
+            "msg",
+            "--open-conversation-id",
+            "chat",
+            "--output",
+            "./downloads/",
+            "-f",
+            "json",
+        ),
+    ]
+    assert execute.await_args.kwargs["cwd"] == tmp_path
+    assert all(c.kwargs["env"]["HOME"] == str(tmp_path) for c in execute.await_args_list)

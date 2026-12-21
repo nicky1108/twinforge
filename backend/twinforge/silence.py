@@ -61,6 +61,12 @@ class SilenceScheduler:
             )
         self.cooldowns.pop(key, None)
 
+    def cancel_connector(self, connector_id):
+        """A pending batch belongs to the transport identity that received it."""
+        for key in list(self.pending):
+            if key[0] == connector_id:
+                self.cancel_conversation(key, "CONNECTOR_DISCONNECTED")
+
     def drop_message(self, key, mid):
         if not (b := self.pending.get(key)):
             return

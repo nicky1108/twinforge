@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
   CheckCircle2,
   ChevronRight,
@@ -16,6 +16,7 @@ import {
   Empty,
   Heading,
   type Health,
+  type GraphConfig,
   Loading,
   notify,
   query,
@@ -24,6 +25,7 @@ import {
   useData,
 } from "./ui";
 import { EntityDialog, ProjectDialog } from "./graph/Details";
+import VaultPanel from "./graph/VaultPanel";
 import { PeopleMap, ProjectMap } from "./graph/Maps";
 import {
   kinds,
@@ -54,7 +56,7 @@ function EntitySearch({
         !e.ctrlKey &&
         !e.metaKey &&
         !e.altKey &&
-        !document.querySelector("dialog[open]") &&
+        !document.querySelector('dialog[open], [role="dialog"]') &&
         !(e.target instanceof HTMLInputElement)
       ) {
         e.preventDefault();
@@ -347,15 +349,24 @@ function Ledger({
 export default function Graph({ rev }: RevProps) {
   const [board, reload] = useData<Workbench>("context/workbench", rev);
   const [health, refresh] = useData<Health>("health", rev);
+  const [config, reloadConfig] = useData<GraphConfig>("graph/config", rev);
   const [trail, navigate] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [index, setIndex] = useState(0);
+  const refreshGraph = useCallback(() => {
+    reloadConfig();
+    reload();
+    refresh();
+  }, [reloadConfig, reload, refresh]);
+  useEffect(() => {
+    navigate([]);
+    setIndex((v) => v + 1);
+  }, [config?.vault_path]);
   async function rebuild() {
     setBusy(true);
     try {
       const res = await api<Health["graph"]>("context/rebuild", "POST");
-      reload();
-      refresh();
+      refreshGraph();
       setIndex((v) => v + 1);
       notify(
         "已重建 " + res.entities + " 个实体、" + res.relationships + " 条关系",
@@ -366,7 +377,7 @@ export default function Graph({ rev }: RevProps) {
       setBusy(false);
     }
   }
-  if (!board || !health) return <Loading />;
+  if (!board || !health || !config) return <Loading />;
   const id = trail.at(-1);
   const pages = [...board.projects.items, ...board.projects.customers];
   const person = [board.people.owner, ...board.people.nodes].find(
@@ -385,13 +396,17 @@ export default function Graph({ rev }: RevProps) {
   };
   return (
     <>
-      <Heading title="个人图谱" subtitle={health.vault_path}>
+      <Heading
+        title="个人图谱"
+        subtitle="在本机管理 Markdown 实体页、关系和工作台账。"
+      >
         <EntitySearch key={index} open={open} total={total} />
         <button className="primary rebuild" disabled={busy} onClick={rebuild}>
           <RefreshCw className={busy ? "spin" : ""} />
           {busy ? "正在重建" : "重建索引"}
         </button>
       </Heading>
+      <VaultPanel config={config} refresh={refreshGraph} />
       {health.graph.warnings.length > 0 && (
         <p role="alert">
           以下文件含无法索引的条目　{health.graph.warnings.join("、")}

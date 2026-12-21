@@ -16,13 +16,16 @@ from twinforge.config import (
     AgentModelsUpdateInput,
     AgentName,
     Config,
+    DwsProfileId,
     Routing,
     Settings,
     Slug,
     Workspace,
 )
 from twinforge.connectors import TrustZone
+from twinforge.connectors.cli_manager import CLIPlatform
 from twinforge.context.curation import MAX_SOURCE
+from twinforge.context.vault_paths import browse_vault, validate_vault_path
 from twinforge.knowledge import ONLINE, KnowledgeSource
 from twinforge.knowledge import Scope as Disclosure
 from twinforge.registry import Entry, ProjectionCompiler, Scope
@@ -61,6 +64,29 @@ class RecallInput(Config):
 class CurationInput(Config):
     source_text: str = Field(min_length=1, max_length=MAX_SOURCE, pattern=r"\S")
     focus: str = Field("entities_and_relations", max_length=100)
+
+
+class GraphConfigUpdate(Config):
+    vault_path: str | None = Field(None, min_length=1, max_length=1024)
+    auto_curate_on_agent_start: bool | None = None
+    create_if_missing: bool = False
+    init_skeleton: bool = True
+
+    @model_validator(mode="after")
+    def require_field(self):
+        if self.vault_path is None and self.auto_curate_on_agent_start is None:
+            raise ValueError("请至少提供一个配置项")
+        return self
+
+
+class AutoCurateInput(Config):
+    focus: str = Field("entities_and_relations", max_length=100)
+    wait: bool = True
+
+
+class CLIConnectRequest(Config):
+    profile: DwsProfileId | None = None
+    identity: Literal["auto", "user", "bot"] | None = None
 
 
 class BindingInput(Config):
@@ -170,12 +196,16 @@ def create_app(home: Path | None = None):
     async def new_workspace(data: WorkspaceInput):
         if data.workspace_id in settings.ids():
             raise HTTPException(409, "工作区已存在")
+        if data.vault_path is not None:
+            data.vault_path = validate_vault_path(
+                data.vault_path, settings_home=settings.home, allow_sample=True, must_exist=True
+            )
         ws = Workspace(**data.model_dump(exclude_none=True))
         if not ws.vault_path.is_dir():
             raise ValueError("图谱目录不存在")
         settings.save(ws)
         runtime = Runtime(settings, ws)
-        await runtime.start()
+        await runtime.start(new_workspace=True)
         runtimes[ws.workspace_id] = runtime
         return runtime.health()
 
@@ -223,7 +253,37 @@ def create_app(home: Path | None = None):
 
     @app.get("/api/connectors")
     async def connectors(r: Local):
-        return r.connectors.describe(r.hosting.managed_connectors(), r.ws.simulator_window_sec)
+        items = r.connectors.describe(r.hosting.managed_connectors(), r.ws.simulator_window_sec)
+        return [{**item, "cli": r.cli_manager.status(item["id"])} for item in items]
+
+    @app.get("/api/connectors/cli/status")
+    async def cli_status(r: Local, refresh: bool = False):
+        if refresh:
+            await r.cli_manager.probe_all()
+        return {
+            "twin_id": r.ws.workspace_id,
+            "items": [r.cli_manager.status(p) for p in ("dingtalk", "feishu")],
+        }
+
+    @app.post("/api/connectors/{platform}/cli/install", status_code=202)
+    async def cli_install(platform: CLIPlatform, r: Local, body: Config | None = None):
+        status = await r.cli_manager.start_install(platform)
+        return {"ok": True, "twin_id": r.ws.workspace_id, "status": status}
+
+    @app.post("/api/connectors/{platform}/cli/connect")
+    async def cli_connect(platform: CLIPlatform, r: Local, body: CLIConnectRequest | None = None):
+        status = await r.cli_manager.connect(platform, **(body or CLIConnectRequest()).model_dump())
+        return {
+            "ok": True,
+            "twin_id": r.ws.workspace_id,
+            "status": status,
+            "binding": r.hosting.resolve_route(platform),
+        }
+
+    @app.post("/api/connectors/{platform}/cli/disconnect")
+    async def cli_disconnect(platform: CLIPlatform, r: Local, body: Config | None = None):
+        status = await r.cli_manager.disconnect(platform)
+        return {"ok": True, "twin_id": r.ws.workspace_id, "status": status}
 
     @app.get("/api/connectors/{connector_id}/binding")
     async def binding(connector_id: str, r: Local):
@@ -274,7 +334,7 @@ def create_app(home: Path | None = None):
         if isinstance(event, dict):
             return event
         if event:
-            await r.scheduler.inbound(event)
+            await r.ingest_event(event)
         return {"code": 0}
 
     @app.post("/api/simulator/{action}")
@@ -385,6 +445,30 @@ def create_app(home: Path | None = None):
             "connector_id": connector_id,
         }
 
+    @app.get("/api/graph/config")
+    async def graph_config(r: Local):
+        return r.graph_config()
+
+    @app.put("/api/graph/config")
+    async def save_graph_config(body: GraphConfigUpdate, r: Local):
+        return await r.update_graph_config(body)
+
+    @app.get("/api/graph/browse")
+    def browse(r: Local, path: str | None = None, show_hidden: bool = False):
+        return browse_vault(
+            path, settings_home=settings.home, current_vault=r.ws.vault_path, show_hidden=show_hidden
+        )
+
+    @app.post("/api/graph/curate/auto")
+    async def auto_curate(r: Local, body: AutoCurateInput | None = None):
+        body = body or AutoCurateInput()
+        await r.trigger_auto_curation("manual", focus=body.focus, wait=body.wait)
+        data = {"ok": True, "twin_id": r.ws.workspace_id, "curation": r.curation_status.model_dump()}
+        if not body.wait:
+            return JSONResponse(data, 202)
+        return {**data, "index_status": r.index_status}
+
+    @app.post("/api/graph/curate")
     @app.post("/api/context/curate")
     async def curate(body: CurationInput, r: Local):
         return await r.curate_graph(body.source_text, body.focus)
@@ -402,9 +486,8 @@ def create_app(home: Path | None = None):
         return r.graph.workbench()
 
     @app.post("/api/context/rebuild")
-    def rebuild(r: Local):
-        r.index_status = r.graph.rebuild_index()
-        return r.index_status
+    async def rebuild(r: Local):
+        return await r.rebuild_graph()
 
     @app.get("/api/context/search")
     def search(r: Local, q: str = "", sender: str = "", limit: int = Query(20, ge=1, le=100)):

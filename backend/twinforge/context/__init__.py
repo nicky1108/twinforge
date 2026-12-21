@@ -93,8 +93,14 @@ class ContextEngine(Database):
         pages = {}
         warnings = []
         for folder in FOLDERS:
+            if (self.root / folder).is_symlink():
+                continue
             for path in sorted((self.root / folder).rglob("*.md")):
-                if not path.resolve().is_relative_to(self.root) or not path.is_file():
+                if (
+                    path.is_symlink()
+                    or not path.resolve().is_relative_to(self.root)
+                    or not path.is_file()
+                ):
                     continue
                 rel = path.relative_to(self.root).as_posix()
                 try:

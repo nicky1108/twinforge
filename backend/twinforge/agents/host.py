@@ -4,6 +4,7 @@ import asyncio
 import os
 import shutil
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -101,7 +102,16 @@ def _runtime(row):
 
 
 class AgentHostManager:
-    def __init__(self, store, connectors, publish, *, process_factory=None):
+    def __init__(
+        self,
+        store,
+        connectors,
+        publish,
+        *,
+        process_factory=None,
+        on_agent_started: Callable[[str], None] | None = None,
+    ):
+        self.on_agent_started = on_agent_started
         self.store = store
         self.twin_id = store.twin_id
         self.connectors = connectors
@@ -661,13 +671,16 @@ class AgentHostManager:
                 if pid:
                     handle.monitor_task = asyncio.create_task(self._watch(aid, handle))
                 self._state_event(aid)
-            return {
+            result = {
                 "ok": True,
                 "twin_id": self.twin_id,
                 "already_running": same,
                 "switched_from": previous if not same else None,
                 "agent": self.item(aid),
             }
+        if not same and self.on_agent_started:
+            self.on_agent_started(aid)
+        return result
 
     async def _release(self, aid, *, error=""):
         handle = self._handles.pop(aid, None)

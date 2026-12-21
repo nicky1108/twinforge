@@ -31,6 +31,8 @@ import {
   useData,
 } from "./ui";
 
+import CLIConnectorCard from "./CLIConnectorCard";
+
 type History = {
   items: { role: string; text: string; time: number; trace_id: string }[];
   pending: null | { count: number; deadline_ms: number; stage: string };
@@ -196,8 +198,24 @@ export default function Connectors({ rev }: RevProps) {
     <>
       <Heading
         title="IM 连接器"
-        subtitle="在本地模拟消息与真人介入，或检查已配置的平台。"
+        subtitle="连接本机账号并指定代回 Agent，也可以用模拟器测试消息流转。"
       />
+      <section className="cli-section" aria-label="官方 CLI 连接器（推荐）">
+        <h2>官方 CLI 连接器</h2>
+        <div className="pair cli-grid">
+          {connectors.map(
+            (c) =>
+              c.cli && (
+                <CLIConnectorCard
+                  key={c.id}
+                  connector={c}
+                  status={c.cli}
+                  refresh={refresh}
+                />
+              ),
+          )}
+        </div>
+      </section>
       <div className="split">
         <section className="card chat">
           <header>
@@ -381,8 +399,8 @@ export default function Connectors({ rev }: RevProps) {
               />
             ))}
             <p className="footnote">
-              归属保存后立即生效。平台接入参数在工作区 workspace.yaml
-              中配置，重启服务后生效。
+              归属与 CLI 连接保存后立即生效。Webhook 和长连接参数在工作区
+              workspace.yaml 中配置，重启服务后生效。
             </p>
           </section>
         </div>

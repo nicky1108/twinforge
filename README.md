@@ -78,7 +78,11 @@ $TWINFORGE_HOME/
 
 ### 挂载 Markdown 个人知识图谱
 
-在控制台新建工作区并填写已有仓库的绝对路径，或在目标 `workspace.yaml` 修改 `vault_path: "~/Vaults/personal-graph"`，重启后执行 `twinforge index --workspace default`。索引器仅读取源文件，重建会替换派生图表，不改写原 Markdown。可以先对仓库副本验证。
+在「个人图谱」点击「选择目录」，也可填写绝对路径或 `~/Vaults/personal-graph`。选择新子目录可同时创建标准目录，点击「切换目录」后立即更新工作区配置和索引。内置示例只读。请使用独立的图谱目录，避开系统目录、用户主目录、凭据目录、TwinForge 数据目录及符号链接。
+
+`auto_curate_on_agent_start` 默认开启。托管 Agent 新进入运行状态后，后台使用 `graph_model` 梳理当前目录。新建工作区时初次注册的演示 Mock 不写入已有目录，后续启动 Mock 会生成虚构演示页。可先在副本中试用，或关闭自动开关后按需点击「立即重新梳理」。使用外部 Agent 时，最多 12000 字符的脱敏图谱摘要、交互统计与本人可见的知识片段会交给该 Agent 处理。
+
+梳理会新建或合并实体页，只在自动标记区块更新正文，保留用户手写内容和已有关系，推断关系最高为中置信度。结果写入 `graph/auto-insights.md` 和 `graph/curation-summary.json` 后自动重建索引。「重建索引」本身始终仅读取 Markdown。
 
 - 读取 `people/`、`orgs/`、`projects/`、`topics/`、`knowledge/`、`sources/` 及 `profile/{boundaries,style,habits,ledger}.md`。
 - Frontmatter 支持 `id/type/name/aliases/updated/status`。`graph.relationships[]` 使用 `predicate/object/evidence/confidence/status/as_of/verification`。引用可按相对路径、稳定 ID、名称或唯一别名解析。参见[人物样例](examples/sample-graph/people/owner.md)。重建结果的 `warnings` 列出歧义、无效或缺字段的文件。
@@ -102,7 +106,13 @@ $TWINFORGE_HOME/
 
 ## 对接平台与 Agent 底座
 
-平台开关默认关闭。先使用专用测试账号验证，确认确实允许自动发送后再启用。下面是自动生成的工作区配置中的可选字段示例，修改对应段即可。
+平台开关默认关闭。先用专用测试账号验证，确认允许自动发送后再启用。
+
+1. 在「IM 连接器」检测或安装本机 CLI。钉钉安装按钮执行官方安装脚本。飞书安装使用 npm，全局目录无权限时回退到 `~/.local`。
+2. 在运行守护进程的本机账号下完成授权。钉钉执行 `dws auth login`，飞书按卡片提示执行 `lark-cli config init --new` 和 `lark-cli auth login --recommend`。返回控制台刷新登录态。钉钉有多个活跃 Profile 且无当前账号时，须手动选择。
+3. 点击「一键连接并监听消息」切换到 CLI 模式，再核对「平台连接」中的 Agent 归属。连接与断开均保留原归属。服务重启时恢复已启用的监听，主动断开会关闭该平台开关。CLI 凭据由本机工具管理。
+
+需要使用 Webhook 或飞书 SDK 长连接时，在工作区配置中修改对应段并重启。
 
 ```yaml
 dingtalk:
@@ -133,11 +143,12 @@ orchestration:
   blocked_conversation_hashes: []
 ```
 
-- **钉钉个人模式**。`mode: dws` 使用本机已登录的 `dws` 和主人开放 ID，可指定 `dws_profile`。通过 `+listen-im` 订阅单聊和群 @，优先取 `event_time`，无时区的历史时间按北京时间解析。引用回复用 `+messages-reply --content … --wait-delivery`，仅有消息 ID 时仍记为投递未知。
+- **钉钉个人模式**。`mode: dws` 使用本机已登录的 `dws` 和主人开放 ID，可指定 `dws_profile`。通过 `event consume` 订阅单聊、群 @ 和群消息，优先取 `event_time`，无时区的历史时间按北京时间解析。引用回复用 `chat +messages-reply --as user --message-id … --content … --idempotency-key … --wait-delivery --yes -f json`，仅有消息 ID 时仍记为投递未知。
   - 引擎要求 `mark_as_read=False`，通过只读 `+chat-messages` 复检主人发言与可用的 `readStatus`。明确的已读信号立即生效。
   - 最新消息到达 2 秒后的复检还会查询 `+unread-chats --count 100`。会话未读数明确为零，或完整列表中没有该会话时，停止代回。会话在列表中但缺少计数时仍视为未读。查询失败、结果异常或满 100 条时，不凭会话缺失推断已读。
 - **钉钉机器人模式**。`mode: webhook` 在 `POST /api/webhooks/dingtalk` 校验机器人回调时间戳与签名，经 OpenAPI 发送文本。该模式无法主动查询本人已读状态，可见的真人介入信息取决于平台推送范围。
-- **飞书**。`POST /api/webhooks/feishu` 支持 v2、URL 验证、Verification Token 和[签名验证](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/receive-and-handle-callbacks)。配置 Encrypt Key 时填写 `signing_secret_ref`，否则保留默认 `null`。使用应用机器人 Open ID 匹配群 @。配置主人 Open ID 及读取权限后，通过历史发言和撤回事件复检，普通会话不假设有本人已读能力。发送走消息回复接口。可提供访问令牌，也可设置 `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET` 自动获取应用令牌。可选[官方 SDK 长连接](https://open.feishu.cn/document/server-side-sdk/python--sdk/handle-events)使用 `.venv/bin/pip install -e ".[feishu]"`，设置上述两个环境变量和 `mode: ws`。
+- **飞书 CLI**。`mode: cli` 使用 `lark-cli event consume im.message.receive_v1` 监听事件，支持只读历史和引用回复，暂不下载媒体。
+- **飞书 Webhook 与 SDK**。`POST /api/webhooks/feishu` 支持 v2、URL 验证、Verification Token 和[签名验证](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/receive-and-handle-callbacks)。配置 Encrypt Key 时填写 `signing_secret_ref`，否则保留默认 `null`。使用应用机器人 Open ID 匹配群 @。配置主人 Open ID 及读取权限后，通过历史发言和撤回事件复检，普通会话不假设有本人已读能力。发送走消息回复接口。可提供访问令牌，也可设置 `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET` 自动获取应用令牌。可选[官方 SDK 长连接](https://open.feishu.cn/document/server-side-sdk/python--sdk/handle-events)使用 `.venv/bin/pip install -e ".[feishu]"`，设置上述两个环境变量和 `mode: ws`。
 - **媒体**。可给 `media.voice_to_text` 和 `media.image_to_text` 分别配置受信任本机可执行文件的绝对路径。处理器接收一个临时文件路径，向标准输出写 UTF-8 转写或摘要。支持含媒体句柄的 dws 和飞书消息，默认超时 20 秒，未配置时保守跳过。仓库不捆绑 ASR 或视觉模型。
 - **本地 Agent**。在「Agent 底座」选择 ACP 或 CLI。常规能力探针使用隔离的 `HOME`，依据版本、帮助输出与 ACP `initialize` 握手识别能力。CLI 的常驻模式需要支持双向 `stream-json`。托管进程默认在工作区的独立目录运行，复用运行 TwinForge 的系统账号的登录配置。额外环境变量按 Agent 配置的白名单透传。仅配置受信任的可执行文件与工作目录。
 - **模板与扩展**。`opencode/hermes/dsh/codebuddy/qoder` 使用[声明式模板](backend/twinforge/agents/templates.yaml)，需针对本机版本验证参数与权限。注册表支持全局和工作区声明，同名工作区声明优先。`env_refs` 格式如 `{"API_KEY":"${MY_API_KEY}"}`。控制台生成配置与技能文件预览，保留凭据引用，不执行 MCP 服务、不修改宿主 CLI 全局配置。在线文档四类适配器为预留接口，当前不联网同步。
@@ -169,7 +180,7 @@ orchestration:
 
 模型查询默认超时为 CLI 20 秒、ACP 12 秒。在 TwinForge 进程环境中设置 `TWINFORGE_MODEL_DISCOVERY_TIMEOUT` 可统一调整，也可用 `TWINFORGE_CLI_MODEL_DISCOVERY_TIMEOUT` 和 `TWINFORGE_ACP_MODEL_DISCOVERY_TIMEOUT` 分别设置。分项设置优先，单位为秒，非法值回退到相应的默认值。
 
-知识召回将指定披露域内检索到的片段交给运行中的 Agent。图谱梳理使用脱敏材料及关联图谱上下文，只返回实体、关系与洞察建议，不改写 Markdown。两个接口在没有运行中 Agent 时均返回 409 `NO_RUNNING_AGENT`。
+知识召回将指定披露域内检索到的片段交给运行中的 Agent。只读梳理接口 `/api/context/curate` 与 `/api/graph/curate` 使用脱敏材料及关联图谱上下文，返回实体、关系与洞察建议。两个接口在没有运行中 Agent 时均返回 409 `NO_RUNNING_AGENT`。
 
 ### 千问办公 MA
 
@@ -209,20 +220,25 @@ curl -fsS "$base/api/audit"
 | `GET /api/agents/{id}/models?refresh=true` | 强制重新获取模型、来源、状态与推荐值。省略参数时可使用有效内存缓存 |
 | `PATCH /api/agents/{id}/models` | 设置 `reply_model` 或 `graph_model`，可同时修改。传空串重置，省略的槽位保持不变 |
 | `POST /api/knowledge/recall` | 传 `{"query":"试点","zone":"owner_self","limit":5}`，返回回答、引用、片段与模型诊断 |
-| `POST /api/context/curate` | 传 `{"source_text":"项目已进入试点","focus":"entities_and_relations"}`，返回摘要、提案与模型诊断 |
+| `GET /api/connectors/cli/status` | 查询两种 CLI 的状态，`refresh=true` 重新探测 |
+| `POST /api/connectors/{platform}/cli/{action}` | 平台使用 `dingtalk` 或 `feishu`，操作使用 `install`、`connect`、`disconnect`。连接时可传 `profile` 或 `identity` |
+| `GET/PUT /api/graph/config`、`GET /api/graph/browse` | 查询或切换本机目录及自动梳理开关，浏览接口支持 `path` 和 `show_hidden` |
+| `POST /api/graph/curate/auto` | 触发写入并重建，默认等待结果。传 `{"wait":false}` 后立即返回 202 |
+| `POST /api/context/curate`、`POST /api/graph/curate` | 传 `{"source_text":"项目已进入试点","focus":"entities_and_relations"}`，返回摘要、提案与模型诊断 |
 | `POST /api/agents/{id}/verify`、`POST/PUT/DELETE /api/agents/{id}/link` | 预检、链接、编辑和解除链接。解除已有绑定需确认 `?force=true` |
 | `POST /api/agents/{id}/start`、`POST /api/agents/{id}/stop` | 启停。冲突返回 409 `TWIN_AGENT_ALREADY_RUNNING`，确认后发送 `{"switch":true}` |
 | `GET/PUT/DELETE /api/connectors/{cid}/binding` | 查询、分配或解除归属。冲突返回 409 `CONNECTOR_ALREADY_BOUND`，确认换绑时在 `agent_id` 外加 `"reassign":true` |
 | `GET/POST /api/agents/{id}/connectors`、`DELETE /api/agents/{id}/connectors/{cid}` | 查询受管连接器、按 `connector_ids` 原子批量绑定或逐项解绑 |
 
-`/ws/events` 按工作区推送审计变更及 `agent_state`、`agent_models_updated`、`connector_binding`、`agent_action_required`。`POST /api/simulator/reply`、`/read`、`/recall` 与入站接口使用相同的会话标识。API 调用 `GET /api/registry/projection?target=codex` 可查看投影。
+`/ws/events` 按工作区推送审计变更及 `agent_state`、`agent_models_updated`、`connector_binding`、`agent_action_required`、`cli_connector_status`、`graph_config_updated`、`graph_curation_updated`。`POST /api/simulator/reply`、`/read`、`/recall` 与入站接口使用相同的会话标识。API 调用 `GET /api/registry/projection?target=codex` 可查看投影。
 
 ```bash
 .venv/bin/pytest -q
-.venv/bin/ruff check backend
-.venv/bin/ruff format --check backend
+.venv/bin/ruff check .
+.venv/bin/ruff format --check .
 cd frontend
 npm install
+npm test
 npm run build
 ```
 

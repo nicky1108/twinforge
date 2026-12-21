@@ -1835,3 +1835,287 @@ label.quick-owner {
     font-size: 12px;
   }
 }
+/* Local IM transports */
+.cli-section {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.cli-grid {
+  align-items: stretch;
+}
+.cli-card {
+  display: flex;
+  flex-direction: column;
+  container-type: inline-size;
+}
+.cli-card header {
+  min-height: 82px;
+  border: 0;
+  gap: 10px;
+}
+.cli-title {
+  flex: 1;
+  min-width: 0;
+}
+.cli-title small {
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cli-body {
+  padding-top: 0;
+  padding-bottom: 14px;
+  flex: 1;
+  gap: 12px;
+}
+.cli-body > button {
+  margin-top: auto;
+}
+.cli-card details,
+.vault-panel details {
+  margin: 0;
+  border: 0;
+  font-size: 13px;
+  color: #525d74;
+}
+.cli-card summary,
+.vault-panel summary {
+  min-height: 36px;
+  color: #58637a;
+}
+.cli-card summary svg:last-child,
+.vault-panel summary > svg {
+  margin-left: auto;
+  transition: transform 0.2s;
+}
+.cli-card details[open] summary svg:last-child,
+.vault-panel details[open] summary > svg {
+  transform: rotate(180deg);
+}
+.cli-card .cli-advanced {
+  border-top: 1px solid var(--line);
+  margin: 0 22px;
+}
+.cli-card .cli-advanced summary {
+  min-height: 44px;
+}
+.cli-card pre {
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.6;
+  margin: 8px 0 14px;
+}
+.cli-log pre {
+  background: #1d2436;
+  color: #e1e7f8;
+  border-radius: 9px;
+  padding: 12px;
+}
+.cli-path,
+.cli-monitor,
+.auth-command,
+.vault-location,
+.vault-report {
+  padding: 10px 12px;
+  background: var(--back);
+  border-radius: 9px;
+  font-size: 12px;
+  color: #495675;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.cli-path code {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cli-monitor {
+  font-variant-numeric: tabular-nums;
+}
+.cli-monitor svg,
+.vault-path label svg,
+.vault-location svg {
+  color: var(--primary);
+}
+.cli-account {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.cli-account .select {
+  min-width: 0;
+  flex: 1;
+}
+.cli-account select {
+  text-overflow: ellipsis;
+}
+.auth-command {
+  background: white;
+  margin: 8px 0;
+  padding-block: 4px;
+  justify-content: space-between;
+}
+@container (max-width:390px) {
+  .cli-card header {
+    padding: 0 14px;
+    gap: 6px;
+  }
+  .cli-card .tile {
+    width: 35px;
+    height: 35px;
+  }
+  .cli-title .tag {
+    display: none;
+  }
+  .cli-card .cli-advanced {
+    margin: 0 14px;
+  }
+  .cli-body {
+    padding-inline: 14px;
+  }
+}
+@media (max-width: 740px) {
+  .cli-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Graph vault and safe local directory browser */
+.vault-panel {
+  padding: 16px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+  overflow-wrap: anywhere;
+}
+.vault-path label {
+  font-weight: 600;
+  gap: 7px;
+}
+.vault-path input {
+  flex: 1;
+  min-width: 180px;
+  font-family: ui-monospace, monospace;
+  text-overflow: ellipsis;
+}
+.vault-controls {
+  font-size: 13px;
+  row-gap: 8px;
+}
+.curate-now {
+  margin-left: auto;
+  color: var(--primary);
+  background: #f6f6ff;
+  border-color: #e0dffc;
+}
+.vault-panel details {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+.vault-panel summary {
+  flex-wrap: wrap;
+  gap: 7px 16px;
+  line-height: 1.6;
+  color: var(--primary);
+}
+.vault-report {
+  display: grid;
+  gap: 6px;
+  max-height: 200px;
+  overflow: auto;
+}
+.vault-report p {
+  color: var(--ink);
+}
+.overlay:has(.vault-browser) {
+  grid-template-columns: minmax(0, 1fr);
+}
+.modal:has(.vault-browser) {
+  width: min(560px, 100%);
+}
+.vault-browser {
+  gap: 12px;
+}
+.vault-entries {
+  overflow-y: auto;
+  max-height: min(32vh, 320px);
+  min-height: 100px;
+  border-block: 1px solid var(--line);
+  padding-block: 5px;
+}
+.vault-entries button {
+  width: 100%;
+  border: 0;
+  padding: 10px;
+  text-align: left;
+}
+.vault-entries button > span:first-of-type {
+  flex: 1;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.vault-entries button svg:first-child {
+  color: #5870ea;
+}
+.vault-entries .muted,
+.vault-entries .muted svg:first-child {
+  color: var(--gray);
+}
+.vault-entries > p {
+  text-align: center;
+  padding-top: 25px;
+}
+.create-vault {
+  font-size: 13px;
+  color: #525d74;
+  cursor: pointer;
+}
+.create-vault input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--primary);
+}
+.vault-end {
+  justify-content: flex-end;
+}
+@media (max-width: 820px), (min-width: 961px) and (max-width: 1070px) {
+  .vault-panel {
+    padding: 14px 16px;
+  }
+  .vault-path input {
+    flex: 1 0 100%;
+  }
+  .vault-path button {
+    flex: 1;
+  }
+  .vault-controls .curate-now {
+    margin-left: 0;
+  }
+}
+@media (max-width: 540px) {
+  .vault-controls .curate-now {
+    width: 100%;
+  }
+  .vault-controls {
+    gap: 8px;
+  }
+  .vault-panel .vault-browser {
+    padding: 14px;
+  }
+  .vault-entries button {
+    gap: 5px;
+    padding: 9px 4px;
+  }
+  .vault-entries .tag {
+    padding: 2px 5px;
+  }
+  .vault-entries button svg:last-child {
+    display: none;
+  }
+}

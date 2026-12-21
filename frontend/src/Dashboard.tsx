@@ -85,6 +85,7 @@ const reasons: Record<string, string> = {
   MA_ACTION_REQUIRED: "千问办公 MA 请求人工确认（未自动外发）",
   MA_CONTENT_BLOCKED: "千问办公 MA 内容安全撤回（已中止外发）",
   AGENT_CANCELLED: "Agent 已取消推理",
+  CONNECTOR_DISCONNECTED: "通道已断开或切换账号",
   ROUTE_CHANGED: "生成期间连接器归属已变更",
   OWNER_REPLIED: "真人已回复",
   READ_STATUS_TRUE: "真人已读",

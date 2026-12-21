@@ -22,6 +22,7 @@ from .base import (
     fresh,
     timestamp,
 )
+from .cli_manager import cli_subprocess_env, real_user_home, resolve_cli_binary, run_cli_json
 
 API = "https://open.feishu.cn/open-apis"
 
@@ -30,7 +31,33 @@ class FeishuConnector(IMConnector):
     def __init__(self, workspace_id="default", config=None):
         super().__init__(workspace_id, config or FeishuConfig())
 
+        self.set_cli_runtime()
+
+    def set_cli_runtime(self, binary_path=None, env=None, identities=(), *, identity=None):
+        self._binary_path = binary_path
+        self._env = env
+        self._cli_identities = tuple(identities)
+        self._cli_identity = identity
+
+    async def _run_cli(self, *args, cwd=None):
+        exe = self._binary_path or resolve_cli_binary("lark-cli") or "lark-cli"
+        as_args = ["--as", self._cli_identity] if self._cli_identity in ("bot", "user") else []
+        return await run_cli_json(
+            [exe, *args, *as_args, "--format", "json"],
+            self._env or cli_subprocess_env(real_user_home()),
+            timeout=15,
+            cwd=cwd,
+        )
+
     def capabilities(self):
+        if self.config.mode == "cli":
+            return ConnectorCapabilities(
+                personal_identity="user" in self._cli_identities,
+                bot_identity="bot" in self._cli_identities or not self._cli_identities,
+                supports_unread_safe_history=True,
+                supports_quote_reply=True,
+                supports_media_download=False,
+            )
         return ConnectorCapabilities(
             supports_unread_safe_history=bool(self.config.get("owner_id")), supports_media_download=True
         )
@@ -113,9 +140,57 @@ class FeishuConnector(IMConnector):
             blocks=[ContentBlock(kind=block_type, text=text, media_ref=media_key)],
         )
 
+    def parse_cli(self, line):
+        data = json.loads(line) if isinstance(line, (str, bytes)) else line
+        if "header" in data and "event" in data:
+            return self.parse(data)
+
+        def open_id(value):
+            return value.get("open_id", "") if isinstance(value, dict) else value
+
+        sender = data.get("sender") or {}
+        if isinstance(sender, str):
+            sender = {"id": sender}
+        sid = open_id(data.get("sender_id") or sender.get("id") or sender.get("sender_id"))
+        mid = data.get("message_id") or data.get("id")
+        raw = data.get("content") or (data.get("body") or {}).get("content") or ""
+        if isinstance(raw, str) and raw.lstrip().startswith("{"):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                pass
+        text = raw.get("text", "") if isinstance(raw, dict) else str(raw)
+        mentions = {open_id(m.get("id")) for m in data.get("mentions") or []}
+        owner = self.config.get("owner_id")
+        ids = {owner, self.config.get("bot_id")} - {""}
+        group = data.get("chat_type") == "group"
+        kind = {"text": "text", "post": "text", "image": "image", "audio": "voice"}.get(
+            data.get("message_type") or data.get("msg_type") or "text", "unsupported"
+        )
+        return EventEnvelope(
+            platform="feishu",
+            connector_id="feishu",
+            workspace_id=self.workspace_id,
+            event_id=data.get("event_id") or mid,
+            message_id=mid,
+            conversation_id=data["chat_id"],
+            conversation_type="group" if group else "dm",
+            sender_id=sid,
+            event_kind="message_recalled" if data.get("deleted") else "message_received",
+            is_from_owner=sid == owner,
+            is_bot=(data.get("sender_type") or sender.get("sender_type")) in ("app", "bot"),
+            is_mention_owner=bool(ids & mentions),
+            is_mention_all="@_all" in text or "@_all" in mentions or "all" in mentions,
+            blocks=[ContentBlock(kind=kind, text=text)],
+            occurred_at_ms=timestamp(data.get("create_time"), data.get("timestamp")),
+            trust_zone=("internal_group" if group else "internal_dm")
+            if self.config.internal
+            else "external",
+        )
+
     def subscribe(self, on_event):
         super().subscribe(on_event)
-        if not self.config.enabled:
+        if not self.config.enabled or self.config.mode == "cli":
             return
         if self.config.mode == "ws":
             app, secret = self.config.get("app_id"), self.config.get("app_secret")
@@ -146,6 +221,36 @@ class FeishuConnector(IMConnector):
     async def fetch_history(self, conv_id, limit=15, *, mark_as_read=False):
         await super().fetch_history(conv_id, limit, mark_as_read=mark_as_read)
         owner = self.config.get("owner_id")
+        if self.config.mode == "cli":
+            try:
+                result = await self._run_cli(
+                    "im",
+                    "+chat-messages-list",
+                    "--chat-id",
+                    conv_id,
+                    "--order",
+                    "desc",
+                    "--page-size",
+                    str(limit),
+                )
+            except (OSError, RuntimeError, ValueError):
+                return []
+            rows = result.get("data", result) if isinstance(result, dict) else result
+            if isinstance(rows, dict):
+                rows = rows.get("items") or rows.get("messages")
+            if not isinstance(rows, list):
+                return []
+            history = []
+            for row in rows:
+                if not isinstance(row, dict) or row.get("chat_id", conv_id) != conv_id:
+                    continue
+                try:
+                    event = self.parse_cli({**row, "chat_id": conv_id})
+                except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                    continue
+                if isinstance(event, EventEnvelope) and event.conversation_id == conv_id:
+                    history.append(event)
+            return history
         if not owner:
             return []
         async with httpx.AsyncClient(timeout=6) as client:
@@ -177,6 +282,8 @@ class FeishuConnector(IMConnector):
             ]
 
     async def download_media(self, event, block, directory):
+        if self.config.mode == "cli":
+            raise ValueError("飞书 CLI 不支持下载媒体")
         uri = (
             API
             + "/im/v1/messages/"
@@ -203,6 +310,39 @@ class FeishuConnector(IMConnector):
         return target
 
     async def send_reply(self, message):
+        if self.config.mode == "cli":
+            event = message.event
+            target = (
+                ["+messages-reply", "--message-id", event.message_id]
+                if event.message_id
+                else ["+messages-send", "--chat-id", event.conversation_id]
+            )
+            try:
+                result = await self._run_cli(
+                    "im",
+                    *target,
+                    "--text",
+                    message.text,
+                    "--idempotency-key",
+                    message.idempotency_key[:50],
+                )
+            except (TimeoutError, ValueError):
+                return DeliveryReceipt(status="DELIVERY_UNKNOWN")
+            except (RuntimeError, OSError):
+                return DeliveryReceipt(status="FAILED")
+            if isinstance(result, dict):
+                code = result.get("code")
+                data = result.get("data") or {}
+                if result.get("error") or result.get("success") is False or code not in (0, "0", None):
+                    return DeliveryReceipt(status="FAILED")
+                if (
+                    code in (0, "0")
+                    or result.get("message_id")
+                    or (isinstance(data, dict) and data.get("message_id"))
+                ):
+                    return DeliveryReceipt(status="SENT")
+            return DeliveryReceipt(status="DELIVERY_UNKNOWN")
+
         async with httpx.AsyncClient(timeout=10) as client:
             res = await client.post(
                 API + "/im/v1/messages/" + quote(message.event.message_id, safe="") + "/reply",

@@ -1,9 +1,7 @@
-import asyncio
 import base64
 import hashlib
 import hmac
 import json
-import shutil
 from urllib.parse import unquote
 
 import httpx
@@ -19,6 +17,7 @@ from .base import (
     fresh,
     timestamp,
 )
+from .cli_manager import cli_subprocess_env, real_user_home, resolve_cli_binary, run_cli_json
 
 UNREAD_LIMIT = 100
 
@@ -75,6 +74,14 @@ class DingTalkConnector(IMConnector):
 
     def __init__(self, workspace_id="default", config=None):
         super().__init__(workspace_id, config or DingConfig())
+        self.set_cli_runtime()
+
+    def set_cli_runtime(self, binary_path=None, env=None):
+        self._binary_path = binary_path
+        self._env = env
+
+    def _cli_env(self):
+        return self._env or cli_subprocess_env(real_user_home())
 
     def capabilities(self):
         personal = self.config.mode == "dws"
@@ -229,35 +236,18 @@ class DingTalkConnector(IMConnector):
 
     def command(self, *parts):
         profile = ["--profile", self.config.dws_profile] if self.config.dws_profile else []
-        return ["dws", *parts, *profile]
+        exe = self._binary_path or resolve_cli_binary("dws") or "dws"
+        return [exe, *profile, *parts]
 
     def subscribe(self, on_event):
         super().subscribe(on_event)
-        if not self.config.enabled:
-            return
-        if self.config.mode == "dws":
-            if shutil.which("dws") and self.config.get("owner_id"):
-                for kind in ("all-direct", "at-me"):
-                    self.watch(self.command("event", "+listen-im", "--kind", kind), self.parse_dws)
-        else:
+        if self.config.enabled and self.config.mode == "webhook":
             self.connected = bool(self.config.get("signing_secret"))
 
     async def _run(self, *args, cwd=None):
-        p = await asyncio.create_subprocess_exec(
-            *self.command("chat", *args, "--format", "json"),
-            cwd=cwd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+        result = await run_cli_json(
+            self.command("chat", *args, "-f", "json"), self._cli_env(), timeout=10, cwd=cwd
         )
-        try:
-            out, _ = await asyncio.wait_for(p.communicate(), 10)
-        finally:
-            if p.returncode is None:
-                p.kill()
-                await p.wait()
-        if p.returncode:
-            raise RuntimeError("dws 请求失败")
-        result = json.loads(out)
         if not isinstance(result, dict) or result.get("success") is False or result.get("error"):
             raise RuntimeError("dws 返回错误")
         return result.get("data", result)
@@ -321,6 +311,8 @@ class DingTalkConnector(IMConnector):
         if self.config.mode == "dws":
             result = await self._run(
                 "+messages-reply",
+                "--as",
+                "user",
                 "--message-id",
                 e.message_id,
                 "--content",

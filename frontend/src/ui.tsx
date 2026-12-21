@@ -60,8 +60,112 @@ export type Health = {
   counts: Record<string, number>;
   graph: { entities: number; relationships: number; warnings: string[] };
   vault_path: string;
+  is_sample_graph: boolean;
+  auto_curate_on_agent_start: boolean;
+  curation: CurationStatus;
 };
+export type CurationStatus = {
+  status:
+    | "idle"
+    | "running"
+    | "completed"
+    | "skipped_readonly"
+    | "skipped_disabled"
+    | "failed";
+  run_id: string;
+  trigger: "" | "manual" | "agent_start";
+  agent_id: string;
+  model_used: string;
+  model_slot: "graph_model";
+  started_at_ms: number | null;
+  finished_at_ms: number | null;
+  duration_ms: number;
+  summary: string;
+  entities_created: number;
+  entities_updated: number;
+  relationships_added: number;
+  insights_count: number;
+  written_files: string[];
+  warnings: string[];
+  error: string;
+};
+export type GraphConfig = Pick<
+  Health,
+  | "twin_id"
+  | "vault_path"
+  | "is_sample_graph"
+  | "auto_curate_on_agent_start"
+  | "curation"
+> & {
+  writable: boolean;
+  index_status: Health["graph"];
+};
+export type BrowseEntry = {
+  name: string;
+  path: string;
+  is_vault_like: boolean;
+  selectable: boolean;
+  select_block_reason: string;
+  writable: boolean;
+};
+export type BrowseResponse = Pick<
+  BrowseEntry,
+  "selectable" | "select_block_reason" | "writable"
+> & {
+  current_path: string;
+  parent_path: string | null;
+  home_path: string;
+  current_vault_path: string;
+  entries: BrowseEntry[];
+  truncated: boolean;
+};
+export type CLIProfileInfo = {
+  profile: string;
+  user_name: string;
+  corp_name: string;
+  status: string;
+  is_current: boolean;
+  is_primary: boolean;
+  expires_at: string;
+};
+export type CLIConnectorStatus = {
+  platform: "dingtalk" | "feishu";
+  binary: "dws" | "lark-cli";
+  installed: boolean;
+  binary_path: string | null;
+  version: string;
+  install_status: "idle" | "installing" | "installed" | "failed";
+  install_error: string;
+  install_log_tail: string[];
+  auth_status:
+    "uninstalled" | "authenticated" | "needs_auth" | "expired" | "error";
+  auth_command: string;
+  auth_hint: string;
+  auth_identities: string[];
+  account_name: string;
+  profiles: CLIProfileInfo[];
+  current_profile: string | null;
+  selected_profile: string | null;
+  connection_status:
+    | "disconnected"
+    | "connecting"
+    | "connected"
+    | "reconnecting"
+    | "needs_auth"
+    | "error";
+  pid: number | null;
+  connected_at_ms: number | null;
+  events_received: number;
+  last_event_at_ms: number | null;
+  reconnect_attempt: number;
+  max_reconnect_attempts: number;
+  next_retry_at_ms: number | null;
+  last_error: string;
+  probed_at_ms: number;
+};
+export type CLIStatusList = { twin_id: string; items: CLIConnectorStatus[] };
 export type Connector = {
+  cli?: CLIConnectorStatus | null;
   binding: ConnectorBinding;
   id: string;
   available: boolean;

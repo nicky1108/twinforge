@@ -143,6 +143,33 @@ class MockBackend:
             reply_text=text,
             citations=[b["id"] for b in matches[:3]],
         ).record_model(request, "mock", "mock", request.model_override, default)
+        if request.role == "graph_curation" and request.session == "graph_auto_curation":
+            result.reply_text = "整理了示例协作成员与项目的参与关系。"
+            result.proposals = {
+                "entities": [
+                    {
+                        "type": "person",
+                        "name": "示例人物",
+                        "slug": "example-person",
+                        "summary": "示例项目的参与者。",
+                    },
+                    {
+                        "type": "project",
+                        "name": "示例项目",
+                        "slug": "example-project",
+                        "summary": "本地梳理演示项目。",
+                    },
+                ],
+                "relationships": [{"subject": "示例人物", "predicate": "参与", "object": "示例项目"}],
+                "insights": [
+                    {
+                        "title": "核对项目成员",
+                        "summary": "请确认示例人物的参与关系。",
+                        "related_entities": ["示例人物", "示例项目"],
+                        "confidence": "medium",
+                    }
+                ],
+            }
         self.invocations.append(result.diagnostics.copy())
         return result
 
