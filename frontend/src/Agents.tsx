@@ -1,10 +1,11 @@
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import {
   Bot,
   Cable,
   Cloud,
   Play,
   RefreshCw,
+  SlidersHorizontal,
   Square,
   SquareTerminal,
   Unlink,
@@ -20,6 +21,9 @@ import {
   Heading,
   Loading,
   Modal,
+  ModelCatalog,
+  ModelSlots,
+  ModelTags,
   Protocol,
   ProtocolTag,
   RevProps,
@@ -34,6 +38,12 @@ import {
   useBindingEditor,
   useData,
 } from "./ui";
+import {
+  DualModelFields,
+  DualModelModal,
+  ModelEditor,
+  useModelCatalog,
+} from "./DualModels";
 
 const priority = {
   running: 0,
@@ -70,7 +80,7 @@ function LinkAgentModal({
 }: {
   agent: AgentItem;
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (next?: ModelEditor) => void;
 }) {
   const config = a.link_config;
   const ma = a.id === "qwenwork-ma";
@@ -81,6 +91,15 @@ function LinkAgentModal({
   const [test, setTest] = useState<HandshakeResult>();
   const [failure, setFailure] = useState("");
   const [busy, setBusy] = useState(false);
+  const testButton = useRef<HTMLButtonElement>(null);
+  const [changed, setChanged] = useState(
+    !config && (ma || a.status === "uninstalled"),
+  );
+  const catalog = useModelCatalog(a);
+  const [models, setModels] = useState<ModelSlots>({
+    reply_model: a.reply_model,
+    graph_model: a.graph_model,
+  });
   const [configured, setConfigured] = useState<boolean | null>(
     a.token_configured,
   );
@@ -97,6 +116,14 @@ function LinkAgentModal({
     setFailure("");
     setTest(undefined);
   }
+  function connectionChanged() {
+    reset();
+    setChanged(true);
+    catalog.replace(
+      undefined,
+      "连接参数已变化，请重新获取模型列表或手动输入模型 ID。",
+    );
+  }
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const save =
@@ -111,6 +138,8 @@ function LinkAgentModal({
     }
     const payload = {
       protocol,
+      reply_model: models.reply_model.trim(),
+      graph_model: models.graph_model.trim(),
       max_turns: Number(field("turns")),
       timeout_sec: Number(field("timeout")),
       ...(ma
@@ -126,7 +155,6 @@ function LinkAgentModal({
               binary_path: field("path"),
               command_args: field("args").split(/\s+/).filter(Boolean),
               workdir: field("workdir"),
-              model: field("model"),
               reasoning_effort: field("effort"),
               env_passthrough: field("env")
                 .split(/[,，\s]+/)
@@ -135,11 +163,19 @@ function LinkAgentModal({
           : {}),
     };
     setBusy(true);
+    catalog.replace();
     try {
       if (save) {
-        await api("agents/" + a.id + "/link", config ? "PUT" : "POST", payload);
+        const result = await api<{
+          agent: AgentItem;
+          model_catalog: ModelCatalog;
+        }>("agents/" + a.id + "/link", config ? "PUT" : "POST", payload);
         notify(a.display_name + " 已验证并保存");
-        onSaved();
+        onSaved(
+          !config && (!payload.reply_model || !payload.graph_model)
+            ? { agent: result.agent, initial: result.model_catalog }
+            : undefined,
+        );
       } else {
         const result = await api<HandshakeResult>(
           "agents/" + a.id + "/verify",
@@ -147,10 +183,15 @@ function LinkAgentModal({
           payload,
         );
         setTest(result);
+        catalog.replace(result.model_catalog);
         if (ma) setConfigured(result.token_configured ?? null);
       }
     } catch (error) {
       const info = error instanceof ApiError ? error.payload : {};
+      catalog.replace(
+        undefined,
+        "连接验证失败，未能获取模型列表。请检查参数后重试。",
+      );
       if (typeof info.token_configured === "boolean")
         setConfigured(info.token_configured);
       setFailure(
@@ -180,7 +221,12 @@ function LinkAgentModal({
       <form
         className="form link-agent"
         onSubmit={submit}
-        onChange={reset}
+        onChange={(e) => {
+          const target = e.target;
+          if (target.closest(".dual-fields")) return;
+          if (["turns", "timeout", "effort"].includes(target.name)) reset();
+          else connectionChanged();
+        }}
         autoComplete="off"
       >
         <fieldset disabled={busy}>
@@ -260,25 +306,15 @@ function LinkAgentModal({
                   defaultValue={config?.command_args.join(" ")}
                 />
               </label>
-              <div className="pair">
-                <label>
-                  模型
-                  <input
-                    name="model"
-                    defaultValue={config?.model}
-                    placeholder="默认模型"
-                  />
-                </label>
-                <label>
-                  思考档位
-                  <input
-                    name="effort"
-                    list="efforts"
-                    defaultValue={config?.reasoning_effort}
-                    placeholder="默认档位"
-                  />
-                </label>
-              </div>
+              <label>
+                思考档位
+                <input
+                  name="effort"
+                  list="efforts"
+                  defaultValue={config?.reasoning_effort}
+                  placeholder="默认档位"
+                />
+              </label>
               <datalist id="efforts">
                 {["none", "low", "medium", "high", "xhigh", "max"].map((v) => (
                   <option key={v} value={v} />
@@ -391,6 +427,17 @@ function LinkAgentModal({
               />
             </label>
           </div>
+          <DualModelFields
+            state={catalog}
+            value={models}
+            onChange={setModels}
+            checking={busy}
+            onRefresh={() => {
+              // Edited parameters only exist in this form. Verify them without saving.
+              if (changed) testButton.current?.click();
+              else void catalog.fetchModels(true);
+            }}
+          />
           {failure && (
             <div className="host-note failure" role="alert">
               {failure}
@@ -421,7 +468,7 @@ function LinkAgentModal({
                       key={i.id}
                       onClick={() => {
                         setRemote(i.id);
-                        reset();
+                        connectionChanged();
                       }}
                     >
                       {i.name} · v{i.version}{" "}
@@ -446,7 +493,9 @@ function LinkAgentModal({
             </div>
           )}
           <div className="row wrap host-actions">
-            <button value="test">{ma ? "测试连接" : "测试握手"}</button>
+            <button ref={testButton} value="test">
+              {ma ? "测试连接" : "测试握手"}
+            </button>
             <button value="save" className="primary">
               {busy ? "验证中…" : config ? "验证并保存" : "测试握手并链接"}
             </button>
@@ -516,6 +565,7 @@ type Confirmation = {
 export default function Agents({ rev }: RevProps) {
   const [data, load] = useData<AgentList>("agents", rev);
   const [edit, setEdit] = useState<AgentItem>();
+  const [modelEditor, setModelEditor] = useState<ModelEditor>();
   const [manage, setManage] = useState<string>();
   const [confirm, setConfirm] = useState<Confirmation>();
   const [pending, setPending] = useState("");
@@ -523,8 +573,8 @@ export default function Agents({ rev }: RevProps) {
   if (!data) return <Loading />;
   const { items, active_agent: active } = data;
   const managed = items.find((a) => a.id === manage && a.linked);
-  const alert = items.find((a) => a.id === active?.id)?.ma_info
-    .last_action_required;
+  const runningItem = items.find((a) => a.id === active?.id);
+  const alert = runningItem?.ma_info.last_action_required;
   async function action(
     op: "start" | "stop" | "unlink" | "probe",
     a?: AgentItem,
@@ -624,6 +674,12 @@ export default function Agents({ rev }: RevProps) {
             </div>
           </div>
           <div className="row wrap">
+            {runningItem && (
+              <button onClick={() => setModelEditor({ agent: runningItem })}>
+                <SlidersHorizontal />
+                配置双模型
+              </button>
+            )}
             <button onClick={() => setManage(active.id)}>
               <Cable />
               管理连接器
@@ -631,12 +687,7 @@ export default function Agents({ rev }: RevProps) {
             <button
               className="stop-agent"
               disabled={busy}
-              onClick={() =>
-                action(
-                  "stop",
-                  items.find((a) => a.id === active.id),
-                )
-              }
+              onClick={() => action("stop", runningItem)}
             >
               <Square />
               停止运行
@@ -726,6 +777,18 @@ export default function Agents({ rev }: RevProps) {
                   </div>
                 )}
                 {a.linked && (
+                  <div className="row wrap agent-models">
+                    <ModelTags agent={a} />
+                    <button
+                      className="link"
+                      disabled={busy}
+                      onClick={() => setModelEditor({ agent: a })}
+                    >
+                      配置模型
+                    </button>
+                  </div>
+                )}
+                {a.linked && (
                   <div className="row wrap agent-owners">
                     <Chips ids={a.bound_connectors} />
                     <button className="link" onClick={() => setManage(a.id)}>
@@ -801,8 +864,19 @@ export default function Agents({ rev }: RevProps) {
         <LinkAgentModal
           agent={edit}
           onClose={() => setEdit(undefined)}
-          onSaved={() => {
+          onSaved={(next) => {
             setEdit(undefined);
+            setModelEditor(next);
+            load();
+          }}
+        />
+      )}
+      {modelEditor && (
+        <DualModelModal
+          {...modelEditor}
+          onClose={() => setModelEditor(undefined)}
+          onSaved={() => {
+            setModelEditor(undefined);
             load();
           }}
         />

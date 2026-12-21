@@ -252,6 +252,35 @@ export function Tabs({
 
 export type Protocol = "mock" | "cli" | "acp" | "ma_openapi";
 export type CLIMode = "oneshot_exec" | "stream_json_daemon";
+export type ModelSlots = { reply_model: string; graph_model: string };
+export type ModelSource =
+  | "acp_protocol"
+  | "cli_command"
+  | "cli_local_cache"
+  | "ma_openapi_session_modes"
+  | "ma_openapi_agent"
+  | "mock_demo"
+  | "unavailable";
+export type ModelOption = {
+  id: string;
+  label: string;
+  description: string;
+  tier_hint: "flagship" | "fast" | "balanced" | "unknown" | null;
+  is_default: boolean | null;
+  raw_source: ModelSource;
+};
+type CatalogInfo = {
+  model_list_source: ModelSource;
+  model_list_status: "ok" | "empty" | "unsupported" | "error";
+  model_list_message: string;
+  recommended_reply_model: string | null;
+  recommended_graph_model: string | null;
+  fetched_at: number;
+};
+export type ModelCatalog = CatalogInfo & {
+  available_models: ModelOption[];
+  cached?: boolean;
+};
 type Lifecycle =
   "uninstalled" | "detected" | "linked_stopped" | "running" | "error";
 type RuntimeInfo = {
@@ -260,15 +289,26 @@ type RuntimeInfo = {
   started_at_ms: number;
   uptime_sec: number;
 };
-export type ActiveAgentSummary = RuntimeInfo & {
-  id: string;
-  display_name: string;
-  status: "running";
-  protocol: Protocol;
-  cli_mode: CLIMode | null;
-  bound_connectors: string[];
-  token_configured: boolean | null;
-};
+export type ActiveAgentSummary = RuntimeInfo &
+  ModelSlots & {
+    id: string;
+    display_name: string;
+    status: "running";
+    protocol: Protocol;
+    cli_mode: CLIMode | null;
+    bound_connectors: string[];
+    token_configured: boolean | null;
+    last_models_used: Partial<
+      Record<
+        "reply" | "recall" | "graph",
+        {
+          model: string;
+          model_slot: keyof ModelSlots;
+          at_ms: number;
+        }
+      >
+    >;
+  };
 export type ConnectorBinding = {
   connector_id: string;
   agent_id: string | null;
@@ -287,6 +327,7 @@ type RemoteAgent = {
   archived_at?: string;
 };
 export type HandshakeResult = {
+  model_catalog: ModelCatalog;
   protocol: Protocol;
   latency_ms: number;
   version: string;
@@ -299,7 +340,8 @@ export type HandshakeResult = {
     available_agents?: RemoteAgent[];
   };
 };
-export type AgentItem = {
+export type AgentItem = ModelSlots & {
+  model_catalog: (CatalogInfo & { available_models_count: number }) | null;
   id: string;
   display_name: string;
   binary: string;
@@ -322,24 +364,26 @@ export type AgentItem = {
     last_action_required?: { summary: string; at_ms: number };
   };
   runtime: RuntimeInfo | null;
-  link_config: {
-    protocol: Protocol;
-    cli_mode: CLIMode | null;
-    binary_path: string;
-    command_args: string[];
-    model: string;
-    reasoning_effort: string;
-    workdir: string;
-    env_passthrough: string[];
-    base_url: string;
-    workspace_id: string;
-    remote_agent_id: string;
-    token_env_var: string;
-    token_configured: boolean | null;
-    max_turns: number;
-    timeout_sec: number;
-    last_error: string;
-  } | null;
+  link_config:
+    | (ModelSlots & {
+        protocol: Protocol;
+        cli_mode: CLIMode | null;
+        binary_path: string;
+        command_args: string[];
+        model: string;
+        reasoning_effort: string;
+        workdir: string;
+        env_passthrough: string[];
+        base_url: string;
+        workspace_id: string;
+        remote_agent_id: string;
+        token_env_var: string;
+        token_configured: boolean | null;
+        max_turns: number;
+        timeout_sec: number;
+        last_error: string;
+      })
+    | null;
 };
 export type AgentList = {
   items: AgentItem[];
@@ -386,6 +430,21 @@ export function TokenStatus({ configured }: { configured?: boolean | null }) {
     </Tag>
   );
 }
+export function ModelTags({ agent }: { agent: ModelSlots }) {
+  return (
+    <div className="row wrap model-tags">
+      <Tag color="purple">
+        回复/召回模型
+        <span title={agent.reply_model}>{agent.reply_model || "默认"}</span>
+      </Tag>
+      <Tag color="teal">
+        图谱模型
+        <span title={agent.graph_model}>{agent.graph_model || "默认"}</span>
+      </Tag>
+    </div>
+  );
+}
+
 export function RunningAgent({ agent }: { agent: ActiveAgentSummary }) {
   const [now, tick] = useState(Date.now());
   useEffect(() => {
@@ -420,6 +479,7 @@ export function RunningAgent({ agent }: { agent: ActiveAgentSummary }) {
               : "逻辑托管 · 单次执行"}{" "}
         · 运行 {uptime}
       </small>
+      <ModelTags agent={agent} />
     </div>
   );
 }

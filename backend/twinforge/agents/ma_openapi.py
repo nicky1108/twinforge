@@ -218,6 +218,61 @@ async def verify_ma_connection(
     return result
 
 
+async def fetch_ma_session_modes(
+    base_url=MA_BASE_URL,
+    workspace_id=None,
+    remote_agent_id=None,
+    token_env_var=MA_TOKEN_ENV,
+    timeout_sec=45,
+    *,
+    verified_mode=None,
+):
+    """Return only safe public mode fields. Never fall back on an auth failure."""
+    api = _Transport(base_url, token_env_var, timeout_sec)
+    try:
+        token = resolve_ma_token(token_env_var)
+        try:
+            data = await api.request("GET", "/session-modes")
+        except MAOpenAPIError as exc:
+            if exc.status not in (404, 405):
+                raise
+            data = {"items": []}
+        if not isinstance(data.get("items"), list):
+            raise MAOpenAPIError("MA 模型列表格式错误")
+        items = []
+        for item in data["items"]:
+            if not isinstance(item, dict) or not isinstance(item.get("mode"), str):
+                continue
+            items.append(
+                {
+                    "id": _safe(item["mode"], token),
+                    "label": _safe(item.get("name") or item.get("label"), token),
+                    "description": _safe(item.get("description"), token),
+                    "is_default": bool(
+                        item.get("default")
+                        or item.get("is_default")
+                        or item["mode"] == data.get("default")
+                    ),
+                }
+            )
+        if verified_mode is None and workspace_id and remote_agent_id:
+            agent = await api.request(
+                "GET", f"/agents/{_identifier(remote_agent_id)}", params={"workspace_id": workspace_id}
+            )
+            if (
+                agent.get("id") != remote_agent_id
+                or agent.get("workspace_id", workspace_id) != workspace_id
+                or agent.get("archived_at") is not None
+            ):
+                raise MAOpenAPIError("远端 Agent 不匹配或已归档")
+            model = agent.get("model")
+            if isinstance(model, dict) and isinstance(model.get("mode"), str):
+                verified_mode = model["mode"]
+        return items, _safe(verified_mode, token)
+    finally:
+        await api.http.aclose()
+
+
 @dataclass
 class MASessionState:
     session_id: str
@@ -407,6 +462,7 @@ class MAOpenAPIClient(_Transport):
                     "agent_id": self.remote_agent_id,
                     "locale": "zh-CN",
                     "timezone": "Asia/Shanghai",
+                    **({"model": {"mode": key[1]}} if key[1] else {}),
                     "initial_prompt": {"text": prompt},
                 },
             )
@@ -596,7 +652,7 @@ class MAOpenAPIClient(_Transport):
         await self._cancel(turn.session_id, turn.turn_id)
 
     async def _run(self, request):
-        key = request.session
+        key = (request.session, request.model_override)
         async with self._locks[key]:
             if self._closed:
                 raise MAOpenAPIError("MA 托管已停止")
@@ -609,9 +665,7 @@ class MAOpenAPIClient(_Transport):
                     answer = await self._read(state, turn, request.trace_id)
                     if not answer.reason_code:
                         self._active_turns.discard(active)
-                    answer.backend = MA_ID
-                    answer.model_used = MA_ID
-                    return answer
+                    return answer.record_model(request, MA_ID, "ma_openapi", request.model_override)
             except MAOpenAPIError as exc:
                 if self.on_error:
                     self.on_error(str(exc))

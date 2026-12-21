@@ -62,7 +62,7 @@ $TWINFORGE_HOME/
   registry/entries.yaml             全局声明，首次添加时创建
   workspaces/<id>/
     workspace.yaml                  vault_path、agents、orchestration、平台设置
-    runtime.db                      Agent 链接、能力快照、运行态和连接器归属
+    runtime.db                      Agent 链接、双模型配置、模型目录快照、运行态和连接器归属
     audit.db                        events、decisions、outbound、feedback
     audit-YYYYMMDD-HH.jsonl         分时审计备份
     dashboard-snapshot.json          计数快照
@@ -150,6 +150,21 @@ orchestration:
 2. 在「管理连接器」或「IM 连接器」分配归属。每个连接器只能绑定一个 Agent，同一 Agent 可以管理多个连接器。启动或切换 Agent 不会自动换绑。平台就绪状态与归属分别显示。
 3. 入站、静默到期和发送前检查路由。未绑定或归属 Agent 未启动时，查看「运行总览 → 决策记录」中的 `UNBOUND_CONNECTOR` 或 `BOUND_AGENT_NOT_RUNNING`。编辑、解除链接前请先停止 Agent。
 
+### 选择与切换双模型
+
+测试连接和保存链接都会拉取模型列表。可在链接弹窗内选择，也可从已链接卡片的「配置模型」或运行横幅的「配置双模型」进入。运行中保存后，下次请求立即生效。变更常驻 CLI 的回复模型会自动轮换进程。
+
+| 槽位 | 用途 | 选型建议 |
+| --- | --- | --- |
+| `reply_model` | 消息回复与知识召回模型 | 建议选择该 Agent 旗舰模型 |
+| `graph_model` | 个人图谱梳理模型 | 建议选择最快速和便宜的模型 |
+
+两项都可手动输入模型 ID，千问办公 MA 使用会话模式值。留空表示使用底座默认值。图谱槽位独立，留空时不会继承回复模型。升级至 `runtime.db` v3 时，旧 `model` 回填至 `reply_model` 并继续镜像，图谱槽位留空。
+
+控制台展示实际来源与获取时间。ACP 优先读取协议返回的模型信息，缺失时尝试对应 CLI。agy 和 OpenCode 执行 `models`，Codex 优先只读 `${CODEX_HOME:-~/.codex}/models_cache.json`，其他 CLI 依据帮助中声明的查询命令探测。MA 读取 `/session-modes` 并结合远端 Agent 的 `model.mode`。只有 Mock 提供内置演示选项。列表为空时，界面会说明原因并提供手动输入。点击「重新获取模型列表」可跳过 5 分钟的内存缓存。目录只表示上游返回的选项，实际权限以调用结果为准。
+
+知识召回将指定披露域内检索到的片段交给运行中的 Agent。图谱梳理使用脱敏材料及关联图谱上下文，只返回实体、关系与洞察建议，不改写 Markdown。两个接口在没有运行中 Agent 时均返回 409 `NO_RUNNING_AGENT`。
+
 ### 千问办公 MA
 
 在服务端通过受保护环境注入 Workspace Token 或具备相应权限的用户凭据。控制台的「千问办公 MA」固定显示在 10 个底座中，只显示凭据配置状态。选择「配置链接」，填写以下参数。
@@ -184,13 +199,17 @@ curl -fsS "$base/api/audit"
 
 | 接口 | 用途 |
 | --- | --- |
-| `GET /api/agents`、`POST /api/agents/probe` | 查询目录与运行态、重新探测 |
+| `GET /api/agents`、`GET /api/agents/{id}`、`POST /api/agents/probe` | 查询全部或单个底座、重新探测。最近调用见 `GET /api/health` 中的 `active_agent.last_models_used` |
+| `GET /api/agents/{id}/models?refresh=true` | 强制重新获取模型、来源、状态与推荐值。省略参数时可使用有效内存缓存 |
+| `PATCH /api/agents/{id}/models` | 设置 `reply_model` 或 `graph_model`，可同时修改。传空串重置，省略的槽位保持不变 |
+| `POST /api/knowledge/recall` | 传 `{"query":"试点","zone":"owner_self","limit":5}`，返回回答、引用、片段与模型诊断 |
+| `POST /api/context/curate` | 传 `{"source_text":"项目已进入试点","focus":"entities_and_relations"}`，返回摘要、提案与模型诊断 |
 | `POST /api/agents/{id}/verify`、`POST/PUT/DELETE /api/agents/{id}/link` | 预检、链接、编辑和解除链接。解除已有绑定需确认 `?force=true` |
 | `POST /api/agents/{id}/start`、`POST /api/agents/{id}/stop` | 启停。冲突返回 409 `TWIN_AGENT_ALREADY_RUNNING`，确认后发送 `{"switch":true}` |
 | `GET/PUT/DELETE /api/connectors/{cid}/binding` | 查询、分配或解除归属。冲突返回 409 `CONNECTOR_ALREADY_BOUND`，确认换绑时在 `agent_id` 外加 `"reassign":true` |
 | `GET/POST /api/agents/{id}/connectors`、`DELETE /api/agents/{id}/connectors/{cid}` | 查询受管连接器、按 `connector_ids` 原子批量绑定或逐项解绑 |
 
-`/ws/events` 按工作区推送审计变更及 `agent_state`、`connector_binding`、`agent_action_required`。`POST /api/simulator/reply`、`/read`、`/recall` 与入站接口使用相同的会话标识。API 调用 `GET /api/registry/projection?target=codex` 可查看投影。
+`/ws/events` 按工作区推送审计变更及 `agent_state`、`agent_models_updated`、`connector_binding`、`agent_action_required`。`POST /api/simulator/reply`、`/read`、`/recall` 与入站接口使用相同的会话标识。API 调用 `GET /api/registry/projection?target=codex` 可查看投影。
 
 ```bash
 .venv/bin/pytest -q

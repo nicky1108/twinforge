@@ -19,7 +19,7 @@ from twinforge.config import AgentLinkInput, AgentSettings, Routing, Settings
 from twinforge.connectors.base import DeliveryReceipt
 from twinforge.runtime import Runtime
 from twinforge.storage import HostingError, HostingStore, TwinAgentAlreadyRunningError
-from twinforge.storage.hosting import SCHEMA_V1
+from twinforge.storage.hosting import SCHEMA_V1, SCHEMA_V2, _migrate_v3
 
 MA = "/api/agents/qwenwork-ma"
 SIM = "/api/connectors/simulator/binding"
@@ -29,6 +29,14 @@ ACP = {"protocol": "acp"}
 FAKE = r"""
 import json,sys,os,time
 args=sys.argv[1:]
+scenario = {}
+if os.path.isfile(__file__+".json"):
+    with open(__file__+".json") as f:
+        scenario = json.load(f)
+def log(**fields):
+    if scenario:
+        with open(__file__+".calls","a") as f:
+            print(json.dumps(dict(fields,pid=os.getpid())),file=f)
 def emit(data):
     print(json.dumps(data),flush=True)
 def result(i,data):
@@ -40,20 +48,37 @@ if "--version" in args:
     print("1.2.3")
 elif "--help" in args:
     print("--stdio --sandbox" if "acp" in args else HELP)
+elif args in (["models"],["--list-models"]):
+    log(query=args)
+    if scenario.get("check_proxy"):
+        assert os.environ["HTTPS_PROXY"] == "http://127.0.0.1:3141"
+        assert os.environ["http_proxy"] == "http://127.0.0.1:3142"
+    print(scenario.get("output","unknown command"))
+    print(scenario.get("stderr",""),file=sys.stderr)
+    sys.exit(scenario.get("exit",0))
 elif "acp" in args or "--acp" in args:
     pid()
     for line in sys.stdin:
         msg=json.loads(line)
         method=msg["method"]
+        log(method=method,params=msg.get("params"))
         i=msg.get("id")
         if method=="initialize":
             if MODE=="hang": time.sleep(60)
             if MODE=="bad":
                 emit({"jsonrpc":"2.0","id":i,"error":{"message":"denied"}})
                 continue
-            result(i,{"protocolVersion":1,"agentInfo":{"name":"local"},"agentCapabilities":{}})
+            result(i,{"protocolVersion":1,"agentInfo":{"name":"local"},"agentCapabilities":{},
+                      **scenario.get("initialize",{})})
         elif method=="session/new":
-            result(i,{"sessionId":"session"})
+            result(i,{"sessionId":"session",**scenario.get("new",{})})
+        elif method=="models/list":
+            result(i,scenario["list"])
+        elif method in ("session/set_config_option","session/set_model"):
+            if scenario.get("unsupported"):
+                emit({"id":i,"error":{"code":-32601}})
+            else:
+                result(i,{})
         elif method=="session/prompt":
             emit({"id":99,"method":"session/request_permission"})
             assert json.loads(sys.stdin.readline())["result"]["outcome"]["outcome"]=="cancelled"
@@ -69,9 +94,11 @@ else:
     if MODE=="slow": time.sleep(60)
     if "stream-json" in args:
         for line in sys.stdin:
+            log(argv=args,stream=True)
             emit({"action":"reply","reply_text":str(os.getpid())})
     else:
         sys.stdin.read()
+        log(argv=args,stream=False)
         emit({"action":"reply","reply_text":"single"})
 """
 
@@ -398,10 +425,11 @@ def test_migrate_v1_and_reject_downgrade(tmp_path):
     assert store.bindings()["dingtalk"]["agent_id"] == "agy"
     assert store.path.stat().st_mode & 0o777 == 0o600
     with store.write() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert store.configs()["agy"]["reply_model"] == "custom"
         assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
-        db.execute("PRAGMA user_version=3")
+        db.execute("PRAGMA user_version=4")
     with pytest.raises(RuntimeError):
         HostingStore(tmp_path, "default")
 
@@ -427,7 +455,12 @@ def test_ma_verify_and_persist(ma, caplog):
         assert not item(c)["linked"]
         result = c.post(MA + "/link", json=ma.link | {"base_url": ma.base_url + "/"})
         assert result.json()["agent"]["status"] == "linked_stopped"
-        assert [call["path"] for call in ma.calls[-3:]] == ["/access", "/agents", f"/agents/{ma.agent}"]
+        assert [call["path"] for call in ma.calls[-4:]] == [
+            "/access",
+            "/agents",
+            f"/agents/{ma.agent}",
+            "/session-modes",
+        ]
         assert all(call["method"] == "GET" for call in ma.calls)
         assert ma.token not in result.text
         ma.detail = 403
@@ -732,3 +765,596 @@ async def test_ma_pending_question_blocks_followup(runtime, ma):
     assert not ma.matching("/prompt")
     assert result.action == "escalate_to_owner" and result.reason_code == "MA_ACTION_REQUIRED"
     assert [c["path"].split("/")[-1] for c in ma.calls[-2:]] == ["question-response", "cancel"]
+
+
+# v1.2 model discovery and routing. Only the fake executable sees these fixtures.
+def scenario(tmp_path, name="agy", **values):
+    (tmp_path / (name + ".json")).write_text(json.dumps(values))
+
+
+def calls(tmp_path, name="agy"):
+    return [json.loads(line) for line in (tmp_path / (name + ".calls")).read_text().splitlines()]
+
+
+def empty_catalog(catalog, status):
+    assert catalog["available_models"] == []
+    assert catalog["model_list_source"] == "unavailable"
+    assert catalog["model_list_status"] == status
+    assert catalog["recommended_reply_model"] is catalog["recommended_graph_model"] is None
+    assert "手动输入" in catalog["model_list_message"]
+
+
+def catalog_ids(catalog, source):
+    assert catalog["model_list_status"] == "ok"
+    assert catalog["model_list_source"] == source
+    ids = [m["id"] for m in catalog["available_models"]]
+    assert catalog["recommended_reply_model"] in ids
+    assert catalog["recommended_graph_model"] in ids
+    return ids
+
+
+@pytest.mark.parametrize(
+    "field", ["models", "availableModels", "configOptions", "caps", "list", "fallback"]
+)
+def test_t33_acp_discovery(tmp_path, field):
+    install(tmp_path)
+    choices = [{"modelId": "unit-pro", "name": "综合"}, {"id": "unit-lite", "label": "快速"}]
+    config = {
+        "category": "model",
+        "id": "engine",
+        "currentValue": "unit-pro",
+        "options": [{"value": "unit-pro", "name": "综合"}, {"value": "unit-lite", "name": "快速"}],
+    }
+    capabilities = {"availableModels": choices, "currentModelId": "unit-pro"}
+    fixture = {
+        "models": {"initialize": {"models": capabilities}},
+        "availableModels": {"new": capabilities},
+        "configOptions": {"new": {"configOptions": [{"id": "style", "options": ["ignore"]}, config]}},
+        "caps": {"initialize": {"agentCapabilities": {"models": choices}}},
+        "list": {"initialize": {"agentCapabilities": {"listModels": True}}, "list": {"items": choices}},
+        "fallback": {"output": "unit-pro\t综合\nunit-lite\t快速"},
+    }
+    scenario(tmp_path, **fixture[field])
+    with TestClient(create_app()) as c:
+        result = c.get("/api/agents/agy/models").json()
+        source = "cli_command" if field == "fallback" else "acp_protocol"
+        assert catalog_ids(result, source) == ["unit-pro", "unit-lite"]
+        assert result["recommended_reply_model"] == "unit-pro"
+        assert result["recommended_graph_model"] == "unit-lite"
+        first = result["available_models"][0]
+        assert first["label"] == "综合" and first["raw_source"] == source
+        if field in ("models", "availableModels", "configOptions"):
+            assert first["is_default"]
+        assert not item(c, "agy")["linked"]
+        for call in calls(tmp_path):
+            gone(call["pid"])
+        scenario(tmp_path, output="")
+        empty_catalog(c.get("/api/agents/agy/models?refresh=true").json(), "empty")
+
+
+def test_t34_agy_tsv_proxy_and_redaction(tmp_path, monkeypatch):
+    install(tmp_path, help_text="models")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:3141")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:3142")
+    monkeypatch.setenv("GEMINI_API_KEY", "opaque-synthetic-value")
+    scenario(
+        tmp_path,
+        check_proxy=True,
+        stderr="not-a-model\tprivate",
+        output=(
+            'Fetching available models...\n\nLoading...\n{"ignored":true}\nmodel_id\tdisplay_name\n'
+            "other\t一般\n\033[32mtest-pro\033[0m\t旗舰\topaque-synthetic-value\n"
+            "test-mini\t即答\ninvalid id\t跳过\ntest-mini\t重复\nopaque-synthetic-value\t忽略\n"
+        ),
+    )
+    with TestClient(create_app()) as c:
+        res = c.get("/api/agents/agy/models")
+        assert "opaque-synthetic-value" not in res.text
+        assert catalog_ids(res.json(), "cli_command") == ["other", "test-pro", "test-mini"]
+        assert res.json()["recommended_reply_model"] == "test-pro"
+        assert res.json()["recommended_graph_model"] == "test-mini"
+        assert res.json()["available_models"][1]["description"] == "[已脱敏]"
+        gone(calls(tmp_path)[0]["pid"])
+
+
+@pytest.mark.parametrize("location", ["HOME", "CODEX_HOME", "override"])
+def test_t35_codex_real_cache_and_command(tmp_path, monkeypatch, location):
+    install(tmp_path, "codex", "exec")
+    if location == "HOME":
+        monkeypatch.delenv("CODEX_HOME")
+        cache = tmp_path / ".codex" / "models_cache.json"
+    else:
+        cache = tmp_path / "custom" / "models_cache.json"
+        if location == "override":
+            monkeypatch.setenv("TWINFORGE_CODEX_MODELS_CACHE", str(cache))
+        else:
+            monkeypatch.setenv("CODEX_HOME", str(cache.parent))
+    cache.parent.mkdir()
+    cache.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {"slug": "without-order"},
+                    {"slug": "unit-fast", "priority": 11},
+                    {"slug": "hidden", "priority": 0, "visibility": "hide"},
+                    {"slug": "off", "supported_in_api": False},
+                    {"slug": "unit-pro", "priority": 2, "description": "说明", "display_name": "综合"},
+                    {"slug": "same-priority", "priority": 11},
+                ]
+            }
+        )
+    )
+    path = "/api/agents/codex/models?refresh=true"
+    with TestClient(create_app()) as c:
+        result = c.get(path).json()
+        assert catalog_ids(result, "cli_local_cache") == [
+            "unit-pro",
+            "unit-fast",
+            "same-priority",
+            "without-order",
+        ]
+        first = result["available_models"][0]
+        assert first["description"] == "说明" and first["label"] == "综合"
+        cache.write_text("{")
+        empty_catalog(c.get(path).json(), "error")
+        cache.write_text('{"models":[{"slug":"off","visibility":"hide"}]}')
+        empty_catalog(c.get(path).json(), "empty")
+        cache.unlink()
+        empty_catalog(c.get(path).json(), "unsupported")
+        scenario(tmp_path, "codex", output='{"models":[{"slug":"command-pro"}]}')
+        assert catalog_ids(c.get(path).json(), "cli_command") == ["command-pro"]
+
+
+@pytest.mark.parametrize("aid", ["claude-code", "hermes", "dsh", "codebuddy", "qoder"])
+def test_t36_unsupported_cli_and_custom_models(tmp_path, aid):
+    binary = "claude" if aid == "claude-code" else aid
+    install(tmp_path, binary, "--help\n--model MODEL")
+    scenario(tmp_path, binary, output="should-not-query")
+    base = "/api/agents/" + aid
+    with TestClient(create_app()) as c:
+        linked = c.post(base + "/link", json=CLI | {"reply_model": "custom/reply@v2"}).json()
+        empty_catalog(linked["model_catalog"], "unsupported")
+        assert not (tmp_path / (binary + ".calls")).exists()
+        changed = c.patch(base + "/models", json={"graph_model": "custom/graph+low"}).json()
+        assert changed["reply_model"] == "custom/reply@v2"
+        assert changed["graph_model"] == "custom/graph+low"
+        assert not changed["synced_to_runtime"]
+        install(tmp_path, binary, "--list-models")
+        scenario(tmp_path, binary, output='{"items":[{"id":"discovered"}]}')
+        assert catalog_ids(c.get(base + "/models?refresh=true").json(), "cli_command") == ["discovered"]
+        assert calls(tmp_path, binary)[0]["query"] == ["--list-models"]
+
+
+def test_t36_opencode_formats_and_errors(tmp_path):
+    install(tmp_path, "opencode", "models")
+    with TestClient(create_app()) as c:
+        path = "/api/agents/opencode/models?refresh=true"
+        for output in ("Fetching...\nModels:\nv/a\nv/b\nv/b", '["v/a","v/b"]', "v/a\tA\nv/b\tB"):
+            scenario(tmp_path, "opencode", output=output)
+            assert catalog_ids(c.get(path).json(), "cli_command") == ["v/a", "v/b"]
+        scenario(tmp_path, "opencode", output="", stderr="ignore/me")
+        empty_catalog(c.get(path).json(), "empty")
+        scenario(tmp_path, "opencode", output="ignore/me", exit=1)
+        empty_catalog(c.get(path).json(), "error")
+
+
+def test_t37_ma_real_modes_merge_and_fail_closed(client, ma, monkeypatch, caplog):
+    ma.agent_mode = "dedicated"
+    ma.modes[0]["description"] = ma.token
+    ma.modes.append({"mode": ma.token, "name": "invalid"})
+    path = MA + "/models?refresh=true"
+    link = client.post(MA + "/link", json=ma.link)
+    assert ma.token not in link.text
+    catalog = link.json()["model_catalog"]
+    assert catalog_ids(catalog, "ma_openapi_session_modes") == ["performance", "fast", "dedicated"]
+    mode = catalog["available_models"][-1]
+    assert mode["is_default"] and mode["raw_source"] == "ma_openapi_agent"
+    assert ma.matching("/session-modes")[-1]["method"] == "GET"
+    assert not ma.matching("/sessions")
+    ma.modes_status = 404
+    assert catalog_ids(client.get(path).json(), "ma_openapi_agent") == ["dedicated"]
+    ma.modes_status = 200
+    ma.modes = []
+    ma.agent_mode = ""
+    empty_catalog(client.get(path).json(), "empty")
+    ma.modes_status = 401
+    ma.agent_mode = "must-not-fall-back"
+    empty_catalog(client.get(path).json(), "error")
+    res = client.patch(MA + "/models", json={"graph_model": ma.token})
+    assert res.status_code == 422 and ma.token not in res.text
+    monkeypatch.delenv("MA_TEST_TOKEN")
+    empty_catalog(client.get(path).json(), "error")
+    assert ma.token not in caplog.text
+    assert ma.token not in client.get(MA).text
+    assert not any(
+        ma.token.encode() in f.read_bytes()
+        for f in client.app.state.runtimes["default"].folder.glob("runtime.db*")
+    )
+    demo = client.get("/api/agents/mock/models").json()
+    assert catalog_ids(demo, "mock_demo") == ["mock-flagship", "mock-fast"]
+
+
+def test_t38_verify_link_refresh_and_restart(tmp_path):
+    install(tmp_path, help_text="models")
+    base = "/api/agents/agy"
+    scenario(tmp_path, output="initial\t初始")
+    with TestClient(create_app()) as c:
+        check = c.post(base + "/verify", json=CLI).json()
+        assert catalog_ids(check["model_catalog"], "cli_command") == ["initial"]
+        assert c.get(base).json()["model_catalog"] is None
+        scenario(tmp_path, output="second\t二")
+        linked = c.post(base + "/link", json=CLI | {"model": "legacy"}).json()
+        assert catalog_ids(linked["model_catalog"], "cli_command") == ["second"]
+        assert linked["agent"]["model_catalog"]["available_models_count"] == 1
+        assert linked["agent"]["reply_model"] == "legacy"
+        scenario(tmp_path, output="third\t三")
+        for _ in range(2):
+            hit = c.get(base + "/models?refresh=false").json()
+            assert hit["cached"] and catalog_ids(hit, "cli_command") == ["second"]
+        assert len(calls(tmp_path)) == 2
+        refreshed = c.get(base + "/models?refresh=true").json()
+        assert not refreshed["cached"] and catalog_ids(refreshed, "cli_command") == ["third"]
+        assert len(calls(tmp_path)) == 3
+        c.post("/api/agents/probe")
+        assert not c.get(base + "/models").json()["cached"]
+        scenario(tmp_path, output="fourth\t四")
+        edit = c.put(base + "/link", json=CLI | {"reply_model": "r", "graph_model": "g"}).json()
+        assert catalog_ids(edit["model_catalog"], "cli_command") == ["fourth"]
+        assert edit["agent"]["link_config"]["model"] == "r"
+    scenario(tmp_path, output="fifth\t五")
+    with TestClient(create_app()) as c:
+        assert item(c, "agy")["model_catalog"]["recommended_reply_model"] == "fourth"
+        cold = c.get(base + "/models").json()
+        assert not cold["cached"] and catalog_ids(cold, "cli_command") == ["fifth"]
+        assert c.delete(base + "/link").status_code == 200
+        assert not c.get(base + "/models").json()["cached"]
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_t39_migrate_v2_repeat(tmp_path, partial):
+    with sqlite3.connect(tmp_path / "runtime.db") as db:
+        db.executescript(SCHEMA_V2)
+        db.execute("PRAGMA user_version=2")
+        db.execute("""INSERT INTO agent_configs(agent_id,status,protocol,model,linked_at,updated_at_ms)
+                    VALUES ('agy','linked_stopped','acp','legacy-pro',1,1)""")
+        if partial:
+            db.execute("ALTER TABLE agent_configs ADD COLUMN graph_model TEXT NOT NULL DEFAULT ''")
+    db.close()
+    store = HostingStore(tmp_path, "default")
+    with store.write() as db:
+        _migrate_v3(db)
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+    row = store.configs()["agy"]
+    assert row["reply_model"] == row["model"] == "legacy-pro"
+    assert row["graph_model"] == "" and row["model_catalog"] == {}
+    store.update_models("agy", "new-pro", "new-lite")
+    with store.write() as db:
+        _migrate_v3(db)
+    row = HostingStore(tmp_path, "default").configs()["agy"]
+    assert row["reply_model"] == row["model"] == "new-pro" and row["graph_model"] == "new-lite"
+
+
+def test_t40_patch_validation_persistence_and_error(tmp_path):
+    install(tmp_path, mode="exit")
+    base = "/api/agents/agy"
+    with TestClient(create_app()) as c:
+        error(c.patch(base + "/models", json={"reply_model": "test"}), "AGENT_NOT_LINKED")
+        error(c.get("/api/agents/missing/models"), "UNKNOWN_AGENT", 404)
+        error(c.get("/api/agents/missing"), "UNKNOWN_AGENT", 404)
+        assert c.post(base + "/link", json=STREAM).is_success
+        for invalid in (
+            {},
+            {"model": "invalid"},
+            {"reply_model": None},
+            {"reply_model": "sk-synthetic-credential"},
+            {"graph_model": "-m"},
+            {"graph_model": "Bearer synthetic-credential"},
+        ):
+            res = c.patch(base + "/models", json=invalid)
+            assert res.status_code == 422 and "synthetic-credential" not in res.text
+        update = c.patch(base + "/models", json={"reply_model": "r1", "graph_model": "g1"}).json()
+        assert not update["synced_to_runtime"]
+    with TestClient(create_app()) as c:
+        saved = c.get(base).json()
+        assert saved["reply_model"] == "r1" and saved["graph_model"] == "g1"
+        error(c.post(base + "/start", json={"switch": True}), "AGENT_START_FAILED", 502)
+        result = c.patch(base + "/models", json={"reply_model": ""}).json()
+        assert not result["synced_to_runtime"] and result["agent"]["status"] == "error"
+        assert result["graph_model"] == "g1"
+        assert result["reply_model"] == result["agent"]["link_config"]["model"] == ""
+
+
+@pytest.mark.parametrize(
+    "aid,link",
+    [("mock", None), ("agy", ACP), ("agy", STREAM), ("codex", CLI), ("opencode", CLI), (MA_ID, None)],
+)
+def test_t40_t41_t42_models_on_wire_and_in_audit(tmp_path, ma, aid, link):
+    models = {"reply_model": "model-flagship", "graph_model": "model-cheap-fast"}
+    if link:
+        install(tmp_path, aid)
+        scenario(
+            tmp_path,
+            aid,
+            initialize={"agentCapabilities": {"sessionCapabilities": {"setModel": True}}},
+            unsupported=True,
+        )
+    if aid == MA_ID:
+        link = ma.link
+    base = "/api/agents/" + aid
+    with TestClient(create_app()) as c:
+        r = c.app.state.runtimes["default"]
+        if link:
+            assert c.post(
+                base + "/link", json=link | {"reply_model": "old", "max_turns": 20}
+            ).is_success
+            assert c.post(base + "/start", json={"switch": True}).is_success
+            assert c.put(SIM, json={"agent_id": aid, "reassign": True}).is_success
+        before = c.get(base).json()["runtime"]["pid"]
+        with c.websocket_connect("/ws/events") as ws:
+            assert ws.receive_json()["type"] == "connected"
+            update = c.patch(base + "/models", json=models).json()
+            assert update["synced_to_runtime"] and update["agent"]["status"] == "running"
+            event = ws.receive_json()
+            if event["type"] == "agent_state":
+                event = ws.receive_json()
+            assert event == {
+                "type": "agent_models_updated",
+                "agent_id": aid,
+                "twin_id": "default",
+                "synced_to_runtime": True,
+                **models,
+            }
+        after = update["agent"]["runtime"]["pid"]
+        if link == STREAM:
+            assert before != after and after
+            gone(before)
+        else:
+            assert before == after
+
+        async def simulate():
+            await r.scheduler.inbound(r.simulator.make(text="独立测试"), 0.01)
+            await settle(r)
+
+        c.portal.call(simulate)
+        sent = c.get("/api/audit").json()["outbound"][0]
+        assert sent["delivery_status"] == "SENT" and sent["model_used"] == models["reply_model"]
+        recall = c.post(
+            "/api/knowledge/recall", json={"query": "Q3", "zone": "owner_self", "limit": 5}
+        ).json()
+        graph = c.post("/api/context/curate", json={"source_text": "Q3 试点里程碑"}).json()
+        assert recall["answer"] and graph["summary"]
+        assert set(graph["proposals"]) == {"entities", "relationships", "insights"}
+        active = c.get("/api/health").json()["active_agent"]
+        assert (
+            active["reply_model"] == models["reply_model"]
+            and active["graph_model"] == models["graph_model"]
+        )
+        assert (
+            c.get("/api/agents").json()["active_agent"]["last_models_used"]
+            == active["last_models_used"]
+        )
+        protocol = link["protocol"] if link else "mock"
+        for role, result in (("reply", None), ("recall", recall), ("graph", graph)):
+            diag = active["last_models_used"][role]
+            slot = "graph_model" if role == "graph" else "reply_model"
+            assert diag["agent_id"] == aid and diag["protocol"] == protocol
+            assert diag["model_slot"] == slot and diag["model_role"] == role
+            assert diag["configured_model"] == diag["model"] == diag["model_used"] == models[slot]
+            assert diag["trace_id"] and diag["latency_ms"] >= 0 and diag["at_ms"]
+            assert "Q3" not in str(diag)
+            if result:
+                assert result["diagnostics"] == diag
+                for key in ("protocol", "agent_id", "model", "model_role", "model_slot", "model_used"):
+                    assert result[key] == diag[key]
+
+        expected = [models["reply_model"], models["reply_model"], models["graph_model"]]
+        if aid == MA_ID:
+            created = ma.matching("/sessions")
+            assert [call["body"]["model"]["mode"] for call in created] == expected
+            assert all("mode" not in call["body"] for call in created)
+        elif protocol == "mock":
+            recorded = r.hosting._handles[aid].transport.invocations
+            assert [call["model"] for call in recorded] == expected
+            assert [call["model_role"] for call in recorded] == ["reply", "recall", "graph"]
+        elif protocol == "acp":
+            frames = calls(tmp_path, aid)
+            assert [
+                call["params"]["model"] for call in frames if call.get("method") == "session/prompt"
+            ] == expected
+            assert [
+                call["params"]["modelId"]
+                for call in frames
+                if call.get("method") == "session/set_model"
+            ] == expected
+        else:
+            invocations = [call for call in calls(tmp_path, aid) if "argv" in call]
+            flag = "-m" if aid == "codex" else "--model"
+            assert [call["argv"][call["argv"].index(flag) + 1] for call in invocations] == expected
+            assert [call["stream"] for call in invocations] == [link == STREAM, link == STREAM, False]
+            gone(invocations[-1]["pid"])
+            if link == STREAM:
+                assert active["pid"] == invocations[1]["pid"] != invocations[2]["pid"]
+
+        changed = c.patch(base + "/models", json={"graph_model": ""}).json()
+        assert changed["synced_to_runtime"] and changed["agent"]["runtime"]["pid"] == active["pid"]
+        default = c.post("/api/context/curate", json={"source_text": "默认槽位"}).json()
+        assert default["diagnostics"]["configured_model"] == ""
+        assert default["model_used"] != models["reply_model"]
+        if protocol == "cli":
+            last = [call for call in calls(tmp_path, aid) if "argv" in call][-1]
+            assert not {"-m", "--model"}.intersection(last["argv"])
+            assert c.get(base).json()["runtime"]["pid"] == active["pid"]
+            gone(last["pid"])
+        if protocol == "acp":
+            assert "model" not in calls(tmp_path, aid)[-1]["params"]
+        if aid == MA_ID:
+            assert "model" not in ma.matching("/sessions")[-1]["body"]
+        assert c.post(base + "/stop").is_success
+        if active["pid"]:
+            gone(active["pid"])
+        for path, payload, role in (
+            ("context/curate", {"source_text": "graph"}, "graph"),
+            ("knowledge/recall", {"query": "recall"}, "recall"),
+        ):
+            failure = error(c.post("/api/" + path, json=payload), "NO_RUNNING_AGENT")
+            assert failure["model_role"] == role and failure["twin_id"] == "default"
+
+
+@pytest.mark.parametrize("aid", ["agy", MA_ID])
+async def test_t42_same_session_different_models(runtime, tmp_path, ma, aid):
+    r = runtime
+    models = {"reply_model": "r1", "graph_model": "g1"}
+    if aid == MA_ID:
+        await start_ma(r, ma, **models)
+    else:
+        config = {"id": "engine", "category": "model", "options": [{"value": "r1"}, {"value": "g1"}]}
+        install(tmp_path)
+        scenario(tmp_path, new={"configOptions": [config]})
+        await r.hosting.link(aid, AgentLinkInput(**ACP, **models))
+        await r.hosting.start(aid, switch=True)
+    request = req("same")
+    await r.hosting.generate(aid, request)
+    await r.hosting.generate(aid, request.model_copy(update={"role": "knowledge_qa"}))
+    result = await r.hosting.generate(aid, request.model_copy(update={"role": "graph_curation"}))
+    assert result.model_used == "g1" and result.model_role == "graph"
+    if aid == MA_ID:
+        assert len(ma.matching("/sessions")) == 2 and len(ma.matching("/prompt")) == 1
+    else:
+        assert [
+            x["params"]["value"]
+            for x in calls(tmp_path)
+            if x.get("method") == "session/set_config_option"
+        ] == ["r1", "g1"]
+
+
+def test_t41_t42_recall_scope_graph_suggestions_and_read_only(client, tmp_path):
+    r = client.app.state.runtimes["default"]
+    doc = tmp_path / "reference.md"
+    doc.write_text("知识召回里程碑材料")
+    client.post("/api/knowledge/sources", json={"path": str(doc)})
+    api = "/api/knowledge/recall"
+    external = client.post(api, json={"query": "里程碑", "zone": "external"}).json()
+    assert external["items"] == external["citations"] == []
+    owner = client.post(api, json={"query": "里程碑", "limit": 1}).json()
+    assert owner["citations"] == [owner["items"][0]["chunk_id"]]
+    assert "里程碑" in owner["answer"]
+    vault = r.ws.vault_path
+    before = {p: p.read_bytes() for p in vault.rglob("*.md")}
+    graph_api = "/api/context/curate"
+    data = client.post(graph_api, json={"source_text": "星桥 Bearer synthetic-private-value"}).json()
+    assert "synthetic-private-value" not in str(data) and "已脱敏" in data["summary"]
+    assert client.post(graph_api, json={"source_text": "x" * 12001}).status_code == 422
+    assert before == {p: p.read_bytes() for p in vault.rglob("*.md")}
+
+
+async def test_t38_expiry_and_failed_refresh_replace_snapshot(runtime, tmp_path):
+    install(tmp_path, help_text="models")
+    scenario(tmp_path, output="only\tAvailable")
+    host = runtime.hosting
+    await host.link("agy", AgentLinkInput(**CLI))
+    key, saved_at, catalog = host._model_catalog_cache["agy"]
+    host._model_catalog_cache["agy"] = (key, saved_at - 300_001, catalog)
+    scenario(tmp_path, output="ignore\tfailed", exit=1)
+    refreshed = await host.get_models("agy")
+    assert not refreshed["cached"]
+    empty_catalog(refreshed, "error")
+    empty_catalog(host.store.configs()["agy"]["model_catalog"], "error")
+    assert host.item("agy")["model_catalog"]["available_models_count"] == 0
+
+
+async def test_t40_t42_rotating_worker_does_not_interrupt_graph_child(runtime, tmp_path):
+    install(tmp_path, help_text="--input-format stream-json", mode="slow")
+    host = runtime.hosting
+    await host.link("agy", AgentLinkInput(**STREAM, reply_model="first", graph_model="second"))
+    await host.start("agy", switch=True)
+    worker = host.active_agent()["pid"]
+    transport = host._handles["agy"].transport
+    task = asyncio.create_task(runtime.curate_graph("本周试点"))
+    await wait_until(lambda: transport.active_subprocesses)
+    child = next(iter(transport.active_subprocesses))
+    await host.update_models("agy", reply_model="new")
+    current = host.active_agent()["pid"]
+    assert current != worker and child.returncode is None and not task.done()
+    gone(worker)
+    await host.stop("agy")
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    gone(child.pid)
+    gone(current)
+    assert not transport.active_subprocesses
+
+
+async def test_t40_rotate_failure_does_not_leave_running_handle(runtime, tmp_path):
+    binary = install(tmp_path, help_text="--input-format stream-json")
+    host = runtime.hosting
+    await host.link("agy", AgentLinkInput(**STREAM))
+    await host.start("agy", switch=True)
+    worker = host.active_agent()["pid"]
+    os.unlink(binary)
+    with pytest.raises(HostingError) as failure:
+        await host.update_models("agy", reply_model="unavailable")
+    assert failure.value.code == "AGENT_START_FAILED"
+    assert host.item("agy")["status"] == "error" and host.active_agent() is None
+    gone(worker)
+
+
+def test_t40_legacy_update_and_workspace_isolation(client):
+    base = "/api/agents/mock/models"
+    assert client.post(
+        "/api/workspaces", json={"workspace_id": "other", "display_name": "隔离"}
+    ).is_success
+    client.patch(base, json={"graph_model": "cost-saving"})
+    result = client.put(
+        "/api/agents", json={"primary": "mock", "profiles": {"mock": {"model": "classic"}}}
+    )
+    assert result.json()["active_agent"]["reply_model"] == "classic"
+    assert client.get(base).json()["graph_model"] == "cost-saving"
+    assert client.get("/api/agents/mock").json()["link_config"]["model"] == "classic"
+    assert client.post("/api/knowledge/recall", json={"query": "test"}).json()["model"] == "classic"
+    other = client.get("/api/health?workspace=other").json()["active_agent"]
+    assert other["reply_model"] == other["graph_model"] == "" and not other["last_models_used"]
+
+
+def test_t42_nonempty_graph_proposals_are_redacted(tmp_path):
+    binary = tmp_path / "agy"
+    binary.write_text(
+        f"#!{sys.executable}\n"
+        + r"""
+import json,sys
+if sys.argv[1]=="--version": print("1.0")
+elif sys.argv[1]=="--help": print("models")
+elif sys.argv[1]=="models": print("organizer\tOrganizer")
+else:
+    assert sys.argv[sys.argv.index("--model")+1] == "organizer"
+    prompt = sys.stdin.read()
+    assert "hidden-value" not in prompt and "已脱敏" in prompt
+    assert '"layer": "graph"' in prompt
+    print(json.dumps({"action":"reply", "reply_text":"核对试点",
+        "model_used":"untrusted", "diagnostics":{"model":"forged"},
+        "proposals":{"entities":[{"name":"星桥"}],"relationships":[{"predicate":"负责"}],
+        "insights":["Bearer hidden-output"]}}))
+"""
+    )
+    binary.chmod(0o700)
+    with TestClient(create_app()) as c:
+        assert c.post("/api/agents/agy/link", json=CLI | {"graph_model": "organizer"}).is_success
+        assert c.post("/api/agents/agy/start", json={"switch": True}).is_success
+        response = c.post("/api/context/curate", json={"source_text": "星桥 Bearer hidden-value"})
+        assert response.is_success
+        result = response.json()
+        assert result["summary"] == "核对试点"
+        assert result["model_used"] == result["diagnostics"]["model"] == "organizer"
+        assert result["proposals"]["entities"] == [{"name": "星桥"}]
+        assert result["proposals"]["insights"] == ["[已脱敏]"]
+
+
+def test_t33_link_reuses_verified_acp_handshake(client, tmp_path):
+    install(tmp_path)
+    scenario(tmp_path, new={"availableModels": [{"modelId": "live-test"}]})
+    response = client.post("/api/agents/agy/link", json=ACP)
+    assert catalog_ids(response.json()["model_catalog"], "acp_protocol") == ["live-test"]
+    assert client.get("/api/agents/agy/models").json()["cached"]
+    frames = calls(tmp_path)
+    assert [call["method"] for call in frames] == ["initialize", "session/new"]
+    assert frames[0]["pid"] == frames[1]["pid"]
+    gone(frames[0]["pid"])

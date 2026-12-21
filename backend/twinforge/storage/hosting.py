@@ -56,11 +56,14 @@ CREATE TABLE IF NOT EXISTS hosting_meta (
 """
 
 
+_MODEL_COLUMNS = {"reply_model": "", "graph_model": "", "model_catalog_json": "{}"}
+
+
 def _config_schema(version, table="agent_configs"):
     protocols = "'acp', 'cli', 'mock'"
     ma_columns = ""
     constraints = "CHECK (protocol IS NULL OR protocol != 'cli' OR cli_mode IS NOT NULL)"
-    if version == 2:
+    if version >= 2:
         protocols += ", 'ma_openapi'"
         ma_columns = """    ma_base_url          TEXT NOT NULL DEFAULT '',
     ma_workspace_id      TEXT NOT NULL DEFAULT '',
@@ -79,6 +82,12 @@ def _config_schema(version, table="agent_configs"):
             AND ma_remote_agent_id != '' AND ma_token_env_var != ''
         )
     )"""
+    model_columns = ""
+    if version >= 3:
+        model_columns = "".join(
+            f"    {column} TEXT NOT NULL DEFAULT '{default}',\n"
+            for column, default in _MODEL_COLUMNS.items()
+        )
     return f"""
 CREATE TABLE IF NOT EXISTS {table} (
     twin_id              TEXT NOT NULL DEFAULT 'default',
@@ -98,7 +107,7 @@ CREATE TABLE IF NOT EXISTS {table} (
     binary_path          TEXT NOT NULL DEFAULT '',
     command_args_json    TEXT NOT NULL DEFAULT '[]',
     model                TEXT NOT NULL DEFAULT '',
-    reasoning_effort     TEXT NOT NULL DEFAULT '',
+{model_columns}    reasoning_effort     TEXT NOT NULL DEFAULT '',
     workdir              TEXT NOT NULL DEFAULT '',
     env_passthrough_json TEXT NOT NULL DEFAULT '[]',
 {ma_columns}    max_turns            INTEGER NOT NULL DEFAULT 25
@@ -173,6 +182,7 @@ CREATE INDEX IF NOT EXISTS idx_connector_bindings_twin_agent
 
 SCHEMA_V1 = _META + _config_schema(1) + _AUXILIARY
 SCHEMA_V2 = _META + _config_schema(2) + _AUXILIARY
+SCHEMA_V3 = _META + _config_schema(3) + _AUXILIARY
 
 
 def _execute(db, schema):
@@ -191,9 +201,20 @@ def _migrate_v2(db):
     _execute(db, _META + _AUXILIARY)
 
 
+def _migrate_v3(db):
+    existing = {row[1] for row in db.execute("PRAGMA table_info(agent_configs)")}
+    for column, default in _MODEL_COLUMNS.items():
+        if column not in existing:
+            db.execute(
+                f"ALTER TABLE agent_configs ADD COLUMN {column} TEXT NOT NULL DEFAULT '{default}'"
+            )
+    db.execute("UPDATE agent_configs SET reply_model=model WHERE reply_model='' AND model!=''")
+
+
 MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     1: lambda db: _execute(db, SCHEMA_V1),
     2: _migrate_v2,
+    3: _migrate_v3,
 }
 
 
@@ -223,8 +244,8 @@ class HostingStore(Database):
                     if version > max(MIGRATIONS):
                         raise RuntimeError("托管数据库版本过高")
                     if version == 0:
-                        _execute(db, SCHEMA_V2)
-                        version = 2
+                        _execute(db, SCHEMA_V3)
+                        version = 3
                     for number in range(version + 1, max(MIGRATIONS) + 1):
                         MIGRATIONS[number](db)
                     if db.execute("PRAGMA foreign_key_check").fetchone():
@@ -262,14 +283,15 @@ class HostingStore(Database):
             now = now_ms()
             db.execute(
                 """INSERT OR REPLACE INTO agent_configs
-                (twin_id,agent_id,status,protocol,cli_mode,model,reasoning_effort,max_turns,
+                (twin_id,agent_id,status,protocol,cli_mode,model,reply_model,reasoning_effort,max_turns,
                 timeout_sec,hosted_mode,linked_at,updated_at_ms,env_passthrough_json)
-                VALUES(?,?,'linked_stopped',?,?,?,?,?,?,?,?,?,?)""",
+                VALUES(?,?,'linked_stopped',?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     self.twin_id,
                     aid,
                     "mock" if mock else "cli",
                     None if mock else mode,
+                    profile.model,
                     profile.model,
                     profile.effort,
                     profile.max_turns,
@@ -369,7 +391,8 @@ class HostingStore(Database):
         with self.write() as db:
             db.execute(
                 """UPDATE agent_configs SET status='linked_stopped',protocol=?,cli_mode=?,
-                binary_path=?,command_args_json=?,model=?,reasoning_effort=?,workdir=?,env_passthrough_json=?,
+                binary_path=?,command_args_json=?,model=?,reply_model=?,graph_model=?,model_catalog_json='{}',
+                reasoning_effort=?,workdir=?,env_passthrough_json=?,
                 max_turns=?,timeout_sec=?,hosted_mode=?,pid=NULL,started_at_ms=NULL,linked_at=?,
                 last_probe_at=?,last_error='',acp_meta_json=?,
                 ma_base_url=?,ma_workspace_id=?,ma_remote_agent_id=?,ma_token_env_var=?,ma_meta_json=?,updated_at_ms=? WHERE twin_id=? AND agent_id=?""",
@@ -378,7 +401,9 @@ class HostingStore(Database):
                     link.cli_mode,
                     link.binary_path,
                     json.dumps(link.command_args),
-                    link.model,
+                    link.reply_model,
+                    link.reply_model,
+                    link.graph_model,
                     link.reasoning_effort,
                     link.workdir,
                     json.dumps(link.env_passthrough),
@@ -397,6 +422,22 @@ class HostingStore(Database):
                     self.twin_id,
                     aid,
                 ),
+            )
+
+    def update_models(self, aid, reply_model, graph_model):
+        with self.write() as db:
+            db.execute(
+                """UPDATE agent_configs SET model=?,reply_model=?,graph_model=?,updated_at_ms=?
+                WHERE twin_id=? AND agent_id=? AND linked_at IS NOT NULL""",
+                (reply_model, reply_model, graph_model, now_ms(), self.twin_id, aid),
+            )
+
+    def save_model_catalog(self, aid, catalog):
+        with self.write() as db:
+            db.execute(
+                """UPDATE agent_configs SET model_catalog_json=?,updated_at_ms=?
+                WHERE twin_id=? AND agent_id=? AND linked_at IS NOT NULL""",
+                (catalog.model_dump_json(), now_ms(), self.twin_id, aid),
             )
 
     def record_action(self, aid, action):
@@ -419,9 +460,10 @@ class HostingStore(Database):
         with self.write() as db:
             for aid, profile in profiles.items():
                 db.execute(
-                    """UPDATE agent_configs SET model=?,reasoning_effort=?,max_turns=?,
+                    """UPDATE agent_configs SET model=?,reply_model=?,reasoning_effort=?,max_turns=?,
                     timeout_sec=?,updated_at_ms=? WHERE twin_id=? AND agent_id=? AND linked_at IS NOT NULL""",
                     (
+                        profile.model,
                         profile.model,
                         profile.effort,
                         profile.max_turns,

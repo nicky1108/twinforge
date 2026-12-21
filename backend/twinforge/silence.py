@@ -218,6 +218,7 @@ class SilenceScheduler:
             b.stage = "generate"
             request = AgentRequest(
                 trace_id=event.trace_id,
+                model_role="reply",
                 agent_id=route["agent_id"],
                 workspace_id=event.workspace_id,
                 session=self.audit.hash(digest(*key, event.trust_zone)),

@@ -1,8 +1,8 @@
 # TwinForge Agent 托管、协议链接（ACP / CLI / MA OpenAPI）与连接器独占绑定技术设计规范
 
-> 文档版本：v1.1（在 v1.0 本地 ACP/CLI 托管体系上原生并入「千问办公 MA OpenAPI」第三种接入协议）  
-> 适用范围：TwinForge 后端（FastAPI / Python 3.12 / SQLite）与前端控制台（React 19 / TypeScript / Vite）  
-> 目标读者：实现工程师与自动化编码代理（可直接按本规范拆解实施并验收）
+> - 文档版本：v1.2（在 v1.1 本地 ACP/CLI + 千问办公 MA OpenAPI 托管体系上，增量引入**实时模型列表探测（禁止硬编码假列表）**与**双模型选择及运行态分流（`reply_model` / `graph_model`）**）
+> - 适用范围：TwinForge 后端（FastAPI / Python 3.12 / SQLite）与前端控制台（React 19 / TypeScript / Vite）
+> - 目标读者：实现工程师与自动化编码代理（可直接按本规范拆解实施并验收）
 
 ---
 
@@ -11,9 +11,12 @@
 1. [架构总览与模块划分](#1-架构总览与模块划分)
 2. [SQLite 数据模型与唯一性约束（DDL + 迁移逻辑）](#2-sqlite-数据模型与唯一性约束ddl--迁移逻辑)
 3. [Agent 探测、ACP/CLI 协议握手与千问办公 MA OpenAPI 接入细则](#3-agent-探测acpcli-协议握手与千问办公-ma-openapi-接入细则)
+   - [3.7 实时模型列表探测、三协议采集细则与诚实兜底（v1.2 新增）](#37-实时模型列表探测三协议采集细则与诚实兜底v12-新增)
 4. [生命周期状态机、托管器与硬约束 1](#4-生命周期状态机托管器与硬约束-1)
+   - [4.5 运行态双模型分流、动态热更新与可观测性（v1.2 新增）](#45-运行态双模型分流动态热更新与可观测性v12-新增)
 5. [连接器 1:N 独占绑定与运行时入站路由规则（硬约束 2）](#5-连接器-1n-独占绑定与运行时入站路由规则硬约束-2)
 6. [完整 REST API 与 WebSocket 契约](#6-完整-rest-api-与-websocket-契约)
+   - [6.5 双模型运行态触发与诊断接口（v1.2 新增）](#65-双模型运行态触发与诊断接口v12-新增)
 7. [前端 UI 交互与组件设计](#7-前端-ui-交互与组件设计)
 8. [自动化测试矩阵与验收清单](#8-自动化测试矩阵与验收清单)
 
@@ -34,6 +37,10 @@ Phase 1 已完成本地闭环（示例图谱、静默窗口、三段式真人介
    - **Token 安全红线**：MA 的 Workspace Token / User API Key 仅由服务端受保护配置或环境变量读取，数据库与配置仅存**环境变量名**（如 `MA_WORKSPACE_TOKEN`），前端仅展示「已配置 / 未配置」状态位，绝不明文回显、绝不写入仓库、SQLite、URL 或普通日志。
 3. **硬约束 1（分身单活 Agent）**：每个 Twin（与 TwinForge `Workspace` 1:1 映射，`twin_id == workspace_id`，默认 `"default"`）**同一时刻最多只能有 1 个 `running` 状态的 Agent**。该不变量对本地 `acp`/`cli`/`mock` 与远端 `ma_openapi` 无差别生效，由**并发锁 + 状态机守卫 + SQLite 部分唯一索引**三重保障；默认冲突返回 `409 Conflict`，支持显式 `switch: true` 原子切换。
 4. **硬约束 2（连接器 1:N 独占绑定与显式路由）**：每个连接器至多归属 **1 个 Agent**（SQLite `UNIQUE(twin_id, connector_id)` 强制保障），单个 Agent（含 `qwenwork-ma`）可同时管理 **N 个连接器**（如 `dingtalk`、`feishu`、`simulator`）。运行时入站消息严格按绑定关系路由，未绑定返回 `UNBOUND_CONNECTOR`、绑定 Agent 未启动返回 `BOUND_AGENT_NOT_RUNNING`，严禁静默乱路由。
+5. **硬约束 3（v1.2 双模型分工与实时真实模型列表）**：
+   - **连接后双模型明确选择**：所有 Agent 连接/配置后均需明确配置两个独立模型槽位——① **消息回复生成与知识召回处理模型（`reply_model`）**（界面与文档明确提示「建议选择该 Agent 旗舰模型」）；② **个人图谱梳理模型（`graph_model`）**（界面与文档明确提示「建议选择最快速和便宜的模型」），且支持在 `linked_stopped` / `running` 状态下随时热更新并立即同步运行态。
+   - **实时获取模型列表，严禁硬编码假列表伪装**：通过专用接口 `GET /api/agents/{agent_id}/models`（支持 `?refresh=true` 强制刷新）并在首次链接成功后自动拉取，按 ACP 协议载荷、CLI 真实命令/官方本地缓存、MA OpenAPI `/session-modes`（及 `/agents/{id}`）或 Mock 演示源真实获取；未获取到时诚实返回 `available_models: []`、`recommended_* = null` 及清晰中文原因，允许用户随时手动输入自定义模型 ID。
+   - **运行态双模型可观测分流**：消息回复生成（`model_role="reply"`）与知识召回处理（`model_role="recall"`）严格读取当前运行中 Agent 的 `reply_model`，个人图谱梳理/抽取链路（`model_role="graph"`）严格读取 `graph_model`，透传至底层协议并在返回值与运行态诊断元数据中清晰记录实际使用的 `model` 与 `model_role`。
 
 ### 1.2 核心概念映射
 
@@ -43,6 +50,9 @@ Phase 1 已完成本地闭环（示例图谱、静默窗口、三段式真人介
 | **Canonical `agent_id`** | `"agy" \| "codex" \| "claude-code" \| "opencode" \| "hermes" \| "dsh" \| "codebuddy" \| "qoder" \| "mock" \| "qwenwork-ma"` | 共 10 个规范底座 ID（8 本地 + `mock` + `qwenwork-ma`）；`claude-code` 对应可执行文件 `claude`（路径解析层可将别名 `"claude"` 归一化为 `"claude-code"`）；`qwenwork-ma` 显示名为「千问办公 MA」，不查找本机二进制 |
 | **接入协议枚举（`ProtocolType`）** | `"acp" \| "cli" \| "mock" \| "ma_openapi"` | 前端对应展示标签：`ACP`、`CLI (常驻 / 单次)`、`Mock`、`MA OpenAPI` |
 | **运行态存储** | `<workspace_dir>/runtime.db` | 与隐私审计库 `audit.db`、派生图谱库 `context_index.db`、知识索引库 `knowledge.db` 物理分离，避免破坏 `audit.db` 隐私只追加契约 |
+| **双模型槽位（v1.2）** | `reply_model` / `graph_model` | 持久化于 `runtime.db` 的 `agent_configs` 表（Schema v3）；`reply_model` 面向消息回复与知识召回（建议旗舰模型），`graph_model` 面向个人图谱梳理（建议最快速和便宜模型）；旧列 `model` 保留作向后兼容镜像（同步 `reply_model`） |
+| **模型列表来源（`ModelListSource`）** | `"acp_protocol" \| "cli_command" \| "cli_local_cache" \| "ma_openapi_session_modes" \| "ma_openapi_agent" \| "mock_demo" \| "unavailable"` | 诚实标识 `available_models` 的真实数据来源，禁止用静态硬编码厂商清单伪装 |
+| **运行态模型角色（`ModelRole`）** | `"reply" \| "recall" \| "graph"` | `"reply"` 与 `"recall"` 绑定 `reply_model`，`"graph"` 绑定 `graph_model`；随请求派发并落入响应诊断元数据 |
 
 ### 1.3 分层架构图
 
@@ -50,28 +60,29 @@ Phase 1 已完成本地闭环（示例图谱、静默窗口、三段式真人介
 flowchart TB
     subgraph UI["前端控制台 (React 19 / Light Theme)"]
         DASH["Dashboard.tsx\n托管 Agent 与受管连接器总览"]
-        AGUI["Agents.tsx\n运行横幅 / 卡片 / 首次链接(ACP/CLI/MA)与切换弹窗"]
+        AGUI["Agents.tsx\n运行横幅 / 卡片 / 首次链接与双模型选择(实时拉取)"]
         CNUI["Connectors.tsx\n模拟器路由提示 / 独占归属分配与换绑"]
     end
 
     subgraph API["控制面 API (FastAPI + WebSocket)"]
-        REST["REST Endpoints\n/api/agents/* & /api/connectors/*"]
-        WSEVT["/ws/events\nagent_state / connector_binding / agent_action_required"]
+        REST["REST Endpoints\n/api/agents/* & /api/agents/{id}/models\n/api/connectors/* & /api/context/curate & /api/knowledge/recall"]
+        WSEVT["/ws/events\nagent_state / agent_models_updated\nconnector_binding / agent_action_required"]
     end
 
     subgraph HOST["Agent 托管与绑定域 (Per-Twin Runtime)"]
-        PROBE["CapabilityProbe\n本机二进制 / ACP握手 / CLI探测 + MA 固定可配置项"]
-        MGR["AgentHostManager\nPer-Twin Lock + 五态状态机 + 看门狗 / 逻辑启停"]
+        PROBE["CapabilityProbe & ModelCatalogProbe\n本机二进制/ACP/CLI/MA 探测 + 三协议实时模型列表采集"]
+        MGR["AgentHostManager\nPer-Twin Lock + 五态状态机 + 双模型分流与热更新"]
         ACP["ACPClient\nstdio JSON-RPC 2.0 常驻会话"]
         CLI["CLIBackend\nstream_json_daemon / oneshot_exec"]
         MA["MAOpenAPIClient\nHTTPS Bearer OpenAPI 会话 / 轮询 / SSE / 取消"]
         MOCK["MockBackend\n进程内演示与测试底座"]
-        STORE[("HostingStore (runtime.db)\nSQLite WAL + 部分唯一索引 + 独占约束")]
+        STORE[("HostingStore (runtime.db v3)\nSQLite WAL + 部分唯一索引 + 独占约束 + 双模型列")]
     end
 
-    subgraph PIPE["消息入站与编排管线"]
+    subgraph PIPE["消息入站、知识召回与个人图谱编排管线"]
         CONNS["ConnectorRegistry\nsimulator / dingtalk / feishu"]
-        SCHED["SilenceScheduler\n路由闸门 (inbound + generate 双检)"]
+        SCHED["SilenceScheduler & KnowledgeRecall\n路由闸门 + 回复/召回链路 (reply_model)"]
+        GRAPH["ContextEngine / GraphCurator\n个人图谱梳理与实体关系抽取 (graph_model)"]
         AUDIT[("Audit (audit.db)\nUNBOUND_CONNECTOR / BOUND_AGENT_NOT_RUNNING\nMA_ACTION_REQUIRED / MA_CONTENT_BLOCKED")]
     end
 
@@ -81,10 +92,10 @@ flowchart TB
     MGR --> PROBE
     MGR --> STORE
     MGR --> ACP & CLI & MA & MOCK
-    MGR -.->|状态/可观测告警广播| WSEVT
+    MGR -.->|状态/双模型/可观测告警广播| WSEVT
     CONNS --> SCHED
-    SCHED -->|resolve_route| MGR
-    SCHED -->|严格定向调用| MGR
+    SCHED -->|resolve_route & reply_model| MGR
+    GRAPH -->|graph_model| MGR
     SCHED --> AUDIT
 ```
 
@@ -128,6 +139,25 @@ flowchart TB
 | `frontend/src/Dashboard.tsx` | 服务状态与流程节点同步展示当前运行中的托管 Agent 及接入协议（含 `MA OpenAPI` 与逻辑托管态）；新增受管连接器状态列表；在 `AuditLog` 中补充 `route` 阶段与 `UNBOUND_CONNECTOR`、`BOUND_AGENT_NOT_RUNNING`、`MA_ACTION_REQUIRED`、`MA_CONTENT_BLOCKED` 原因中文映射 |
 | `frontend/src/style.css` | 沿用现有浅色 Design Token 新增运行横幅、Agent 卡片网格、协议标签（含 `MA OpenAPI` `.tag.teal`）、Token 状态胶囊、连接器归属芯片、内联告警条与确认弹窗样式 |
 
+#### v1.2 增量文件清单（实时模型列表与双模型分流）
+
+| 文件路径 | 变更类型 | v1.2 增量职责 |
+| :--- | :---: | :--- |
+| `backend/twinforge/agents/models.py` | 新增 | 实现三协议 + Mock 实时模型列表探测引擎（`discover_models()`、`ModelOption`、`ModelCatalogResult`、ACP 载荷提取、CLI `agy models` / `codex models_cache.json` / `opencode models` 及其他 CLI 探测、MA `GET /session-modes` + `GET /agents/{id}`、Mock `mock_demo` 与严格基于真实列表的推荐算法） |
+| `backend/twinforge/context/curation.py` | 新增 | 实现个人图谱梳理/抽取服务（`GraphCurator` / `curate_graph()`），面向 `context/` 图谱实体、关系与洞察梳理，强制以 `model_role="graph"` 经 `AgentHostManager` 调用当前运行中 Agent 的 `graph_model`，并返回可观测诊断元数据 |
+| `backend/twinforge/storage/hosting.py` | 修改 | 演进 `runtime.db` 至 Schema v3：幂等 `ALTER TABLE agent_configs ADD COLUMN` 新增 `reply_model`、`graph_model`、`model_catalog_json` 并回填旧 `model -> reply_model`；新增 `update_models()` 与 `save_model_catalog()` 事务方法 |
+| `backend/twinforge/config.py` | 修改 | `AgentLinkInput` 新增 `reply_model`、`graph_model`（保留 `model` 兼容别名并同步）；新增 `AgentModelsUpdateInput`、`ModelRole`、`ModelListSource`、`ModelListStatus` 强类型校验 |
+| `backend/twinforge/agents/base.py` | 修改 | `AgentRequest` 扩展 `role`（新增 `"graph_curation"`）、`model_role: ModelRole \| None` 与 `model_override: str`；`AgentResponse` 新增 `model_role` 与 `diagnostics`；`MockBackend` 支持透传与记录每次调用的实际 `model` 与 `model_role` |
+| `backend/twinforge/agents/acp.py` | 修改 | 握手/建会话阶段动态提取 `models` / `availableModels` / `configOptions`；运行态按 `(session, effective_model)` 隔离会话并在 `session/prompt`（及可选 `session/set_model`）透传 `effective_model`，记录 `model_used` / `model_role` / `diagnostics` |
+| `backend/twinforge/agents/runtime.py` | 修改 | `CLIBackend` 支持按单次请求 `effective_model` 透传 `--model`/`-m`（常驻 `stream_json_daemon` 主 worker 跑 `reply_model`，跨模型请求走受跟踪 `oneshot_exec` 且 `reply_model` 变更时受控 `rotate()`） |
+| `backend/twinforge/agents/ma_openapi.py` | 修改 | 新增 `fetch_ma_session_modes()` 调用 `GET /session-modes` 与 `GET /agents/{id}` 真实拉取会话模式（零 Token 泄露）；`MAOpenAPIClient` 按 `(session, effective_model)` 隔离远端会话并在 `POST /sessions` 传入 `model: {"mode": effective_model}`，支持热更新运行态双模型 |
+| `backend/twinforge/agents/host.py` | 修改 | 集成实时模型列表内存缓存与 `get_models(aid, refresh=False)`；`link()` 校验成功后自动实时拉取模型列表并返回 `model_catalog`；新增 `update_models(aid, reply_model, graph_model)` 支持 `linked_stopped`/`running`/`error` 即时落库并同步运行态；新增 `generate_for_role(role, request)` 双模型分流与 `_last_invocations` 诊断记录 |
+| `backend/twinforge/agents/templates.yaml` | 修改 | 为各本地 Agent 补充声明式模型探测元信息（`models_command` / `models_parser` / `local_models_cache`），不包含任何静态模型名称列表 |
+| `backend/twinforge/silence.py` & `backend/twinforge/runtime.py` | 修改 | `SilenceScheduler._run()` 显式标注 `model_role="reply"`；`Runtime` 暴露 `recall_knowledge()`（`model_role="recall"` → `reply_model`）与 `curate_graph()`（`model_role="graph"` → `graph_model`） |
+| `backend/twinforge/api/__init__.py` | 修改 | 新增 `GET /api/agents/{agent_id}`、`GET /api/agents/{agent_id}/models`、`PATCH /api/agents/{agent_id}/models`、`POST /api/knowledge/recall`、`POST /api/context/curate`；扩展 `GET /api/agents`、`POST/PUT /api/agents/{agent_id}/link` 与 `/ws/events`（`agent_models_updated`） |
+| `backend/tests/ma_openapi_stub.py` & `backend/tests/test_agent_hosting.py` | 修改 | 桩服务扩展 `GET /session-modes` 与 `POST /sessions` `model.mode` 录制；新增 v1.2 测试套件 T33–T42 |
+| `frontend/src/ui.tsx`、`Agents.tsx`、`Dashboard.tsx`、`style.css` | 修改 | 新增双模型类型与组件：链接弹窗与独立「配置双模型」弹窗（来源/状态徽标、刷新按钮、旗舰/快速便宜提示、实时下拉 + 手动输入诚实兜底）、卡片与运行横幅双模型标签展示 |
+
 ---
 
 ## 2. SQLite 数据模型与唯一性约束（DDL + 迁移逻辑）
@@ -139,11 +169,13 @@ flowchart TB
 - 所有写操作使用 `connect(write=True)`（`BEGIN IMMEDIATE`），防止并发读写升级死锁并保证检查-写入原子性。
 - `HostingStore` 内部持有实例级 `threading.RLock`，配合 `AgentHostManager` 的每分身 `asyncio.Lock` 保护同步与异步调用边界。
 
-### 2.2 完整 DDL（Schema Version 2）
+### 2.2 完整 DDL（Schema Version 3，兼容 v1 / v2 增量演进）
+
+> **v1.2 增量说明**：对齐仓库现有持久化表 **`agent_configs`**（不存在单独的 `agent_instances` 表）。Schema v3 在 v2 表结构基础上通过**幂等 `ALTER TABLE`** 新增 `reply_model`、`graph_model` 与 `model_catalog_json` 三列；原 `model` 列保留作向后兼容镜像（写入时同步等于 `reply_model`）。
 
 ```sql
 -- ============================================================
--- runtime.db (Schema v2)
+-- runtime.db (Schema v3)
 -- 每个工作区独立实例，所有业务表仍显式带 twin_id 以保持不变量自完备
 -- 安全红线：agent_configs 严禁定义任何 token / api_key / secret 明文列
 -- ============================================================
@@ -171,7 +203,10 @@ CREATE TABLE IF NOT EXISTS agent_configs (
                          CHECK (cli_mode IS NULL OR cli_mode IN ('stream_json_daemon', 'oneshot_exec')),
     binary_path          TEXT NOT NULL DEFAULT '',
     command_args_json    TEXT NOT NULL DEFAULT '[]',
-    model                TEXT NOT NULL DEFAULT '',
+    model                TEXT NOT NULL DEFAULT '',       -- 向后兼容镜像列（v1.2 同步写入 reply_model）
+    reply_model          TEXT NOT NULL DEFAULT '',       -- [v1.2] 消息回复生成与知识召回处理模型（建议旗舰模型）
+    graph_model          TEXT NOT NULL DEFAULT '',       -- [v1.2] 个人图谱梳理模型（建议最快速和便宜的模型）
+    model_catalog_json   TEXT NOT NULL DEFAULT '{}',     -- [v1.2] 最近一次真实模型探测的非敏感观测快照（非静态硬编码）
     reasoning_effort     TEXT NOT NULL DEFAULT '',
     workdir              TEXT NOT NULL DEFAULT '',
     env_passthrough_json TEXT NOT NULL DEFAULT '[]',
@@ -276,7 +311,10 @@ CREATE INDEX IF NOT EXISTS idx_connector_bindings_twin_agent
 | :--- | :--- | :--- | :--- |
 | `env_passthrough_json` | `env_passthrough` | JSON 字符串数组，如 `["OPENAI_API_KEY", "HTTP_PROXY"]` | **仅存储环境变量名**（正则 `^[A-Z_][A-Z0-9_]{0,63}$`），严禁存储 `KEY=VALUE` 或任何密钥明文 |
 | `command_args_json` | `command_args` | 附加启动参数 JSON 数组 | 逐项执行 `redact(arg) == arg` 与敏感标志拦截，拒绝 `--token`、`--api-key`、`sk-...` 等 |
-| `model` / `reasoning_effort` | `model` / `reasoning_effort` | 模型名与思考强度 | 沿用 `config.py` `Param` 正则与 `redact()` 校验 |
+| `model` / `reasoning_effort` | `model` / `reasoning_effort` | 历史单模型兼容镜像列与思考强度（v1.2 写入 `reply_model` 时自动同步 `model = reply_model`） | 沿用 `config.py` `Param` 正则与 `redact()` 校验 |
+| `reply_model` | `reply_model` | **[v1.2]** 消息回复生成与知识召回处理模型 ID（或 MA `mode`），建议选择旗舰模型 | 遵循 `Param` 正则（`^[a-zA-Z0-9][a-zA-Z0-9._:/@+-]{0,119}$\|^$`）、`redact(val) == val` 及非明文 Token 校验 |
+| `graph_model` | `graph_model` | **[v1.2]** 个人图谱梳理模型 ID（或 MA `mode`），建议选择最快速和便宜的模型 | 同上，严禁写入密钥或环境变量值 |
+| `model_catalog_json` | `model_catalog` | **[v1.2]** 最近一次真实探测的模型列表非敏感摘要快照（含 `available_models`、`model_list_source`、`model_list_status`、`model_list_message`、`fetched_at`、`recommended_reply_model`、`recommended_graph_model`） | 仅记录真实探测结果（从未探测时为空对象 `{}`），严禁写入静态猜测模型或 Token/凭据；文本字段入库前均经 `redact()` 脱敏 |
 | `workdir` | `workdir` | 本地 Agent 工作目录绝对路径；为空时运行于隔离沙箱目录 `<workspace>/runtime/<agent_id>/im_reply` | 禁止包含密钥片段；配置时必须存在且为目录 |
 | `ma_base_url` | `base_url` | 千问办公 MA OpenAPI 基础地址，默认 `https://managed-agent.qwenwork.cn/v1/managed-agent` | 仅允许 `https://`（及本地测试桩回环 `http://127.0.0.1` / `http://localhost` / `http://[::1]`）；禁止内嵌 `userinfo`、查询参数或 fragment；须满足 `redact(url) == url` |
 | `ma_workspace_id` | `workspace_id` | 千问办公 MA 目标工作空间 UUID | 严格校验 UUID 格式（非 TwinForge 本地 `twin_id`） |
@@ -290,12 +328,21 @@ CREATE INDEX IF NOT EXISTS idx_connector_bindings_twin_agent
 `HostingStore.__init__` 与 `bootstrap_from_workspace(ws)` 执行以下幂等步骤：
 
 1. **Schema 版本检查与增量迁移（`PRAGMA user_version`）**：
-   - `user_version == 0`（全新工作区）：在单一 `BEGIN IMMEDIATE` 事务内顺序执行 `MIGRATIONS`（或直接建 v2 Schema）并将 `PRAGMA user_version` 置为 `2`。
-   - `user_version == 1`（由 v1.0 升级至 v1.1）：由于 SQLite 不支持 `ALTER TABLE ... MODIFY CHECK`，`_migrate_v2` 必须采用**安全表重建迁移**：
+   - `user_version == 0`（全新工作区）：在单一 `BEGIN IMMEDIATE` 事务内直接建 v3 Schema（即包含 `reply_model`、`graph_model`、`model_catalog_json` 列）并将 `PRAGMA user_version` 置为 `3`。
+   - `user_version == 1`（由 v1.0 升级至 v1.1 → v1.2）：依次执行 `_migrate_v2` 与 `_migrate_v3`。由于 SQLite 不支持 `ALTER TABLE ... MODIFY CHECK`，`_migrate_v2` 采用**安全表重建迁移**：
      1. 在事务外先设置 `PRAGMA foreign_keys = OFF`（SQLite 仅允许在事务外切换该标志），避免外键 `connector_agent_bindings` 阻塞重建 `agent_configs`。
      2. 开启 `BEGIN IMMEDIATE` 事务：创建新表 `agent_configs_v2`（含 v2 `protocol` CHECK 与 `ma_base_url` / `ma_workspace_id` / `ma_remote_agent_id` / `ma_token_env_var` / `ma_meta_json` 列，均默认空串 / `'{}'`）→ 将原 `agent_configs` 全部行按列无损拷贝至 `agent_configs_v2` → `DROP TABLE agent_configs` → `ALTER TABLE agent_configs_v2 RENAME TO agent_configs` → 重建 `uq_agent_configs_one_running_per_twin` 与 `idx_agent_configs_twin_status`。
-     3. 执行 `PRAGMA foreign_key_check` 确认无悬空引用，写入 `PRAGMA user_version = 2` 并提交事务。
-     4. 立即恢复 `PRAGMA foreign_keys = ON`。
+     3. 继续顺序执行 `_migrate_v3`。
+   - `user_version == 2`（由 v1.1 升级至 v1.2，`_migrate_v3` **幂等 `ALTER TABLE` 迁移**）：
+     1. 读取 `PRAGMA table_info(agent_configs)` 获取已有列名集合 `existing`，逐列判断是否缺失，确保重复运行完全幂等、不因 `duplicate column name` 报错：
+        - 若 `"reply_model" not in existing`：`ALTER TABLE agent_configs ADD COLUMN reply_model TEXT NOT NULL DEFAULT ''`
+        - 若 `"graph_model" not in existing`：`ALTER TABLE agent_configs ADD COLUMN graph_model TEXT NOT NULL DEFAULT ''`
+        - 若 `"model_catalog_json" not in existing`：`ALTER TABLE agent_configs ADD COLUMN model_catalog_json TEXT NOT NULL DEFAULT '{}'`
+     2. 存量单模型平滑回填：`UPDATE agent_configs SET reply_model = model WHERE reply_model = '' AND model != ''`（保留原有 `model` 不变；`graph_model` 留空等待用户配置或默认透传，绝不写入任何猜测模型 ID）。
+     3. 执行 `PRAGMA foreign_key_check` 确认无悬空引用，写入 `PRAGMA user_version = 3` 并提交事务，随后恢复 `PRAGMA foreign_keys = ON`。
+   - **缓存与持久化边界说明（v1.2）**：
+     - 实时探测结果在运行期优先缓存在 `AgentHostManager._model_catalog_cache`（内存 TTL 默认 `300s`，按 `(agent_id, cache_fingerprint)` 索引；`link` / `probe` / `unlink` / `refresh=true` 立即失效）。
+     - `agent_configs.model_catalog_json` 仅作为最近一次真实探测的**只读观测快照**，用于 `GET /api/agents` / `GET /api/agents/{agent_id}` 列表页首屏快速回显最近状态与来源；调用 `GET /api/agents/{agent_id}/models` 时，若内存缓存未命中（如进程重启后）或 TTL 过期或传 `?refresh=true`，均触发实时重新探测并刷新内存缓存与 `model_catalog_json`。
    - 后续版本升级继续按 `MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]]` 顺序递增执行；若 `user_version > max(MIGRATIONS)` 则快速失败拒绝降级损坏数据。
 2. **Phase 1 `workspace.yaml` 首次迁移引导（仅当 `hosting_meta['bootstrapped'] != '1'`）**：
    - **场景 A（全新默认工作区，`ws.agents.primary == "mock"`）**：
@@ -409,13 +456,13 @@ proc = await asyncio.create_subprocess_exec(
 
 当托管 Agent 以 `protocol="acp"` 运行时，`ACPClient` 维护单一常驻子进程并实现如下 JSON-RPC 2.0 交互：
 
-1. **启动握手**：进程拉起后立即执行 `initialize`（超时 `8.0s`），校验 `result` 并缓存 `agentCapabilities`。
-2. **会话管理**：按 `request.session`（会话哈希）复用 `acp_session_id`；当会话变更或达到 `max_turns` 上限时，若 `sessionCapabilities.close` 可用则发送 `session/close`，随后调用 `session/new`：
+1. **启动握手**：进程拉起后立即执行 `initialize`（超时 `8.0s`），校验 `result` 并缓存 `agentCapabilities`；**[v1.2]** 同时从 `initialize` 返回载荷中提取可选模型字段（`models` / `availableModels` / `configOptions`）缓存供模型目录探测复用。
+2. **会话管理**：按 `(request.session, effective_model)`（会话哈希 + 本次生效模型，v1.2 防止回复模型与图谱模型混用同一会话上下文）复用 `acp_session_id`；当会话或模型变更或达到 `max_turns` 上限时，若 `sessionCapabilities.close` 可用则发送 `session/close`，随后调用 `session/new`：
    ```json
    {"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/path/to/workdir","mcpServers":[]}}
    ```
-   从 `result.sessionId` 读取会话 ID。
-3. **单轮推理**：发送 `session/prompt`：
+   从 `result.sessionId` 读取会话 ID（**[v1.2]** 若 `session/new` 响应携带 `models` / `availableModels` / `configOptions`，同步提取缓存）。若 `effective_model` 非空且服务端能力支持 `session/set_model` 或 `session/set_config_option`（模型维度），建会话后立即调用对应方法设置该会话模型（若服务端返回 `-32601` 则优雅忽略，继续在 `session/prompt` 透传）。
+3. **单轮推理**：发送 `session/prompt`（**[v1.2]** 当 `effective_model` 非空时透传 `"model": "<effective_model>"`）：
    ```json
    {
      "jsonrpc":"2.0",
@@ -423,10 +470,12 @@ proc = await asyncio.create_subprocess_exec(
      "method":"session/prompt",
      "params":{
        "sessionId":"<acp_session_id>",
+       "model":"<effective_model>",
        "prompt":[{"type":"text","text":"<request.prompt()>"}]
      }
    }
    ```
+   （当 `effective_model` 为空字符串时省略 `"model"` 键，沿用服务端默认模型。）
 4. **流式通知聚合与权限安全拦截**：
    - 循环读取 NDJSON 行直至收到 `id == 3` 的响应帧（受 `settings.timeout_sec` 控制）：
      - 通知 `method == "session/update"`：提取 `params.update` 中 `sessionUpdate == "agent_message_chunk"`（或兼容字段 `type == "agent_message_chunk"`）的文本块 `content.text` 追加至缓冲。
@@ -458,7 +507,10 @@ proc = await asyncio.create_subprocess_exec(
    - **`protocol == "cli"`**：要求必填 `cli_mode`（`stream_json_daemon` 或 `oneshot_exec`）。在 `workdir` + 透传环境下执行 `[binary_path, "--version"]` 与 `[binary_path, "--help"]`（各 `4.0s` 超时），校验返回码为 0 且若选择 `stream_json_daemon` 则 `--help` 必须确认支持 `stream-json`；成功返回版本、模式与耗时，失败返回 `400 HANDSHAKE_FAILED` 或 `400 UNSUPPORTED_PROTOCOL`。
    - **`protocol == "ma_openapi"`**：执行 `verify_ma_connection(...)`（详见 3.6.2 节），从服务端环境变量 `token_env_var` 读取 Bearer Token，调用千问办公 MA 只读接口校验准入与目标 Agent；未配置环境变量、鉴权失败、`allowed=false`、Agent 已归档或超时均返回 `400 HANDSHAKE_FAILED`，**绝不落库为已链接**，保持 `detected`（首次链接时）或原状态。
    - **`protocol == "mock"`**：零外部依赖进程内校验，恒返回成功（`latency_ms: 0`）。
-3. **持久化落库**：仅在 `link`（POST/PUT）且校验成功后写入 `agent_configs`：保存对应协议配置列（本地协议保存 `binary_path`/`command_args_json`/`workdir`/`env_passthrough_json`/`acp_meta_json`；MA 协议保存 `ma_base_url`/`ma_workspace_id`/`ma_remote_agent_id`/`ma_token_env_var`/`ma_meta_json`，**绝不保存 Token 原值**）以及公共字段 `protocol`、`cli_mode`、`model`、`reasoning_effort`、`max_turns`、`timeout_sec`、`hosted_mode`、`linked_at`、`last_probe_at`，置 `status='linked_stopped'`、清空 `last_error`。
+3. **持久化落库与自动拉取模型列表（v1.2 增量）**：
+   - 仅在 `link`（POST/PUT）且校验成功后写入 `agent_configs`：保存对应协议配置列（本地协议保存 `binary_path`/`command_args_json`/`workdir`/`env_passthrough_json`/`acp_meta_json`；MA 协议保存 `ma_base_url`/`ma_workspace_id`/`ma_remote_agent_id`/`ma_token_env_var`/`ma_meta_json`，**绝不保存 Token 原值**）以及公共字段 `protocol`、`cli_mode`、`reply_model`、`graph_model`、`model`（镜像同步 `reply_model`）、`reasoning_effort`、`max_turns`、`timeout_sec`、`hosted_mode`、`linked_at`、`last_probe_at`，置 `status='linked_stopped'`、清空 `last_error`。
+   - 兼容规则：`AgentLinkInput` 中 `reply_model`、`graph_model` 均为可选（默认 `""`）；若调用方仅传历史字段 `model` 且 `reply_model` 为空，自动归一化 `reply_model = model`；均须通过 `Param` 正则、`redact()` 与非明文凭据校验。
+   - **首次链接后自动实时获取模型列表**：`POST /api/agents/{agent_id}/link`（及 `PUT /link`）校验通过后，服务端必须立即触发一次实时模型探测（等价于 `refresh=true`，详见 3.7 节），刷新内存缓存并写入 `model_catalog_json`，在响应体中同时返回 `model_catalog` 供前端在连接成功后直接选择 `reply_model` 与 `graph_model`（未获取到时诚实返回空列表与原因，不阻塞链接成功本身）。
 
 ### 3.6 千问办公 MA（Managed Agent OpenAPI）接入、校验与运行时闭环
 
@@ -540,18 +592,22 @@ sequenceDiagram
 
 1. **创建会话（`POST /sessions` → HTTP `202`）**：
    - 生成符合规则的 `Idempotency-Key`（UUID，长度 16–128，正则 `^[A-Za-z0-9._:-]+$`）；网络超时重试时**沿用原键和完全相同请求体**，绝不盲目换键重发。
-   - 请求体仅提交规范允许字段（`extra=forbid`；**禁止传顶层 `mode`、`parent_session_id` 或已弃用的 `ttl_seconds`**）：
+   - **[v1.2 双模型会话隔离与 `model.mode` 透传]**：`MAOpenAPIClient` 将本地会话缓存键从 `request.session` 升级为 `(request.session, effective_model)`，确保同一对话或工作区内 `reply_model` 与 `graph_model` 互不串话。请求体仅提交规范允许字段（`extra=forbid`；**仍禁止传裸顶层 `mode`、`parent_session_id` 或已弃用的 `ttl_seconds`**；当本次请求解析出的 `effective_model` 非空时，通过嵌套对象 `"model": {"mode": "<effective_model>"}` 透传至远端会话）：
      ```json
      {
        "workspace_id": "<ma_workspace_id>",
        "agent_id": "<ma_remote_agent_id>",
        "locale": "zh-CN",
        "timezone": "Asia/Shanghai",
+       "model": {
+         "mode": "<effective_model>"
+       },
        "initial_prompt": {
          "text": "<request.prompt()>"
        }
      }
      ```
+     （当 `effective_model` 为空字符串时省略 `"model"` 字段，沿用远端 Agent 默认配置。）
    - 保存响应中的 `session_id` 与 `first_turn_id`（首轮事件关联标识）；若响应包含 `runtime_notice == "creation_unconfirmed"`，继续查询原会话状态，**不得重复创建或重发首条任务**。
    - 冲突与错误处理：
      - `409 CONCURRENT_OPERATION` / `409 IDEMPOTENCY_IN_PROGRESS`（遵循 `Retry-After: 1`）：在剩余预算内短暂退避后以相同幂等键重试。
@@ -603,6 +659,81 @@ sequenceDiagram
    - `SilenceScheduler._run()` 识别后在 `audit.decisions` 落库 `stage="generate"`、`outcome="SKIPPED"`、`reason_code="MA_ACTION_REQUIRED"`，**绝不外发消息**，控制台「运行总览 → 审计日志」清晰可查。
 
 > **排错与日志红线**：所有 MA OpenAPI 排错日志与诊断记录仅保留 HTTP 方法、路径、时间、状态码、通用错误响应的 `code` 与 `trace_id`，绝不记录 `Authorization` 请求头、Token 原值或签名下载链接。外部协议参考文档仅供设计核对，严禁提交进公开仓库。
+
+### 3.7 实时模型列表探测、三协议采集细则与诚实兜底（v1.2 新增）
+
+本节在 `backend/twinforge/agents/models.py` 中落地**硬需求 B（模型列表必须从对应 Agent 实时获取，严禁用硬编码静态假列表伪装）**，服务于 `GET /api/agents/{agent_id}/models`、`POST/PUT /api/agents/{agent_id}/link` 及 `POST /api/agents/{agent_id}/verify`。
+
+#### 3.7.1 模型目录数据结构、来源/状态枚举与推荐规则
+
+1. **枚举定义**：
+   - `ModelListSource`（诚实标注本次模型清单的唯一真实来源）：
+     - `"acp_protocol"`：从 ACP JSON-RPC 2.0 协议载荷（`initialize` / `session/new` / 扩展方法）直接提取
+     - `"cli_command"`：调用本机 CLI 自身模型查询命令（如 `agy models`、`opencode models`）实时解析
+     - `"cli_local_cache"`：只读解析本机 CLI 官方本地模型缓存文件（如 `{CODEX_HOME:-~/.codex}/models_cache.json`）
+     - `"ma_openapi_session_modes"`：调用千问办公 MA OpenAPI `GET {base_url}/session-modes` 实时获取
+     - `"ma_openapi_agent"`：从千问办公 MA OpenAPI `GET {base_url}/agents/{agent_id}` 的 `model.mode` 提取（当 `/session-modes` 不可用或为空时的真实回退）
+     - `"mock_demo"`：本地 `mock` 演示底座内置演示模型项（仅允许用于 `agent_id == "mock"`）
+     - `"unavailable"`：未能从任何真实协议/命令/官方缓存获取到模型列表
+   - `ModelListStatus`：
+     - `"ok"`：真实探测成功且 `len(available_models) > 0`
+     - `"empty"`：真实探测接口/命令/缓存执行成功，但返回 0 个模型项
+     - `"error"`：探测过程中发生超时、鉴权失败、Token 未配置、缓存 JSON 损坏、网络错误或非预期执行异常
+     - `"unsupported"`：目标 CLI/协议未暴露模型列表查询能力，且不存在对应官方本地模型缓存
+
+2. **统一数据结构（`ModelOption` & `ModelCatalogResult`）**：
+
+   | 字段 | 类型 | 说明 |
+   | :--- | :--- | :--- |
+   | `available_models` | `list[ModelOption]` | 真实获取的模型项列表；未获取到时严格为 `[]` |
+   | `available_models[].id` | `str` | 真实透传给底层的模型 ID（或 MA `mode` 值），须满足 `Param` 校验 |
+   | `available_models[].label` | `str` | 展示名称（如 `display_name`；缺失时回退为 `id`） |
+   | `available_models[].description` | `str` | 模型说明文本（默认 `""`，脱敏截断至 240 字） |
+   | `available_models[].tier_hint` | `"flagship" \| "balanced" \| "fast" \| "unknown" \| null` | 可选层级提示（仅用于对**真实返回项**排序推荐与 UI 标注，绝不凭空生成新模型） |
+   | `available_models[].is_default` | `bool \| null` | 可选默认标记（依据上游 `default` / `currentModelId` / `model.mode` 等真实字段） |
+   | `available_models[].raw_source` | `ModelListSource` | 单条记录的真实来源（便于 MA 合并 `session-modes` 与 `agent.model.mode` 时逐项溯源） |
+   | `model_list_source` | `ModelListSource` | 整体来源枚举 |
+   | `model_list_status` | `ModelListStatus` | `"ok" \| "empty" \| "error" \| "unsupported"` |
+   | `model_list_message` | `str` | 面向用户的中文状态/原因说明（脱敏，绝不含密钥/Token）；例如 `"未从该 Agent 获取到模型列表（当前 CLI 未提供模型查询接口），请手动输入模型 ID 或点击重新获取"` |
+   | `fetched_at` | `int` | 获取时间戳（Unix epoch milliseconds，与 `linked_at` / `probed_at_ms` 保持一致） |
+   | `recommended_reply_model` | `str \| null` | 建议用于消息回复与知识召回的模型 ID（旗舰优先） |
+   | `recommended_graph_model` | `str \| null` | 建议用于个人图谱梳理的模型 ID（最快最便宜优先） |
+
+3. **推荐默认值计算规则（绝对诚实不变量）**：
+   - **当 `available_models` 为空时**：`recommended_reply_model` 与 `recommended_graph_model` **必须严格返回 `null`**，严禁塞入任何硬编码模型 ID 伪装！
+   - **仅当 `available_models` 非空时**：在真实返回列表内按确定性规则挑选（保证结果必属于 `{m.id for m in available_models}`）：
+     1. 若上游未提供 `tier_hint`，按模型 `id` / `label` 词法特征轻量打标：
+        - 命中 `(?i)(?:^|[-_./\s])(mini|flash|lite|haiku|nano|fast|economy|turbo|small|quick|spark|7b|8b)(?:$|[-_./\s])`（或 MA `mode` 属于 `{"fast", "economy", "lite", "speed"}`）→ `"fast"`；
+        - 否则命中 `(?i)(?:^|[-_./\s])(opus|pro|max|ultra|xhigh|flagship|performance|codex|sonnet|reasoning|o1|o3|gpt-5|neon)(?:$|[-_./\s])`（或 MA `mode` 属于 `{"performance", "flagship", "pro", "max"}`）→ `"flagship"`；
+        - MA `mode` 属于 `{"balanced", "standard", "auto"}` → `"balanced"`；其余 `"unknown"`。
+     2. **`recommended_reply_model`（旗舰优先）**：优先取 `is_default == True` 且 `tier_hint != "fast"` 的首项 → 其次取 `tier_hint == "flagship"` 的首项（保留上游 `priority`/返回序）→ 其次取 `is_default == True` 的首项 → 兜底取 `available_models[0].id`。
+     3. **`recommended_graph_model`（最快最便宜优先）**：优先取 `tier_hint == "fast"` 的首项（若存在多项优先匹配 `lite`/`mini`/`nano`/`flash`/`haiku`/`fast`/`economy`）→ 其次取与 `recommended_reply_model` 不同的 `"balanced"` 项 → 若列表长度 `> 1` 且上游按能力从高到低排列，取末项，否则取 `available_models[0].id`。
+
+#### 3.7.2 三协议与 Mock 实时探测顺序及解析细则
+
+| 协议 / Agent | 真实探测顺序与采集实现 | 解析与过滤规范 | 成功来源枚举 | 无结果时的诚实状态 |
+| :--- | :--- | :--- | :--- | :--- |
+| **ACP (`acp`)** | 1) 若已有刚完成的握手/运行态会话或启动临时 ACP 探针子进程（`timeout=6.0s`，严格按 3.3 节回收进程组）：优先检查 `initialize` 响应与（当 `initialize` 未含模型时）一次轻量 `session/new`（及服务端能力显式声明时的 `models/list`）载荷。<br>2) 若 ACP 服务端未返回模型字段，自动回退到该 `agent_id` 对应的 **CLI 真实探测方式**。 | 依次识别真实协议字段：<br>• `result.models`（数组或 `{availableModels, currentModelId}`）<br>• `result.availableModels[]`（提取 `modelId`/`id`、`name`/`label`、`description`、`isDefault`）<br>• `result.configOptions[]` 中 `category == "model"` 或 `id == "model"` 的 `options[]`（提取 `value`→`id`、`name`→`label`、`description`、`currentValue`→`is_default`）。<br>回退 CLI 命中时**必须如实标注** CLI 真实来源，禁止伪标 `acp_protocol`。 | `"acp_protocol"`（或回退命中时的 `"cli_command"` / `"cli_local_cache"`） | `"empty"` / `"unsupported"` / `"error"`，`source="unavailable"` |
+| **CLI · `agy`** | 执行 `[binary_path, "models"]`（`timeout=6.0s`，`stdin=DEVNULL`，`start_new_session=True`，退出必按 3.3 节回收进程组）。 | 去除 ANSI 控制码后逐行解析 **TSV**：<br>• 跳过空行、进度提示行（如 `Fetching available models...`、`Loading...`）、纯 JSON 噪声及不含 `\t` 的行；<br>• 按 `\t` 拆分为 `model_id\tdisplay_name[\tdescription]`，校验 `model_id` 符合 `Param` 规则并保序去重。 | `"cli_command"` | 退出码非 0 → `"error"`；命令成功但解析 0 项 → `"empty"`（若 `--help` 无 `models` 子命令且返回未知命令则 `"unsupported"`） |
+| **CLI · `codex`** | 1) **优先读取官方本地缓存**：按 `TWINFORGE_CODEX_MODELS_CACHE`（测试注入点）→ `{CODEX_HOME:-~/.codex}/models_cache.json`（读进程原始 `CODEX_HOME`/`HOME`，上限 `2 MiB`）只读解析。<br>2) 若缓存文件不存在或解析为空，再尝试执行 `[binary_path, "models"]`（或 `["models", "--json"]`，`timeout=6.0s`）。 | 读取 `models[]` 数组：<br>• 优先保留 `visibility != "hide"`（且 `supported_in_api != false`）的可见项；<br>• 按整数 `priority` 升序排序（缺失 `priority` 排在末尾，同值保原序）；<br>• 提取 `id = slug`、`label = display_name or slug`、`description = description or ""`、`is_default = bool(is_default)`（若均未标则首项可作默认参考）。 | `"cli_local_cache"`（缓存命中）或 `"cli_command"`（命令回退命中） | 缓存 JSON 损坏 → `"error"`；缓存存在但可见模型为空 → `"empty"`；无缓存且 CLI 不支持模型命令 → `"unsupported"` |
+| **CLI · `opencode`** | 执行 `[binary_path, "models"]`（`timeout=6.0s`，进程组回收）。 | 去除 ANSI 控制码，兼容解析 JSON（数组或 `{models/items}`）、TSV（`id\tlabel`）或每行单个模型 ID（如 `provider/model-id`），跳过进度与表头提示行，过滤不符合 `Param` 的杂行并去重。 | `"cli_command"` | 退出码非 0 → `"error"` / `"unsupported"`；0 项 → `"empty"` |
+| **CLI · `claude-code` / `hermes` / `dsh` / `codebuddy` / `qoder`** | 1) 检查该 CLI `--help` 或 `templates.yaml` 声明的模型查询命令（如 `models` 子命令或 `--list-models` 标志）；仅当真实声明时执行并解析（JSON / TSV / 逐行 ID）。<br>2) 其次检查各自官方非凭据本地模型清单缓存（严禁读取或回显含 API Key / OAuth Token 的登录凭据文件）。<br>3) 若两者皆无，**绝不编造或硬编码静态列表**。 | 与上述解析规则一致；所有字符串经 `sanitize()` + `redact()` 脱敏。 | `"cli_command"` / `"cli_local_cache"` | 诚实返回 `available_models: []`、`model_list_source: "unavailable"`、`model_list_status: "unsupported"`（无查询接口）或 `"empty"`，并提示用户手动输入模型 ID |
+| **MA OpenAPI (`qwenwork-ma`)** | 校验服务端 `token_env_var` 已配置非空 Bearer Token 后：<br>1) 调用 `GET {base_url}/session-modes`（超时 `min(timeout_sec, 8.0)s`）；<br>2) 若已配置 `remote_agent_id` 与 `workspace_id`，结合 `GET {base_url}/agents/{remote_agent_id}?workspace_id={workspace_id}`（或复用刚校验的 `remote_agent.model_mode`）中的 `model.mode`。 | 1) 从 `/session-modes` 提取 `items[]`：`id = item["mode"]`、`label = item.get("name") or item.get("label") or item["mode"]`、`description = item.get("description", "")`、`is_default = bool(item.get("default") or item.get("is_default"))`、`raw_source = "ma_openapi_session_modes"`。<br>2) 若 `agent.model.mode` 存在：在已有项中标 `is_default=True`，或当 `/session-modes` 未包含该项时以 `raw_source = "ma_openapi_agent"` 追加。<br>3) 若 `/session-modes` 返回 `404`/`405` 或空，但 `agent.model.mode` 非空，则返回仅含该项的列表并标整体 `model_list_source = "ma_openapi_agent"`。<br>**安全红线**：严禁在响应、缓存或日志中泄露 Bearer Token。 | `"ma_openapi_session_modes"` 或 `"ma_openapi_agent"` | Token 缺失 / 401 / 403 / 超时 / 5xx → `"error"`；接口 `200` 但均为空 → `"empty"`；`source="unavailable"` |
+| **Mock (`mock`)** | 进程内演示源，无外部 IO。 | 固定返回本地演示项：`mock-flagship`（`label="Mock 旗舰演示模型"`, `tier_hint="flagship"`, `is_default=True`）与 `mock-fast`（`label="Mock 轻量高速演示模型"`, `tier_hint="fast"`, `is_default=False`）。 | `"mock_demo"` | 不适用（恒 `"ok"`） |
+
+#### 3.7.3 缓存策略、测试隔离与诚实兜底红线
+
+1. **缓存与刷新契约**：
+   - `AgentHostManager` 维护内存缓存 `_model_catalog_cache: dict[str, tuple[str, int, ModelCatalogResult]]`（键为 `agent_id`，存 `(config_fingerprint, cached_at_ms, result)`，默认 TTL `300s`）。
+   - `GET /api/agents/{agent_id}/models?refresh=false`：仅当内存缓存存在、未过 TTL 且配置指纹（`protocol` / `binary_path` / `base_url` / `workspace_id` / `remote_agent_id` / `token_env_var`）未变化时返回缓存（响应标记 `cached: true`）；否则实时重新探测。
+   - `GET /api/agents/{agent_id}/models?refresh=true` 或 `POST/PUT /api/agents/{agent_id}/link` 成功后：**强制跳过缓存执行实时探测**，并更新内存缓存与 `agent_configs.model_catalog_json`。
+   - `DELETE /api/agents/{agent_id}/link` 或 `POST /api/agents/probe` 清除对应内存缓存。
+2. **测试隔离边界**：
+   - 本地命令探测沿用 `CapabilityProbe` 的 `PATH` 隔离与 `process_factory` 注入点；`codex` 缓存路径优先读取 `TWINFORGE_CODEX_MODELS_CACHE` 或当前进程环境变量 `CODEX_HOME` / `HOME`，确保 `pytest` 沙箱（`monkeypatch.setenv("HOME", ...)` / `monkeypatch.setenv("CODEX_HOME", ...)`）绝不误读宿主机真实用户目录。
+   - CLI 模型命令执行时，除沙箱基础环境外可按需保留认证目录只读访问（当未显式隔离时），且任何命令输出与 stderr 均经 `sanitize()` + `redact()` 脱敏并严格按 3.3 节进程组回收。
+3. **绝对诚实红线（反伪造）**：
+   - 代码库（含 `templates.yaml`、`models.py`、前端 `Agents.tsx` / `ui.tsx`）**禁止内嵌任何第三方模型厂商的静态硬编码模型清单**（如硬编码 `["gpt-5", "claude-...", "gemini-..."]`）充当探测兜底。
+   - 任何时候界面与 API 都允许用户为 `reply_model` 与 `graph_model` 手动输入自定义模型 ID，并随时点击「重新获取模型列表」重试探测。
 
 ---
 
@@ -656,6 +787,8 @@ stateDiagram-v2
 | `running` | `start`（对同一 Agent 幂等调用） | 是 | `running` | `200 OK`（`already_running: true`） |
 | `running` | `stop` | 是 | `linked_stopped` | `200 OK` |
 | `running` | `edit_link` / `unlink` | 否 | `running` | `409 AGENT_RUNNING_MUST_STOP` |
+| `linked_stopped` / `running` / `error` | `update_models`（`PATCH /models`，v1.2） | 是 | 保持原状态（`running` 态立即同步至运行态） | `200 OK` |
+| `uninstalled` / `detected` | `update_models`（`PATCH /models`，v1.2） | 否 | 保持原状态 | `409 AGENT_NOT_LINKED` |
 | `error` | `start` / `edit_link` / `stop` / `unlink` | 是 | `running` / `linked_stopped` / `detected` | 同 `linked_stopped` 对应规则 |
 
 ### 4.3 `AgentHostManager` 托管机制
@@ -727,6 +860,83 @@ sequenceDiagram
     end
 ```
 
+### 4.5 运行态双模型分流、动态热更新与可观测性（v1.2 新增）
+
+本节落地**硬需求 A（双模型选择）**与**运行态双模型分流可观测要求**，确保消息回复/知识召回链路与个人图谱梳理链路在运行态严格隔离模型，并可被自动化测试直接断言。
+
+#### 4.5.1 双模型角色映射与业务链路划分
+
+| 业务链路 | `model_role` | `AgentRequest.role` | 读取配置槽位 | 产品与界面选型指引 | 典型代码入口 |
+| :--- | :---: | :---: | :---: | :--- | :--- |
+| **消息回复生成** | `"reply"` | `"im_reply"` | `reply_model` | **建议选择该 Agent 旗舰模型** | `SilenceScheduler._run()` → `AgentRouter.generate()` → `AgentHostManager.generate()` |
+| **知识召回处理**（重排 / 总结 / 问答合成） | `"recall"` | `"knowledge_qa"` | `reply_model` | **建议选择该 Agent 旗舰模型** | `Runtime.recall_knowledge()` / `POST /api/knowledge/recall` → `AgentHostManager.generate_for_role("recall", ...)` |
+| **个人图谱梳理**（实体 / 关系 / 洞察抽取） | `"graph"` | `"graph_curation"` | `graph_model` | **建议选择最快速和便宜的模型** | `ContextEngine` / `context/curation.py` (`GraphCurator.curate()`) / `Runtime.curate_graph()` / `POST /api/context/curate` → `AgentHostManager.generate_for_role("graph", ...)` |
+
+```mermaid
+flowchart LR
+    REPLY["消息回复生成\nSilenceScheduler._run()\nmodel_role='reply'"] --> DISPATCH["AgentHostManager\nresolve_model(agent_id, model_role)"]
+    RECALL["知识召回处理\nRuntime.recall_knowledge()\nmodel_role='recall'"] --> DISPATCH
+    GRAPH["个人图谱梳理\ncontext/curation.py (GraphCurator)\nmodel_role='graph'"] --> DISPATCH
+
+    DISPATCH -->|"reply / recall -> reply_model"| SLOT1["effective_model = row.reply_model"]
+    DISPATCH -->|"graph -> graph_model"| SLOT2["effective_model = row.graph_model"]
+
+    SLOT1 & SLOT2 --> TRANS["当前运行中 Agent 传输层\n• CLI: --model / -m <effective_model>\n• ACP: session/prompt model + (session, model) 会话键\n• MA OpenAPI: POST /sessions model.mode\n• Mock: 记录并回传 effective_model"]
+    TRANS --> OBS["返回值 & 诊断元数据\nAgentResponse.model_used / model_role / diagnostics\n+ audit.outbound.model_used\n+ host._last_invocations[model_role]"]
+```
+
+- **解析规则（`resolve_model_for_role(row, model_role)`）**：
+  - `model_role` 若请求未显式传，按 `AgentRequest.role` 自动推导：`"im_reply" -> "reply"`、`"knowledge_qa" -> "recall"`、`"graph_curation" -> "graph"`。
+  - `model_role in ("reply", "recall")` → 槽位 `"reply_model"`，读取 `row["reply_model"] or row["model"]`；
+  - `model_role == "graph"` → 槽位 `"graph_model"`，读取 `row["graph_model"]`（**严禁把 `graph_model` 静默混读成 `reply_model`**；若 `graph_model` 为空字符串，则不传 `--model`/`model.mode`，由底层 Agent 默认模型兜底，并在 `diagnostics.configured_model` 如实记录 `""`）。
+- **Fail-Closed 路由守卫**：
+  - 消息回复链路仍受第 5 章连接器独占绑定双闸门保护（须解析到绑定且 `running` 的 Agent）。
+  - 知识召回处理（`Runtime.recall_knowledge`）与个人图谱梳理（`Runtime.curate_graph`）不绑定 IM 连接器，直接查找当前分身唯一 `running` 的 Agent（硬约束 1 保证至多 1 个）；若当前无 `running` Agent，立即 fail-closed 抛出 `HostingError(409, "NO_RUNNING_AGENT", "当前分身暂无运行中的 Agent，请先启动已链接的 Agent")`，绝不私自拉起停止态 Agent 或静默降级至 Mock。
+  - **个人图谱梳理安全边界（沿用 Markdown 权威原则）**：`context/curation.py` 提取实体/关系/洞察提案时，入参文本须先经 `redact()` 脱敏并受上下文长度上限约束，输出结果仅作为结构化梳理建议返回（不未经主人确认直接覆写权威 Markdown 文件）。
+
+#### 4.5.2 四种传输层的单请求模型透传与热更新机制
+
+1. **单请求透传（`AgentHostManager.generate` 注入解析后的 `effective_model` 与 `effective_role`）**：
+   - **CLI（`CLIBackend`）**：
+     - `oneshot_exec`：每次 `spawn(prompt, model=effective_model)` 动态构造参数，当 `effective_model` 非空时精确追加 `[model_flag, effective_model]`（`codex` 为 `["-m", effective_model]`，其余 7 类本地 CLI 为 `["--model", effective_model]`）。
+     - `stream_json_daemon`：常驻主 worker 进程以 `reply_model` 启动（保持 `pid` 连续性与看门狗行为，兼容既有 T10 `max_turns` 轮换测试）；若某次请求（例如 `model_role="graph"`）解析出的 `effective_model` 与当前常驻 worker 的 `worker_model` 一致（或为空），直接复用常驻 worker；若 `effective_model != worker_model`（典型场景：`graph_model != reply_model`），该请求通过受 `active_subprocesses` 跟踪的单次子进程执行并显式传入 `[model_flag, effective_model]`，确保不破坏主 worker 的 `pid` 稳定性，且 `stop()` 时全量回收。
+   - **ACP（`ACPClient`）**：
+     - 会话复用键为 `(request.session, effective_model)`；新建会话后若服务端能力支持则调用 `session/set_model` / `session/set_config_option`，并在 `session/prompt` 参数中传入 `"model": effective_model`（非空时）。
+   - **千问办公 MA（`MAOpenAPIClient`）**：
+     - 会话复用键为 `(request.session, effective_model)`；新建远端会话 `POST /sessions` 时当 `effective_model` 非空传入 `"model": {"mode": effective_model}`（兼容远端 `session-modes` 中的模式值）。
+   - **Mock（`MockBackend`）**：
+     - 读取 `effective_model`（未配置时按角色取演示默认：`reply`/`recall` → `"mock-flagship"`，`graph` → `"mock-fast"`，或兼容空配置回落 `"mock"` 时在 `diagnostics` 如实标明），将每次调用的 `{trace_id, model_role, model, model_slot, at_ms}` 追加至内存列表 `MockBackend.invocations` 并在响应中返回，便于端到端与单元测试精确断言。
+
+2. **运行态动态热更新（`PATCH /api/agents/{agent_id}/models`）**：
+   - 在 `AgentHostManager._lifecycle_lock` 内执行：校验 Agent 已链接（否则 `409 AGENT_NOT_LINKED`），将新的 `reply_model` / `graph_model`（及镜像 `model = reply_model`）原子持久化至 `agent_configs`。
+   - 若该 Agent 当前处于 `running`（内存 `_handles[agent_id]` 存在）：
+     - 立即更新 `HostedHandle` 上缓存的 `reply_model` 与 `graph_model`（下一次调用立即生效）；
+     - 若为 `cli` (`stream_json_daemon`) 且 `reply_model` 较当前常驻 worker 发生变化，同步更新 `CLIBackend.settings.model = reply_model` 并触发受控 `rotate()`（平滑重启主 worker 使用新 `--model`，同步更新 SQLite `pid` 且不触发看门狗误报 `error`）；
+     - 若为 `acp` / `ma_openapi` / `oneshot_exec` / `mock`，无需重启进程或断开连接，下一次对应角色调用因会话键/参数携带新 `effective_model` 即刻生效。
+   - 通过 `/ws/events` 广播 `agent_models_updated` 事件，通知控制台立即刷新卡片与横幅。
+
+#### 4.5.3 返回值与运行态诊断元数据契约（可观测性）
+
+- **`AgentResponse` 扩展字段（向后兼容）**：
+  - `model_used: str`：本次调用实际透传到底层的有效模型 ID/模式（为空配置时回落为 `backend` 默认标识，与 `audit.outbound.model_used` 保持一致）。
+  - `model_role: Literal["reply", "recall", "graph", ""] = ""`：本次调用的模型角色。
+  - `diagnostics: dict = Field(default_factory=dict)`：非敏感诊断字典，固定包含：
+    ```json
+    {
+      "agent_id": "agy",
+      "protocol": "cli",
+      "model": "gemini-3-flash",
+      "model_role": "graph",
+      "model_slot": "graph_model",
+      "configured_model": "gemini-3-flash",
+      "trace_id": "trace-xxx",
+      "latency_ms": 128
+    }
+    ```
+- **运行态最近调用记录（`AgentHostManager._last_invocations`）**：
+  - 内存中按 `model_role`（`"reply"` / `"recall"` / `"graph"`）保留最近一次调用的非敏感诊断摘要（绝不存储消息原文或凭据），通过 `active_agent.last_models_used` 暴露给观测接口与自动化测试。
+  - `audit.outbound` 表的 `model_used` 字段自动记录消息回复实际使用的 `reply_model`，确保外部代回与审计记录完全一致。
+
 ---
 
 ## 5. 连接器 1:N 独占绑定与运行时入站路由规则（硬约束 2）
@@ -784,8 +994,8 @@ flowchart TD
     SILENCE -->|静默到期且无真人介入| GATE2{"6. 路由闸门 #2 (generate 前复检)\nresolve_route(e.connector_id)"}
     GATE2 -->|静默期被解绑| UNBOUND2["audit.decision(stage='route', outcome='SKIPPED',\nreason_code='UNBOUND_CONNECTOR')\n中止发送"]
     GATE2 -->|静默期停止/切换/崩溃| NOTRUN2["audit.decision(stage='route', outcome='SKIPPED',\nreason_code='BOUND_AGENT_NOT_RUNNING')\n中止发送"]
-    GATE2 -->|绑定 Agent 仍 running| EXEC["7. 严格定向调用 bound_agent_id\nAgentRequest(agent_id=bound_agent_id)\n禁止静默降级至其他 Agent"]
-    EXEC --> SEND["8. 终检并安全外发"]
+    GATE2 -->|绑定 Agent 仍 running| EXEC["7. 严格定向调用 bound_agent_id\nAgentRequest(agent_id=bound_agent_id, model_role='reply')\n读取 reply_model，禁止静默降级至其他 Agent"]
+    EXEC --> SEND["8. 终检并安全外发（audit.outbound 记录 model_used）"]
 ```
 
 ### 5.4 各入口的可观测反馈约定
@@ -815,6 +1025,9 @@ flowchart TD
    - 因硬约束 2 明确禁止对未绑定连接器放行路由（且全新安装下未启用的 `dingtalk` 不应预绑 `mock` 造成真实配置阻力），实现时需在该测试中补充 1 行前置绑定：`runtime.hosting.bind_connector("dingtalk", "mock")`。同时在 `test_agent_hosting.py` 中独立验证未绑定的 `dingtalk` 必然返回 `UNBOUND_CONNECTOR`。
 5. **`test_api.py` 底座数量断言同步更新**：
    - `backend/tests/test_api.py` 中对 `GET /api/agents` 与 `POST /api/agents/probe` 的 `len(items)` 断言同步由 `9` 更新为 `10`（反映固定可配置底座 `qwenwork-ma` 的原生并入）。
+6. **v1.2 双模型与实时拉取向后兼容（保障既有 162 项测试零回归）**：
+   - `AgentLinkInput` 中 `reply_model` 与 `graph_model` 均为可选字段（默认 `""`）；v1.1 已有测试调用 `POST /api/agents/{id}/link` 不传双模型时完全兼容通过，且仅在校验成功后执行异步/受控超时的真实模型探测（若假脚本未实现 `models` 子命令则诚实返回 `available_models: []`，绝不导致 `/link` 失败或挂起）。
+   - `runtime.db` Schema v2 → v3 使用幂等 `ALTER TABLE` 迁移，不破坏 `SCHEMA_V1` → `SCHEMA_V2` → `SCHEMA_V3` 升级链测试；`GET /api/agents` 在保留全部 v1.1 顶层与单卡片字段的前提下增量追加 `reply_model`、`graph_model` 与 `model_catalog`。
 
 ---
 
@@ -833,6 +1046,7 @@ flowchart TD
 | `409` | `AGENT_RUNNING_MUST_STOP` | 对处于 `running` 状态的 Agent 执行编辑链接或解除链接 | `twin_id`, `agent_id`, `status`, `message` |
 | `409` | `AGENT_NOT_LINKED` | 尝试启动未链接的 Agent，或尝试将连接器绑定至未链接的 Agent | `twin_id`, `agent_id`, `status`, `message` |
 | `409` | `AGENT_HAS_BOUND_CONNECTORS` | 尝试解除仍管理着连接器的 Agent 且未传 `force: true` | `twin_id`, `agent_id`, `bound_connector_ids`, `message` |
+| `409` | `NO_RUNNING_AGENT` | **[v1.2]** 触发知识召回处理（`POST /api/knowledge/recall`）或个人图谱梳理（`POST /api/context/curate`）时，当前分身无处于 `running` 状态的 Agent | `twin_id`, `model_role`, `message` |
 | `400` | `UNSUPPORTED_PROTOCOL` | 选择了该 Agent 不支持的 `protocol` 或 `cli_mode` | `agent_id`, `protocol`, `supported_protocols`, `supported_cli_modes`, `message` |
 | `400` | `HANDSHAKE_FAILED` | 首次链接 / 编辑 / 测试校验时：ACP `initialize` 失败、CLI 连通性校验失败，或 MA OpenAPI 校验失败（环境变量未配置、401/403/404、`allowed=false`、远端 Agent 已归档、请求超时） | `agent_id`, `protocol`, `reason`, `stderr_tail` (本地), `token_configured` (MA), `upstream_code` / `upstream_trace_id` (MA，可选且已脱敏), `message` |
 | `502` | `AGENT_START_FAILED` | 启动托管进程或 MA 逻辑运行态就绪校验失败（含 Token 环境变量缺失、目标归档/不可达及 `switch: true` 切换后新 Agent 启动失败，新 Agent 已落 `error` 态） | `twin_id`, `agent_id`, `agent_status` (`"error"`), `previous_agent_id`, `previous_agent_status`, `reason`, `message` |
@@ -876,12 +1090,13 @@ flowchart TD
 
 ### 6.2 Agent 探测、链接与托管控制接口
 
-#### 1. `GET /api/agents` & `POST /api/agents/probe`
+#### 1. `GET /api/agents`、`GET /api/agents/{agent_id}`（v1.2 新增）& `POST /api/agents/probe`
 
-- `GET /api/agents`：返回当前分身的完整 Agent 视图（共 10 项：8 本地 + `mock` + `qwenwork-ma`，融合探测快照、持久化链接配置、实时托管态、只读 `token_configured` 状态位与已管理连接器）。
-- `POST /api/agents/probe`：主动触发全量本机重新探测（含 ACP `initialize` 握手探测与 CLI 模式判定），更新 `agent_probe_snapshots` 并同步本地 Agent 的 `uninstalled <-> detected` 状态；`qwenwork-ma` 固定保持 `detected`（未链接时）且不发起任何外网请求，仅刷新只读 `token_configured` 状态位。返回与 `GET /api/agents` 相同结构。
+- `GET /api/agents`：返回当前分身的完整 Agent 视图（共 10 项：8 本地 + `mock` + `qwenwork-ma`，融合探测快照、持久化链接配置、实时托管态、只读 `token_configured` 状态位、**[v1.2] 当前 `reply_model` / `graph_model`、最近探测的 `model_catalog` 摘要状态**与已管理连接器）。
+- **`GET /api/agents/{agent_id}`（v1.2 新增）**：返回单个 Agent 的完整状态对象（结构同 `GET /api/agents` 的单项，顶层附 `twin_id`，含当前 `reply_model`、`graph_model`、`link_config`、`model_catalog` 摘要/状态、`runtime` 与 `bound_connectors`）；未知 ID 返回 `404 UNKNOWN_AGENT`。
+- `POST /api/agents/probe`：主动触发全量本机重新探测（含 ACP `initialize` 握手探测与 CLI 模式判定），更新 `agent_probe_snapshots`、失效内存模型列表缓存并同步本地 Agent 的 `uninstalled <-> detected` 状态；`qwenwork-ma` 固定保持 `detected`（未链接时）且不发起任何外网请求，仅刷新只读 `token_configured` 状态位。返回与 `GET /api/agents` 相同结构。
 
-响应 `200 OK`（示例同时展示本地已运行 Agent 与固定可配置项 `qwenwork-ma`；**所有接口严禁返回 MA Token 原值**）：
+响应 `200 OK`（示例同时展示本地已运行 Agent 与固定可配置项 `qwenwork-ma`；**所有接口严禁返回 MA Token 原值，且从未探测时不捏造静态模型列表**）：
 ```json
 {
   "twin_id": "default",
@@ -895,6 +1110,12 @@ flowchart TD
     "pid": 48210,
     "started_at_ms": 1797820000000,
     "uptime_sec": 342,
+    "reply_model": "gemini-3-pro",
+    "graph_model": "gemini-3-flash",
+    "last_models_used": {
+      "reply": { "model": "gemini-3-pro", "model_role": "reply", "at_ms": 1797820210000 },
+      "graph": { "model": "gemini-3-flash", "model_role": "graph", "at_ms": 1797820280000 }
+    },
     "bound_connectors": ["dingtalk", "feishu"]
   },
   "items": [
@@ -925,12 +1146,25 @@ flowchart TD
       "ma_info": {},
       "status": "running",
       "linked": true,
+      "reply_model": "gemini-3-pro",
+      "graph_model": "gemini-3-flash",
+      "model_catalog": {
+        "available_models_count": 2,
+        "model_list_source": "cli_command",
+        "model_list_status": "ok",
+        "model_list_message": "已通过 agy models 实时获取到 2 个可用模型",
+        "fetched_at": 1797819801000,
+        "recommended_reply_model": "gemini-3-pro",
+        "recommended_graph_model": "gemini-3-flash"
+      },
       "link_config": {
         "protocol": "acp",
         "cli_mode": null,
         "binary_path": "/usr/local/bin/agy",
         "command_args": [],
-        "model": "",
+        "model": "gemini-3-pro",
+        "reply_model": "gemini-3-pro",
+        "graph_model": "gemini-3-flash",
         "reasoning_effort": "high",
         "workdir": "",
         "env_passthrough": ["GEMINI_API_KEY"],
@@ -979,6 +1213,9 @@ flowchart TD
       },
       "status": "detected",
       "linked": false,
+      "reply_model": "",
+      "graph_model": "",
+      "model_catalog": null,
       "link_config": null,
       "runtime": null,
       "bound_connectors": []
@@ -1075,15 +1312,16 @@ flowchart TD
 
 #### 3. `POST /api/agents/{agent_id}/link`（首次配置链接）
 
-- 请求体：`AgentLinkInput`（同上；`qwenwork-ma` 必填 `base_url`、`workspace_id`、`remote_agent_id`、`token_env_var`）。
-- 行为：执行真实协议握手或 MA 只读校验，成功后持久化配置并置状态为 `linked_stopped`；校验失败不落库（`qwenwork-ma` 保持 `detected`）；若该 Agent 当前为 `running`，返回 `409 AGENT_RUNNING_MUST_STOP`。
-- 响应 `200 OK`：`{"agent": <AgentItem>, "handshake": <HandshakeResult>}`。
+- 请求体：`AgentLinkInput`（同上；`qwenwork-ma` 必填 `base_url`、`workspace_id`、`remote_agent_id`、`token_env_var`；**[v1.2]** 可选传入 `reply_model` 与 `graph_model`，兼容保留旧字段 `model`）。
+- 行为：执行真实协议握手或 MA 只读校验，成功后持久化配置并置状态为 `linked_stopped`；**[v1.2] 紧接自动执行一次实时模型列表探测（等价 `?refresh=true`），刷新内存缓存并写入 `model_catalog_json`**，返回完整 `model_catalog` 供前端在连接成功后直接选择 `reply_model` 与 `graph_model`；校验失败不落库（`qwenwork-ma` 保持 `detected`）；若该 Agent 当前为 `running`，返回 `409 AGENT_RUNNING_MUST_STOP`。
+- 响应 `200 OK`：`{"agent": <AgentItem>, "handshake": <HandshakeResult>, "model_catalog": <ModelCatalogResult>}`。
+  > 说明：`POST /api/agents/{agent_id}/verify` 校验通过时亦可附带返回 `model_catalog`（通过当次传入的连接参数实时探测，不落库），便于首次链接弹窗在点击「测试握手/测试连接」后即时预览真实模型下拉选项。
 
 #### 4. `PUT /api/agents/{agent_id}/link`（编辑链接配置）
 
-- 请求体：`AgentLinkInput`。
-- 行为：若状态为 `running` 返回 `409 AGENT_RUNNING_MUST_STOP`；否则重新执行协议握手或 MA 只读校验，成功后更新持久化配置，若原状态为 `error` 则恢复为 `linked_stopped` 并清空 `last_error`。
-- 响应 `200 OK`：`{"agent": <AgentItem>, "handshake": <HandshakeResult>}`。
+- 请求体：`AgentLinkInput`（含可选 `reply_model`、`graph_model`）。
+- 行为：若状态为 `running` 返回 `409 AGENT_RUNNING_MUST_STOP`（仅修改双模型时请改用无需停机的 `PATCH /api/agents/{agent_id}/models`）；否则重新执行协议握手或 MA 只读校验，成功后更新持久化配置并刷新实时模型列表，若原状态为 `error` 则恢复为 `linked_stopped` 并清空 `last_error`。
+- 响应 `200 OK`：`{"agent": <AgentItem>, "handshake": <HandshakeResult>, "model_catalog": <ModelCatalogResult>}`。
 
 #### 5. `DELETE /api/agents/{agent_id}/link`（解除链接）
 
@@ -1128,6 +1366,91 @@ flowchart TD
 - 请求体：无需请求体（允许空体或 `{}`）。
 - 行为：优雅停止托管子进程或逻辑运行态（`running -> linked_stopped`），或清理异常态（`error -> linked_stopped`）；若已是 `linked_stopped` 则幂等返回 `200 OK`。对 `qwenwork-ma` 停止时立即向所有在途轮次调用 `POST /sessions/{session_id}/cancel` 并关闭 HTTP 客户端。已进入 IM `send_reply` 外发阶段的回复不依赖 Agent 且继续完成投递；处于 `generate` 推理阶段的请求将被安全取消且不外发。
 - 响应 `200 OK`：`{"ok": true, "twin_id": "default", "agent": <AgentItem>}`。
+
+#### 8. `GET /api/agents/{agent_id}/models`（v1.2 实时获取 / 刷新可用模型列表）
+
+- 查询参数：
+  - `refresh: bool = false`：`false` 时优先命中未过期的内存缓存（且配置指纹未变更），未命中则实时探测；`true` 时强制跳过缓存重新实时探测。
+  - `workspace: str | None = None`（全站统一工作区参数）。
+- 行为：严格按 3.7 节三协议/Mock 顺序从目标 Agent 实时获取真实模型清单，刷新内存缓存并在已链接时同步写入 `agent_configs.model_catalog_json`。未知 `agent_id` 返回 `404 UNKNOWN_AGENT`。**严禁在探测为空或失败时填充硬编码模型列表伪装成功。**
+- 响应 `200 OK`（场景 A：成功实时获取，以 `agy` CLI 为例）：
+  ```json
+  {
+    "twin_id": "default",
+    "agent_id": "agy",
+    "reply_model": "gemini-3-pro",
+    "graph_model": "gemini-3-flash",
+    "available_models": [
+      {
+        "id": "gemini-3-pro",
+        "label": "Gemini 3 Pro",
+        "description": "",
+        "tier_hint": "flagship",
+        "is_default": true,
+        "raw_source": "cli_command"
+      },
+      {
+        "id": "gemini-3-flash",
+        "label": "Gemini 3 Flash",
+        "description": "",
+        "tier_hint": "fast",
+        "is_default": false,
+        "raw_source": "cli_command"
+      }
+    ],
+    "model_list_source": "cli_command",
+    "model_list_status": "ok",
+    "model_list_message": "已通过 agy models 实时获取到 2 个可用模型",
+    "fetched_at": 1797820500000,
+    "cached": false,
+    "recommended_reply_model": "gemini-3-pro",
+    "recommended_graph_model": "gemini-3-flash"
+  }
+  ```
+- 响应 `200 OK`（场景 B：该 CLI 未提供模型查询接口，诚实返回空列表与 `null` 推荐）：
+  ```json
+  {
+    "twin_id": "default",
+    "agent_id": "dsh",
+    "reply_model": "",
+    "graph_model": "",
+    "available_models": [],
+    "model_list_source": "unavailable",
+    "model_list_status": "unsupported",
+    "model_list_message": "未从该 Agent 获取到模型列表（当前 CLI 未提供模型查询接口），请手动输入模型 ID 或点击重新获取",
+    "fetched_at": 1797820510000,
+    "cached": false,
+    "recommended_reply_model": null,
+    "recommended_graph_model": null
+  }
+  ```
+  > 注：千问办公 MA 成功调用 `GET /session-modes` 时返回 `model_list_source: "ma_openapi_session_modes"`（仅命中 `GET /agents/{id}` 的 `model.mode` 时返回 `"ma_openapi_agent"`）；`mock` 返回内置演示项并诚实标记 `model_list_source: "mock_demo"`。
+
+#### 9. `PATCH /api/agents/{agent_id}/models`（v1.2 更新双模型配置并同步运行态）
+
+- 请求体（`AgentModelsUpdateInput`，至少传入 `reply_model` 或 `graph_model` 之一；支持传空串 `""` 重置为底层默认；支持从下拉列表点选或任意手动输入的合法 `Param` 模型 ID）：
+  ```json
+  {
+    "reply_model": "gemini-3-pro",
+    "graph_model": "gemini-3-flash"
+  }
+  ```
+- 行为：
+  - 允许在 `linked_stopped`、`running` 与 `error` 状态下随时调用；未链接（`uninstalled` / `detected`）返回 `409 AGENT_NOT_LINKED`；含明文 Token 或非法字符返回 `422` 且不回显输入。
+  - 在 `_lifecycle_lock` 与 SQLite 事务内原子更新 `agent_configs`（`reply_model`、`graph_model` 及兼容镜像列 `model = reply_model`）。
+  - 若当前处于 `running`，立即按 4.5.2 节同步至内存运行态（`stream_json_daemon` 在 `reply_model` 变化时执行受控 `rotate()`；`acp` / `ma_openapi` / `oneshot_exec` / `mock` 即刻在下次请求生效），并广播 WS `agent_models_updated`。
+- 响应 `200 OK`：
+  ```json
+  {
+    "ok": true,
+    "twin_id": "default",
+    "agent_id": "agy",
+    "reply_model": "gemini-3-pro",
+    "graph_model": "gemini-3-flash",
+    "synced_to_runtime": true,
+    "agent": { "...": "AgentItem (含更新后的 reply_model / graph_model)" }
+  }
+  ```
 
 ### 6.3 连接器 1:N 独占绑定接口（双视角）
 
@@ -1290,7 +1613,10 @@ flowchart TD
       "hosted_mode": "subprocess",
       "pid": 48210,
       "started_at_ms": 1797820000000,
-      "uptime_sec": 342
+      "uptime_sec": 342,
+      "reply_model": "gemini-3-pro",
+      "graph_model": "gemini-3-flash",
+      "last_models_used": {}
     },
     "managed_connectors": [
       {
@@ -1315,6 +1641,72 @@ flowchart TD
   - `{"type": "agent_state", "twin_id": "default", "agent_id": "agy", "status": "running", "protocol": "acp", "pid": 48210, "last_error": ""}`（`qwenwork-ma` 启动时 `protocol: "ma_openapi", pid: null`）
   - `{"type": "connector_binding", "twin_id": "default", "connector_id": "dingtalk", "agent_id": "agy", "previous_agent_id": null}`
   - `{"type": "agent_action_required", "twin_id": "default", "agent_id": "qwenwork-ma", "session_id": "...", "turn_id": "...", "tool_call_id": "...", "summary": "<脱敏摘要>", "trace_id": "..."}`（MA 触发 `action_required` 时实时推送，严禁静默吞掉）
+  - `{"type": "agent_models_updated", "twin_id": "default", "agent_id": "agy", "reply_model": "gemini-3-pro", "graph_model": "gemini-3-flash", "synced_to_runtime": true}`（**[v1.2]** 双模型更新并同步运行态后实时推送）
+
+### 6.5 双模型运行态触发与诊断接口（v1.2 新增）
+
+为使知识召回处理与个人图谱梳理两条核心业务链路具备明确可控的运行态入口与可观测诊断契约（可直接被前端工作台与自动化测试调用断言），新增以下两个受同源与 JSON 校验保护的接口：
+
+1. **`POST /api/knowledge/recall`**（知识召回/重排/总结处理 → 严格使用 `reply_model`）
+   - 请求体：`{"query": "季度交付边界", "zone": "owner_self", "limit": 5}`
+   - 行为：先经 `KnowledgeIndex.search(query, zone, limit)` 检索允许披露域的片段，再以 `AgentRequest(role="knowledge_qa", model_role="recall", ...)` 调用当前分身运行中 Agent 的 **`reply_model`** 进行召回重排与总结；无运行中 Agent 返回 `409 NO_RUNNING_AGENT`。
+   - 响应 `200 OK`：
+     ```json
+     {
+       "ok": true,
+       "twin_id": "default",
+       "answer": "...",
+       "citations": ["chunk-1"],
+       "items": [{ "...": "召回片段摘要" }],
+       "agent_id": "agy",
+       "protocol": "acp",
+       "model": "gemini-3-pro",
+       "model_role": "recall",
+       "model_slot": "reply_model",
+       "diagnostics": {
+         "agent_id": "agy",
+         "protocol": "acp",
+         "model": "gemini-3-pro",
+         "model_role": "recall",
+         "model_slot": "reply_model",
+         "configured_model": "gemini-3-pro",
+         "trace_id": "...",
+         "latency_ms": 140
+       }
+     }
+     ```
+
+2. **`POST /api/context/curate`**（个人图谱梳理/实体与关系洞察抽取 → 严格使用 `graph_model`）
+   - 请求体：`{"source_text": "本周与张伟确认了 Q3 试点里程碑...", "focus": "entities_and_relations"}`（`source_text` 入参经 `redact()` 脱敏并受长度上限限制）
+   - 行为：调用 `context/curation.py`（`GraphCurator.curate()`），结合当前图谱上下文构造 `AgentRequest(role="graph_curation", model_role="graph", ...)`，强制读取当前分身运行中 Agent 的 **`graph_model`** 并透传至底层协议（CLI `--model`/`-m`、ACP `session/prompt` `model`、MA `POST /sessions` `model.mode`、Mock 记录），仅返回结构化梳理建议（不自动改写权威 Markdown）；无运行中 Agent 返回 `409 NO_RUNNING_AGENT`。
+   - 响应 `200 OK`：
+     ```json
+     {
+       "ok": true,
+       "twin_id": "default",
+       "summary": "...",
+       "proposals": {
+         "entities": [],
+         "relationships": [],
+         "insights": []
+       },
+       "agent_id": "agy",
+       "protocol": "acp",
+       "model": "gemini-3-flash",
+       "model_role": "graph",
+       "model_slot": "graph_model",
+       "diagnostics": {
+         "agent_id": "agy",
+         "protocol": "acp",
+         "model": "gemini-3-flash",
+         "model_role": "graph",
+         "model_slot": "graph_model",
+         "configured_model": "gemini-3-flash",
+         "trace_id": "...",
+         "latency_ms": 92
+       }
+     }
+     ```
 
 ---
 
@@ -1332,6 +1724,7 @@ flowchart TD
   - `uninstalled`（未识别）：默认浅灰 `.tag`
   - 协议标签：`ACP` 用 `.tag.purple`，`CLI (常驻)` / `CLI (单次)` 用 `.tag.blue`，`MA OpenAPI` 用 `.tag.teal`（新增 `.tag.teal { color: #0f766e; background: #e6f7f5; }`），`Mock` 用默认 `.tag`。
   - Token 状态胶囊（仅 MA）：`Token 已配置` 用 `.tag.green`，`Token 未配置` 用 `.tag.amber`（或默认灰），**绝不展示明文输入框或明文密钥回显**。
+  - **[v1.2] 双模型与模型来源徽标**：沿用浅色工作台语义（白色底卡 `#ffffff`、`1px solid var(--line)`、`14px` 圆角）：`回复/召回模型` 芯片采用 `.tag.purple`（旗舰标识），`图谱模型` 芯片采用 `.tag.teal`（快速经济标识）；模型列表来源徽标按真实来源诚实标注（如 `ACP 协议`、`CLI 命令`、`本地缓存`、`MA Session Modes`、`Mock 演示`、`未获取到`），异常/空列表提示条沿用 `.host-note` 浅琥珀/浅灰柔和底色。
 - **结构化错误处理（`frontend/src/ui.tsx`）**：
   ```ts
   export class ApiError extends Error {
@@ -1358,9 +1751,9 @@ flowchart TD
 
 2. **当前分身运行中 Agent 横幅（`section.card.host-banner`）**：
    - **有运行中 Agent 时**：
-     - 左侧：状态圆点 + Agent 名称 + 协议标签（`ACP` / `CLI · 常驻` / `CLI · 单次` / `MA OpenAPI` / `Mock`）+ 托管信息（`PID 48210 · 运行 05:42`、`逻辑托管 · 云端会话 · 运行 05:42` 或 `进程内托管`）。
+     - 左侧：状态圆点 + Agent 名称 + 协议标签（`ACP` / `CLI · 常驻` / `CLI · 单次` / `MA OpenAPI` / `Mock`）+ 托管信息（`PID 48210 · 运行 05:42`、`逻辑托管 · 云端会话 · 运行 05:42` 或 `进程内托管`）+ **[v1.2] 当前双模型胶囊**（`回复/召回：{reply_model || "默认"}` 与 `图谱：{graph_model || "默认"}`）。
      - 中部：「已管理连接器」芯片组（如 `钉钉`、`飞书`、`本地模拟器`；若为 0 显示提醒「暂未绑定任何连接器」）；当运行中的 `qwenwork-ma` 收到最新 `agent_action_required` 时附带琥珀色可观测提示芯片「最近轮次触发人工确认（未外发），详见审计日志」。
-     - 右侧：`管理连接器` 按钮 + `停止运行` 按钮（`POST /api/agents/{id}/stop`）。
+     - 右侧：**[v1.2] `配置双模型` 按钮（无需停机即刻生效）** + `管理连接器` 按钮 + `停止运行` 按钮（`POST /api/agents/{id}/stop`）。
    - **无运行中 Agent 时**：
      - 浅琥珀提示条：「当前分身暂无运行中的 Agent，所有入站消息将暂停代回（`BOUND_AGENT_NOT_RUNNING`）。」+ 快捷引导提示。
 
@@ -1373,15 +1766,16 @@ flowchart TD
        - 千问办公 MA（`qwenwork-ma`）：不展示本机二进制路径，展示接入形态 `云端 OpenAPI`、Token 只读状态徽标（`Token 已配置` / `Token 未配置`，不展示任何明文值）；已链接时额外展示脱敏后的远端 Agent 名称与版本号（如 `经营分析助手 · v1`）及环境变量名（如 `MA_WORKSPACE_TOKEN`）。
      - **支持协议行**：展示支持的协议标签（如本地展示 `ACP` / `CLI (常驻 / 单次)`，`qwenwork-ma` 展示 `MA OpenAPI`；已链接协议高亮边框/勾选图标）。
      - **受管连接器行**（已链接时显示）：展示当前归属该 Agent 的连接器 Tag 列表 + `+ 绑定连接器` 快捷链接按钮。
+     - **双模型摘要行（v1.2，已链接时显示）**：清晰展示当前配置的两个模型标签——`回复/召回模型：{reply_model || "未指定（默认）"}` 与 `图谱模型：{graph_model || "未指定（默认）"}`，右侧附快捷 `配置模型` 链接按钮（`linked_stopped` / `running` / `error` 状态均可直接点击打开弹窗 4）。
      - **异常条**（仅 `status === "error"` 时）：红色浅底展示 `link_config.last_error`。
      - **底部操作栏**（严格按状态机渲染）：
        - `uninstalled`：灰色说明「未在本机 PATH 中识别」，提供次级按钮 `手动指定路径`（可打开链接弹窗填写自定义 `binary_path`）。
        - `detected`：主按钮 `配置链接`（对 `qwenwork-ma` 直接打开含 `MA OpenAPI` 表单的链接弹窗）。
-       - `linked_stopped`：主按钮 `启动` + 次按钮 `编辑` + `解绑`。
-       - `running`：描边警示按钮 `停止` + `管理连接器`（`编辑` 与 `解绑` 禁用并提示「需先停止」）。
-       - `error`：主按钮 `重新启动` + `编辑配置` + `解绑`。
+       - `linked_stopped`：主按钮 `启动` + 次按钮 `配置模型` + `编辑` + `解绑`。
+       - `running`：描边警示按钮 `停止` + `配置模型`（无需停机） + `管理连接器`（`编辑` 与 `解绑` 禁用并提示「需先停止」）。
+       - `error`：主按钮 `重新启动` + `配置模型` + `编辑配置` + `解绑`。
 
-4. **弹窗 1：首次链接 / 编辑配置弹窗（`LinkAgentModal`）**：
+4. **弹窗 1：首次链接 / 编辑配置弹窗（`LinkAgentModal`，v1.2 增强双模型实时选择）**：
    - 协议选择采用单选卡片组，完整覆盖三种外部协议 + 内置 Mock：
      - **`ACP`（本地推荐）**：说明「标准 JSON-RPC 2.0 常驻会话协议，支持流式交互与精细取消」（若未探测支持则禁用并提示未检测到）。
      - **`CLI`**：展开 `运行模式` 下拉框，仅开放该 Agent 真实支持的模式（`stream_json_daemon` 常驻守护 / `oneshot_exec` 单次执行）。
@@ -1390,7 +1784,7 @@ flowchart TD
    - **当选择 `ACP` / `CLI` 时展示本地表单项**：
      - 可执行文件路径 `binary_path`（默认回填探测路径）
      - 附加启动参数 `command_args`（空格分隔）
-     - 模型 `model` 与思考档位 `reasoning_effort`（沿用现有 `datalist`）
+     - 思考档位 `reasoning_effort`（沿用现有 `datalist`）
      - 工作目录 `workdir`（留空默认使用安全隔离目录）
      - 环境变量名透传 `env_passthrough`（逗号分隔环境变量**名称**，下方附红线提示「仅填写环境变量名如 `OPENAI_API_KEY`，禁止输入密钥明文」）
      - 高级参数双列：`max_turns`（1~500）与 `timeout_sec`（1~600）
@@ -1400,9 +1794,18 @@ flowchart TD
      - `远端 Agent ID（remote_agent_id）`：UUID 输入框（链接时必填；测试连接时可留空以校验空间并预览可选远端 Agent 列表）。
      - `Token 环境变量名（token_env_var）`：默认回填 `MA_WORKSPACE_TOKEN`，右侧紧邻服务端只读状态徽标（`已配置` / `未配置`）；下方附醒目红线提示「**此处仅填写服务端环境变量名称（如 `MA_WORKSPACE_TOKEN`），严禁输入明文 Token。** Token 须由服务端受保护配置/环境变量注入，前端永不读取或回显原值」。
      - 高级参数双列：`max_turns`（1~500，控制单 MA 会话最大轮次后自动轮换新会话）与 `timeout_sec`（1~600，默认 45s，控制校验与单轮事件读取总超时）。
+   - **【v1.2 新增】双模型实时选择区块（所有协议通用，含本地 ACP/CLI、MA OpenAPI 与 Mock）**：
+     - 顶部状态栏：展示当前模型列表获取状态（`加载中` / `已获取 N 个模型` / `未获取到` / `获取失败`）+ 真实来源标签（`ACP 协议` / `CLI 命令` / `本地缓存` / `MA Session Modes` / `MA Agent 配置` / `Mock 演示` / `不可用`）+ **`重新获取模型列表`** 按钮（调用 `GET /api/agents/{id}/models?refresh=true`）。
+     - 打开弹窗（已探测本地 Agent / 已链接 Agent）或点击 `测试握手`/`测试连接` 成功后，自动填充来自服务端的真实 `available_models`；首次点击 `测试握手并链接` 若尚未填写双模型且链接成功，服务端自动返回实时 `model_catalog`，界面直接衔接双模型确认视图（或自动打开弹窗 4 供用户立即确认两个模型，预高亮真实列表中的 `recommended_reply_model` 与 `recommended_graph_model`）。
+     - 两个清晰的模型选择控件（复用共享组件 `DualModelFields`）：
+       1. **「消息回复与知识召回模型」**（字段 `reply_model`）：下方明确标注提示 **「建议选择该 Agent 旗舰模型」**；
+       2. **「个人图谱梳理模型」**（字段 `graph_model`）：下方明确标注提示 **「建议选择最快速和便宜的模型」**。
+     - **诚实交互兜底**：
+       - 当 `available_models.length > 0`：默认展示实时下拉选择框 `<select>`（每项展示 `label` + `id` + 推荐/层级提示），并在控件旁提供 `手动输入` 切换按钮，随时允许用户输入任意自定义模型 ID；
+       - 当 `available_models.length === 0`（`empty` / `unsupported` / `error`）：展示诚实原因提示条（直接渲染服务端 `model_list_message`，**绝不渲染任何硬编码假选项**），直接展示手动 `<input>` 输入框与 `重新获取模型列表` 按钮。
    - 底部双按钮：
-     - `测试握手`（MA 协议文案可显示 `测试连接`）：调用 `POST /api/agents/{id}/verify`，在弹窗内渲染实时结果框（绿色显示：ACP 协议版本/Agent Info 或 MA 准入状态、远端 Agent 名称/版本号/模型模式与耗时 ms；红色显示失败原因与脱敏诊断尾行，绝不回显 Token）。
-     - `测试握手并链接`（编辑模式为 `验证并保存`）：调用 `POST` / `PUT /api/agents/{id}/link`，成功后关闭弹窗并刷新；MA 无有效 Token 或校验失败时保留在弹窗内显示错误，底座维持 `detected` 未链接态。
+     - `测试握手`（MA 协议文案可显示 `测试连接`）：调用 `POST /api/agents/{id}/verify`，在弹窗内渲染实时结果框（绿色显示：ACP 协议版本/Agent Info 或 MA 准入状态、远端 Agent 名称/版本号/模型模式与耗时 ms，并同步刷新真实模型列表；红色显示失败原因与脱敏诊断尾行，绝不回显 Token）。
+     - `测试握手并链接`（编辑模式为 `验证并保存`）：调用 `POST` / `PUT /api/agents/{id}/link`（附 `reply_model`、`graph_model`），成功后若用户未指定模型则利用返回的 `model_catalog` 立即引导确认双模型，确认后刷新卡片；MA 无有效 Token 或校验失败时保留在弹窗内显示错误，底座维持 `detected` 未链接态。
 
 5. **弹窗 2：切换运行中 Agent 确认弹窗（`SwitchAgentModal`）**：
    - 当点击任意 Agent（含 `qwenwork-ma`）的「启动」且后端返回 `409 TWIN_AGENT_ALREADY_RUNNING` 时自动弹出。
@@ -1412,6 +1815,11 @@ flowchart TD
 6. **弹窗 3：连接器快速管理弹窗 & 强制解绑确认弹窗**：
    - 在 Agent 卡片（含已链接的 `qwenwork-ma`）点击「管理连接器」打开，列出所有连接器及其当前归属；勾选已被其他 Agent 占用的连接器时弹出独占换绑二次确认，确认后传 `reassign: true`。
    - 点击「解绑」遭遇 `409 AGENT_HAS_BOUND_CONNECTORS` 时弹出确认框，列举受影响连接器，确认后调用 `DELETE /api/agents/{id}/link?force=true`。
+
+7. **弹窗 4：配置双模型弹窗（`DualModelModal`，v1.2 新增）**：
+   - 入口：已链接 Agent 卡片上的 `配置模型` 按钮、顶部运行横幅的 `配置双模型` 按钮，或首次链接成功后的模型确认跳转；**在 `linked_stopped`、`running`、`error` 状态下均可直接打开，无需先停止 Agent**。
+   - 交互：打开后自动请求 `GET /api/agents/{id}/models`（首次链接跳转可直接复用 `/link` 返回的 `model_catalog`），展示来源徽标、获取时间与 `重新获取模型列表`（`?refresh=true`）按钮，渲染与 `LinkAgentModal` 相同的 `DualModelFields`（含「建议选择该 Agent 旗舰模型」与「建议选择最快速和便宜的模型」提示、实时下拉 + 手动输入切换、空列表诚实提示）。
+   - 保存：调用 `PATCH /api/agents/{id}/models`，运行中 Agent 提示「双模型配置已保存并立即同步到运行态」，已停止 Agent 提示「双模型配置已保存，下次启动生效」。
 
 ### 7.3 IM 连接器页（`frontend/src/Connectors.tsx`）
 
@@ -1444,7 +1852,7 @@ flowchart TD
 2. **服务状态卡片（`services`）**：
    - `Agent 底座` 行展示当前运行中托管 Agent 名称 + 协议 Tag（`ACP` / `CLI` / `MA OpenAPI` / `Mock`；若无运行中 Agent 则展示橙色 `未启动` Tag），点击直达 `#agents`。
 3. **托管 Agent 与连接器归属概览卡片（新增，位于 `dashgrid` 下方、`AuditLog` 上方）**：
-   - 左侧展示当前分身运行中的托管 Agent（名称、协议标签、托管模式：本地展示 `PID / 运行时长`，`MA OpenAPI` 展示 `逻辑托管（云端会话） / 运行时长` 与只读 `Token 已配置` 徽标、跳转 `#agents`）。
+   - 左侧展示当前分身运行中的托管 Agent（名称、协议标签、托管模式：本地展示 `PID / 运行时长`，`MA OpenAPI` 展示 `逻辑托管（云端会话） / 运行时长` 与只读 `Token 已配置` 徽标、**[v1.2] 当前 `回复/召回模型` 与 `图谱模型` 摘要标签**、跳转 `#agents`）。
    - 右侧以紧凑列表展示全部连接器及其归属与可路由状态（例如：`钉钉 → 千问办公 MA (可路由)`、`飞书 → 千问办公 MA (可路由)`、`本地模拟器 → 未绑定`），一眼识别哪些通道处于有效代回状态。
 4. **审计日志映射补充（`AuditLog`）**：
    - `stages` 新增 `route: "消息路由"`。
@@ -1498,6 +1906,16 @@ flowchart TD
 | **T30** | **MA OpenAPI** | MA 逻辑启停、在途取消、启动缺 Token 报错与重启回收 | 1) 启动 `qwenwork-ma` 校验 `hosted_mode="logical"`、`pid=None`；2) 慢推理在途期间调 `POST /stop`；3) 移除 Token 环境变量后再调 `POST /start`；4) 预置 `running` 行后重启 `Runtime` | 1) 运行态无子进程 PID；2) 桩收到 `POST /sessions/{id}/cancel`（含 `turn_id`，兼容 `202` 与 `200 noop`）且状态转 `linked_stopped`；3) 返回 `502 AGENT_START_FAILED` 并落 `error` 态；4) 重启后自动回收为 `linked_stopped` |
 | **T31** | **MA × 硬约束 1** | MA 与本地 Agent 共享分身单活与原子切换 | 1) `mock`（或 `agy`）`running` 时启动 `qwenwork-ma`（`switch=false` 与 `switch=true`）；2) `qwenwork-ma` `running` 时反向 `switch=true` 切换回 `mock`；3) 多工作区隔离（`default` 跑 `qwenwork-ma`，`other` 跑 `mock`） | `switch=false` 返回 `409 TWIN_AGENT_ALREADY_RUNNING`；双向 `switch=true` 均原子完成（切出 MA 时取消其在途轮次）且库中 `COUNT(running) == 1`；双工作区互不冲突 |
 | **T32** | **MA × 硬约束 2** | MA 1:N 独占绑定、入站端到端投递与解绑回退 `detected` | 1) 未链接时绑定连接器；2) 链接后同时绑定 `simulator`（带 `reassign=true` 抢占 `mock`）与 `dingtalk`；3) 停止态入站；4) 启动后入站走本地桩完成代回；5) `DELETE /link`（`force=false` 与 `force=true`） | 1) 返回 `409 AGENT_NOT_LINKED`；2) 1:N 独占绑定生效；3) 返回 `BOUND_AGENT_NOT_RUNNING` 不降级；4) 双通道严格经 `qwenwork-ma` 产出 `SENT`；5) `force=false` 返回 `409 AGENT_HAS_BOUND_CONNECTORS`，`force=true` 原子解绑且状态回退 `detected`（非 `uninstalled`） |
+| **T33** | **v1.2 实时模型列表** | ACP 协议模型提取与无模型字段时回退 CLI 真实探测 | 1) 假 ACP 服务端在 `initialize` / `session/new` 返回 `models`/`availableModels`/`configOptions`（模型维度）；2) 假 ACP 服务端不返回任何模型字段，但对应假 `agy` 支持 `agy models` | 1) `GET /api/agents/{id}/models` 返回 `model_list_source="acp_protocol"`、`model_list_status="ok"`，正确提取全部真实项与推荐值；2) 回退 `agy models` 并诚实标注 `model_list_source="cli_command"`（绝不伪标 `acp_protocol`），探针子进程完全回收 |
+| **T34** | **v1.2 实时模型列表** | CLI `agy models` 实时拉取与 TSV 解析 | 假 `agy` 脚本响应 `models` 输出进度提示行（`Fetching available models...`）、空白行、ANSI 转义码及多行 `model_id\tdisplay_name` TSV | 精准跳过进度行与噪声，提取全部真实模型项，`model_list_source="cli_command"`、`model_list_status="ok"`；`recommended_reply_model` 指向真实旗舰项、`recommended_graph_model` 指向真实快速/轻量项，且均属于 `available_models` |
+| **T35** | **v1.2 实时模型列表** | CLI `codex` 本地缓存 `~/.codex/models_cache.json` 解析与回退 | 1) 在隔离 `CODEX_HOME`（或 `HOME/.codex`）写入含多条 `models[]`（含不同 `priority`、`visibility="hide"` 与可见项、`slug`/`display_name`/`description`）的 `models_cache.json`；2) 删除缓存并测试假 `codex` 无/有 `models` 命令 | 1) 按 `priority` 升序仅返回 `visibility != "hide"` 的项，准确提取字段，`model_list_source="cli_local_cache"`；2) 无缓存且无命令时诚实返回 `available_models=[]`、`model_list_source="unavailable"`、`model_list_status="unsupported"`、`recommended_*=null` |
+| **T36** | **v1.2 实时模型列表** | `opencode` 及不支持模型查询的 CLI 诚实兜底与手动输入 | 1) 假 `opencode` 响应 `models` 输出多行模型 ID；2) 假 `dsh` / `claude-code` / `hermes` / `codebuddy` / `qoder` 无模型命令且无本地缓存，以及模拟命令返回空或非零错误；3) 手动输入自定义模型 ID 保存 | 1) `opencode` 返回 `cli_command` 与真实模型列表；2) 其余无真实返回时严格返回 `available_models=[]`、`model_list_source="unavailable"`、`model_list_status="unsupported" \| "empty" \| "error"`、明确中文提示且 `recommended_*=null`（绝不出现硬编码假列表）；3) 手动输入自定义 `reply_model` / `graph_model` 可正常通过 `/link` 与 `PATCH /models` 保存 |
+| **T37** | **v1.2 实时模型列表** | MA OpenAPI `GET /session-modes` / `GET /agents/{id}` 与 Mock `mock_demo` | 1) 扩展本地桩 `ma_openapi_stub.py` 支持 `GET /session-modes` 返回 `items[].{mode, name, description, default}` 并与 `GET /agents/{id}` `model.mode` 合并；2) 模拟 `/session-modes` 返回 `404` 仅保留 `/agents/{id}`；3) 模拟 Token 缺失/401；4) 查询 `GET /api/agents/mock/models` | 1) 返回 `model_list_source="ma_openapi_session_modes"` 与真实模式项，Token 零泄露；2) 回退 `model_list_source="ma_openapi_agent"`；3) 返回 `available_models=[]`、`model_list_status="error"` 且错误消息不含 Token；4) `mock` 返回演示项且诚实标注 `model_list_source="mock_demo"` |
+| **T38** | **v1.2 链接自动拉取与刷新** | 首次链接自动拉取、缓存命中与 `?refresh=true` 强制刷新 | 1) 调用 `POST /api/agents/agy/link`；2) 连续调用 `GET /api/agents/agy/models`（默认 `refresh=false`）；3) 变更假脚本输出后分别调 `refresh=false` 与 `refresh=true` | 1) `/link` 响应直接携带实时 `model_catalog` 并写入快照；2) `refresh=false` 命中内存缓存（`cached=true`，不重复拉起命令）；3) `refresh=true` 强制重新执行探测并返回最新模型列表（`cached=false`） |
+| **T39** | **v1.2 数据迁移** | SQLite Schema v2 → v3 幂等 `ALTER TABLE` 迁移与兼容 | 构造预置 Schema v2（含已有 `model="legacy-pro"`）的 `runtime.db`，初始化 `HostingStore` 升级至 v3，再手动重复执行 `_migrate_v3` | `PRAGMA user_version == 3`，`reply_model` 自动回填 `"legacy-pro"`，`graph_model == ""`，重复执行幂等无异常；`SCHEMA_V1 → v2 → v3` 全链升级通过；既有 162 项测试零回归 |
+| **T40** | **v1.2 双模型热更新** | `PATCH /api/agents/{id}/models` 在停止态与运行态生效 | 1) 对未链接 Agent 调用 `PATCH /models`；2) 对 `linked_stopped` Agent 更新双模型并重启 `Runtime`；3) 对 `running` 状态下的 `mock`、`acp`、`cli`（`stream_json_daemon` 与 `oneshot_exec`）及 `qwenwork-ma` 实时调用 `PATCH /models` | 1) 返回 `409 AGENT_NOT_LINKED`；2) 持久化不丢失，`GET /api/agents/{id}` 返回更新后的 `reply_model` / `graph_model`；3) `synced_to_runtime == true`，广播 WS `agent_models_updated`，`stream_json_daemon` 修改 `reply_model` 后受控轮换新 `pid` 且状态保持 `running`，无需停机立即生效 |
+| **T41** | **v1.2 双模型分流** | 消息回复与知识召回链路断言严格拿到 `reply_model` | 配置运行中 Agent 的 `reply_model="model-flagship"`、`graph_model="model-cheap-fast"`（跨 CLI / ACP / MA OpenAPI / Mock 四协议），分别触发入站回复生成（`model_role="reply"`）与知识召回处理（`POST /api/knowledge/recall`，`model_role="recall"`） | 底层调用真实收到 `model-flagship`（CLI `--model`/`-m`、ACP `session/prompt` `model`、MA `POST /sessions` `model.mode`、Mock 记录），返回值 `model_used` / `diagnostics.model == "model-flagship"`、`model_role in ("reply", "recall")`、`model_slot == "reply_model"`，且 `audit.outbound.model_used == "model-flagship"` |
+| **T42** | **v1.2 双模型分流** | 个人图谱梳理链路断言严格拿到 `graph_model`（与 `reply_model` 严格隔离） | 在同一运行中 Agent 上（`reply_model="model-flagship"`、`graph_model="model-cheap-fast"`），连续触发消息回复与个人图谱梳理（`Runtime.curate_graph()` / `POST /api/context/curate`，`model_role="graph"`），跨 CLI（含 `stream_json_daemon` 与 `oneshot_exec`）/ ACP / MA OpenAPI / Mock 验证；再停机后调用 `POST /api/context/curate` | 回复链路拿到 `model-flagship`（`model_role="reply"`），个人图谱梳理链路底层真实收到 `model-cheap-fast`（`model_role="graph"`、`model_slot="graph_model"`、`diagnostics.model == "model-cheap-fast"`），互不串用；无运行中 Agent 时返回 `409 NO_RUNNING_AGENT` |
 
 ### 8.2 构建、代码质量与前端验证验收清单
 
@@ -1506,14 +1924,15 @@ flowchart TD
 1. **后端静态检查与测试**：
    - `.venv/bin/ruff check backend` 通过
    - `.venv/bin/ruff format --check backend` 通过
-   - `.venv/bin/pytest -q` 全量通过（含既有 104 项及新增 `test_agent_hosting.py` 全部 T01–T32 用例，且 MA 用例 100% 跑在本地桩 `ma_openapi_stub.py` 上）
+   - `.venv/bin/pytest -q` 全量通过（含既有全部回归用例及新增 `test_agent_hosting.py` T01–T42 全部用例；CLI 模型列表用例使用隔离 `PATH`/`HOME`/`CODEX_HOME` 与假脚本，MA 用例 100% 跑在本地桩 `ma_openapi_stub.py` 上）
    - 测试结束后确认无任何遗留后台测试子进程或监听端口
 2. **前端类型检查与产物构建**：
    - `cd frontend && npm run build`（`tsc --noEmit && vite build`）零错误通过，产物输出至 `backend/twinforge/web_static/`
 3. **联调冒烟检查**：
    - 启动 `twinforge serve --host 127.0.0.1 --port 18787`，逐页核验：
-     - **运行总览**：展示当前运行中托管 Agent、协议标签（含 `MA OpenAPI` 与逻辑托管态）及全部受管连接器状态；审计列表正确显示 `UNBOUND_CONNECTOR`、`BOUND_AGENT_NOT_RUNNING`、`MA_ACTION_REQUIRED` 与 `MA_CONTENT_BLOCKED`。
-     - **Agent 底座**：运行横幅、重新探测、10 张卡片五态展示（含固定出现的「千问办公 MA」及 `Token 已配置/未配置` 只读徽标）、ACP / CLI / `MA OpenAPI` 首次链接弹窗与实时校验、409 切换确认弹窗、连接器快捷管理弹窗均交互顺畅。
+     - **运行总览**：展示当前运行中托管 Agent、协议标签（含 `MA OpenAPI` 与逻辑托管态）、当前 `回复/召回模型` 与 `图谱模型` 摘要及全部受管连接器状态；审计列表正确显示 `UNBOUND_CONNECTOR`、`BOUND_AGENT_NOT_RUNNING`、`MA_ACTION_REQUIRED` 与 `MA_CONTENT_BLOCKED`。
+     - **Agent 底座**：运行横幅（含双模型胶囊与 `配置双模型` 入口）、重新探测、10 张卡片五态展示（含固定出现的「千问办公 MA」及 `Token 已配置/未配置` 只读徽标，已链接卡片展示 `回复/召回模型` 与 `图谱模型` 标签并支持快捷修改）、首次链接弹窗与独立双模型弹窗（展示真实来源/状态徽标 + 「重新获取模型列表」按钮 + 旗舰/最快速和便宜模型提示 + 实时下拉与手动输入切换 + 空列表/不支持时诚实提示且绝不渲染伪造列表）、409 切换确认弹窗、连接器快捷管理弹窗均交互顺畅，保持浅色工作台视觉统一。
      - **IM 连接器**：模拟器路由状态条、平台连接归属 Agent（含 `千问办公 MA · MA OpenAPI`）及运行态展示、409 独占换绑确认弹窗、桌面与移动端宽度下无错位溢出。
-4. **开源卫生检查**：
+4. **开源卫生与反伪造检查**：
    - 核验新增代码、注释、测试样本与文档中不含个人姓名、私有路径、真实凭据、真实 Token 或私有项目代号；确认外部 OpenAPI 参考文件未提交进公开仓库。
+   - 核验仓库代码（前后端及 `templates.yaml`）中**不存在任何静态硬编码的第三方模型清单**充当实时探测结果。

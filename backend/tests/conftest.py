@@ -10,6 +10,18 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setenv("TWINFORGE_HOME", str(tmp_path / "home"))
     # Never invoke installed agents or use machine credentials in the test suite.
     monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    monkeypatch.delenv("TWINFORGE_CODEX_MODELS_CACHE", raising=False)
+    for name in (
+        "MA_WORKSPACE_TOKEN",
+        "MA_TEST_TOKEN",
+        "GEMINI_API_KEY",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "ANTHROPIC_API_KEY",
+    ):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture

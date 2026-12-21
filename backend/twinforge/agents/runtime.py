@@ -96,6 +96,7 @@ class CLIBackend:
         self.on_rotate = on_rotate
         self.lock = asyncio.Lock()
         self.worker = None
+        self.worker_model = ""
         self.active_subprocesses = set()
         self.turns = 0
         self.session = None
@@ -109,8 +110,8 @@ class CLIBackend:
     async def wait_exit(self):
         return await self.worker.wait()
 
-    async def spawn(self, prompt):
-        args = command(self.name, self.settings, self.stream)
+    async def spawn(self, prompt, model, *, stream=False):
+        args = command(self.name, self.settings.model_copy(update={"model": model}), stream)
         args[0] = self.binary_path
         pos = -1 if self.name == "codex" else len(args)
         args[pos:pos] = self.command_args
@@ -127,24 +128,29 @@ class CLIBackend:
     async def start(self):
         if not self.stream:
             return
-        self.worker, _ = await self.spawn("")
+        self.worker_model = self.settings.model
+        self.worker, _ = await self.spawn("", self.worker_model, stream=True)
+        self.session = None
         self.turns = 0
         try:
             await asyncio.sleep(0.2)
             if self.worker.returncode is not None:
                 raise RuntimeError("CLI 常驻进程提前退出")
         except BaseException:
-            await self.close()
+            await self._close_worker()
             raise
 
-    async def close(self):
+    async def _close_worker(self):
         worker, self.worker = self.worker, None
+        await stop_process(worker)
+
+    async def close(self):
         await asyncio.gather(
-            stop_process(worker), *(stop_process(p, graceful=False) for p in self.active_subprocesses)
+            self._close_worker(), *(stop_process(p, graceful=False) for p in self.active_subprocesses)
         )
 
-    async def oneshot(self, prompt):
-        proc, arg = await self.spawn(prompt)
+    async def oneshot(self, prompt, model):
+        proc, arg = await self.spawn(prompt, model)
         self.active_subprocesses.add(proc)
         try:
             out, _ = await proc.communicate(None if arg else prompt.encode())
@@ -163,17 +169,21 @@ class CLIBackend:
     async def rotate(self):
         self.rotating = True
         try:
-            await self.close()
+            await self._close_worker()
             await self.start()
         finally:
             self.rotating = False
             if self.on_rotate:
                 self.on_rotate(self.pid)
 
+    async def set_reply_model(self, model):
+        async with self.lock:
+            self.settings.model = model
+            if self.stream and model != self.worker_model:
+                await self.rotate()
+
     async def invoke(self, request):
         prompt = request.prompt()
-        if not self.stream:
-            return await self.oneshot(prompt)
         if (
             not self.worker
             or self.turns >= self.settings.max_turns
@@ -191,32 +201,41 @@ class CLIBackend:
                 return answer
         raise BrokenPipeError
 
+    async def _generate_stream(self, request):
+        try:
+            async with asyncio.timeout(self.settings.timeout_sec):
+                try:
+                    return await self.invoke(request)
+                except (BrokenPipeError, ConnectionResetError):
+                    if self.on_rotate:
+                        raise
+                    await self._close_worker()
+                    return await self.invoke(request)
+        except asyncio.CancelledError:
+            # A human takeover cancels just this turn. A new worker must
+            # not read the abandoned response as the next IM reply.
+            if self.on_rotate and not self.stopping and self.worker:
+                await self.rotate()
+            else:
+                await self._close_worker()
+            raise
+        except Exception:
+            await self._close_worker()
+            raise
+
     async def generate(self, request):
-        async with self.lock:
-            try:
-                async with asyncio.timeout(self.settings.timeout_sec):
-                    try:
-                        result = await self.invoke(request)
-                    except (BrokenPipeError, ConnectionResetError):
-                        if self.on_rotate or not self.stream:
-                            raise
-                        await self.close()
-                        result = await self.invoke(request)
-            except asyncio.CancelledError:
-                # A human takeover cancels just this turn. A new worker must
-                # not read the abandoned response as the next IM reply.
-                if self.stream and self.on_rotate and not self.stopping and self.worker:
-                    await self.rotate()
-                elif self.stream:
-                    await self.close()
-                raise
-            except Exception:
-                if self.stream:
-                    await self.close()
-                raise
-            result.backend = self.name
-            result.model_used = self.settings.model or self.name
-            return result
+        model = request.effective_model(self.settings.model)
+        if self.stream and model == self.settings.model:
+            async with self.lock:
+                # A queued request can straddle a controlled model rotation.
+                if model == self.settings.model:
+                    result = await self._generate_stream(request)
+                    return result.record_model(request, self.name, "cli", self.worker_model)
+
+        # This child is independent of the main worker, including during rotate().
+        async with asyncio.timeout(self.settings.timeout_sec):
+            result = await self.oneshot(request.prompt(), model)
+        return result.record_model(request, self.name, "cli", model)
 
 
 class AgentRouter:

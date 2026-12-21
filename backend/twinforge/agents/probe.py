@@ -29,6 +29,11 @@ def environment(folder, passthrough=()):
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "NO_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "all_proxy",
         "SSL_CERT_FILE",
         *passthrough,
     }
@@ -49,14 +54,14 @@ def executable(path):
             return str(candidate)
 
 
-async def inspect_command(argv, cwd, env, timeout=4.0, factory=None):
+async def inspect_command(argv, cwd, env, timeout=4.0, factory=None, *, stdout_only=False, limit=40000):
     """Bound retained output, keep draining both pipes even after reaching the cap."""
     output = bytearray()
     tail = bytearray()
 
     async def read():
         while part := await proc.stdout.read(8192):
-            output.extend(part[: 40000 - len(output)])
+            output.extend(part[: limit + 1 - len(output)])
 
     try:
         proc = await spawn(argv, cwd, env, stdin=asyncio.subprocess.DEVNULL, factory=factory)
@@ -66,7 +71,10 @@ async def inspect_command(argv, cwd, env, timeout=4.0, factory=None):
         async with asyncio.timeout(timeout):
             await asyncio.gather(read(), drain(proc.stderr, tail), proc.wait())
         err = sanitize(tail.decode(errors="replace"), env)
-        return proc.returncode == 0, sanitize(output.decode(errors="replace"), env) + "\n" + err, err
+        if stdout_only and len(output) > limit:
+            return False, "", "命令输出超出限制"
+        text = sanitize(output.decode(errors="replace"), env)
+        return proc.returncode == 0, text if stdout_only else text + "\n" + err, err
     except TimeoutError:
         return False, "", "探测超时"
     finally:

@@ -1,58 +1,56 @@
 ---
 project: twinforge
 stage: READY_FOR_REVIEW
-updated_at: 2026-12-21 15:50 +08:00
+updated_at: 2026-12-21 16:40 +08:00
 updated_by: Linux / Codex
 next_owner: maintainer
 ttl_days: 7
 ---
 
-# TwinForge Agent 托管与千问办公 MA 交接单
+# TwinForge 阶段二交接单
 
 ## 1. 当前进度
 
-已在原有图谱、静默窗口、真人介入和审计管线上实现 [Agent 托管规范 v1.1](AGENT_HOSTING_SPEC.md)。目录共 10 项，包含 8 类本地底座、内置 Mock 和固定可配置的千问办公 MA。控制台提供状态、链接校验、启停、切换、连接器归属和审计。真实 IM 默认关闭。
+已实现 [Agent 托管规范 v1.2](AGENT_HOSTING_SPEC.md) 的实时目录、双模型选择、运行态分流与热更新。保留单工作区单活、连接器独占和三段式真人介入检测。真实 IM 默认关闭。使用说明见 [README](../README.md#选择与切换双模型)。
 
-- 后端主要改动在 `agents/{host,acp,ma_openapi,probe,runtime,base}.py`、`agents/templates.yaml`、`storage/hosting.py`、`config.py`、`cli.py`、`runtime.py`、`api/`、`connectors/base.py` 和 `silence.py`。
-- 控制台修改 `Agents.tsx`、`Connectors.tsx`、`Dashboard.tsx`、`ui.tsx`、`style.css`。生产资源已同步到 `backend/twinforge/web_static/`。
-- 新增 `backend/tests/test_agent_hosting.py` 与回环 HTTP 桩 `ma_openapi_stub.py`。既有 API 和探针断言改为 10 项，钉钉已读复检用例显式绑定 Mock。
-- [README](../README.md) 已补接入步骤和 API。全仓格式检查涉及 `PRODUCT_SPEC.md` 中两个 Python 示例，仅调整格式，语法树未变。
+- `storage/hosting.py` 和 `config.py` 负责 Schema v3、配置校验、旧值回填与兼容镜像。
+- `agents/models.py`、`agents/templates.yaml` 和各协议实现负责实时探测、选项过滤、来源与推荐。`agents/host.py` 维护 300 秒内存缓存、热更新和按角色记录的最近调用。
+- `api/`、`runtime.py`、`context/curation.py` 和 `silence.py` 接通消息回复、知识召回和图谱建议。
+- 控制台的 `Agents.tsx` 与 `DualModels.tsx` 共用双模型选择区。`ui.tsx` 中的运行摘要同时用于底座页和运行总览。构建产物在 `backend/twinforge/web_static/`。
 
 ## 2. 下一步
 
-维护者可从全新工作区复核以下流程。
+维护者可用隔离工作区复核以下流程。
 
-1. 确认模拟器初始绑定运行中的 Mock。在「IM 连接器」解绑后发消息，验证 `UNBOUND_CONNECTOR`。绑定已链接但停止的 Agent 后验证 `BOUND_AGENT_NOT_RUNNING`。
-2. 在「Agent 底座」完成校验和启动。确认切换后，检查旧实例已停止、连接器归属未自动迁移。再确认换绑，在模拟器中完成一次代回。
-3. MA 仅在授权环境中注入服务端环境变量，默认名为 `MA_WORKSPACE_TOKEN`。校验工作空间、远端 Agent 和实际权限，先使用虚构内容。真实 IM 接入前核对事件、已读权限、引用投递、工具权限和数据披露范围。
+1. 打开「Agent 底座 → 配置双模型」，检查 Mock 演示来源。选择两个不同模型并保存，在模拟器触发代回。检查 `GET /api/health` 的 `active_agent.last_models_used.reply` 和 `GET /api/audit` 的 `outbound[].model_used`。
+2. 调用 `POST /api/knowledge/recall` 与 `POST /api/context/curate`，对照 `model_role`、`model_slot` 和 `diagnostics.configured_model`。通过 `PATCH /api/agents/{id}/models` 只修改一个槽位并复测。停止后两个接口均应返回 409 `NO_RUNNING_AGENT`。
+3. 在授权环境核验实际 CLI 版本、ACP 握手与 MA 权限。首次链接或编辑后检查目录来源。用「重新获取模型列表」跳过内存缓存。检查未暴露列表时的原因、手动输入和重试。仅使用虚构材料试运行。
 
 ## 3. 已做决定
 
-- 每个本地工作区对应一个分身。`runtime.db` 独立存储托管状态，使用 WAL、外键、部分唯一索引和连接器唯一约束。v1 升级 v2 时事务重建配置表并检查外键。旧版主底座、模型参数和已启用通道只在首次引导时迁移。
-- `GET /api/agents` 和 `POST /api/agents/probe` 返回能力、链接、运行和归属信息。通过 `/api/agents/{id}/verify`、`/link`、`/start`、`/stop` 管理生命周期。旧 `PUT /api/agents` 继续同步配置，入站严格按绑定路由。
-- `TWIN_AGENT_ALREADY_RUNNING` 和 `CONNECTOR_ALREADY_BOUND` 均返回 409。显式传 `switch: true` 切换运行实例，传 `reassign: true` 换绑。连接器视角使用 `/api/connectors/{cid}/binding`，Agent 视角使用 `/api/agents/{id}/connectors`，批量分配全成功或全回滚。
-- MA 使用 `qwenwork-ma` 和 `ma_openapi`。被动探测不联网，首次链接只读校验准入、空间列表及目标详情。只存凭据变量名，实时返回是否已配置。会话按本地对话隔离，停止时按轮次取消。人工确认触发脱敏状态和 WebSocket 告警，拒绝代答并取消该轮。人工确认和内容撤回均记入审计，零外发。
-- 控制台订阅 `agent_state`、`connector_binding`、`agent_action_required`。平台是否就绪与路由是否有效独立显示。
+- `runtime.db` 从 v1 先升级至 v2，再按缺失列执行幂等迁移。旧 `model` 回填至 `reply_model`，后续写入持续同步。图谱模型独立，空串交给协议默认值。旧版 `PUT /api/agents` 同步回复模型并保留图谱配置。
+- `verify` 实时预览且不落库。`POST/PUT .../link` 强制探测并返回目录。列表与单项详情使用摘要。进程重启、缓存过期、重探测、解绑或强制刷新后重新获取，不用 SQLite 快照代替实时查询。没有有效项时返回空列表和两个空推荐值。
+- ACP 读取握手、会话或显式声明的模型能力，回退 CLI 时保留真实来源。CLI 读取声明的命令或 Codex 官方缓存。MA 只读查询会话模式与远端 Agent 配置。数据库仅保存凭据变量名，模拟演示源限 Mock。
+- `reply` 和 `recall` 走 `reply_model`，`graph` 走 `graph_model`。常驻 CLI 的回复模型变更触发受控轮换，不同模型通过独立、受跟踪的单次进程执行。ACP 与 MA 按会话和模型隔离。`agent_models_updated` 通知工作区内的控制台刷新。
+- 知识召回遵循披露域，图谱梳理先脱敏，最多接受 12000 字符，仅返回建议。诊断只记录模型、角色、协议、调用标识与时间等，不含提示正文。
 
 ## 4. 验证结果
 
-- `.venv/bin/pytest -q` 全量 162 项通过，其中 108 项既有测试、54 项托管测试。覆盖规范 T01–T32 及受理回包延迟、旧会话终止、撤回、失败轮次、回显拦截和进程回收等边界。
-- `ruff check`、`ruff format --check` 在根目录和 `backend` 均通过。`pip check`、`git diff --check` 通过。指定隐私词扫描含未跟踪文件，零匹配。
-- `cd frontend && npm run build` 通过，入口引用与实际 JS、CSS 文件一致。
-- 使用隔离目录、临时 ACP / CLI 脚本和本机 MA 桩，在 `127.0.0.1:18787` 实测。Chrome 检查 320 至 1400 像素宽度，实操三种协议链接、409 切换与换绑、模拟器代回、人工确认、内容撤回、强制解绑及两类路由拦截。已停服，未发现遗留测试进程或监听端口。
+- `.venv/bin/pytest` 全量 198 项通过，含 90 项托管测试。v1.2 新增 36 项，覆盖 T33–T42，含协议实参、代理传递、快照和 TTL、迁移、进程轮换、WebSocket、审计、跨工作区隔离与异常路径。
+- `.venv/bin/ruff check backend`、`.venv/bin/ruff format --check backend`、`.venv/bin/pip check`、`git diff --check` 通过。含未跟踪文件的指定隐私词、凭据特征与外部参考文件名扫描无命中。
+- `cd frontend && npm run build` 通过。核对入口引用与 JS、CSS 文件一致。额外构建 wheel 并隔离安装，检查示例图谱、静态页面、双模型配置、召回与梳理接口。
+- 在隔离目录启动 `127.0.0.1:18787`，只使用临时脚本、回环 MA 桩与合成凭据。Chrome 检查 320 至 1400 像素的八种宽度，实操首次确认、刷新、手动输入、空列表、热更新、409 切换与换绑、模拟代回及四类审计提示。已停服。
 
 ## 5. 分支和提交
 
-`main` 分支，基线 `47bc44d`。工作树保留原有半成品及本轮实现，未暂存、未提交、未推送。验收时请一并检查未跟踪的托管规范、源码、测试与新散列资源，以及旧资源的删除记录。外部接口参考资料不随仓库分发。
+`main` 分支，基线 `edb1149`。保留任务开始时已有的规范改动。项目与共享交接均仅本地更新，未暂存、未提交、未推送。验收时请纳入新增模块、静态资源以及旧散列资源的删除记录。额外安装包在 Git 忽略的 `.local-test/dist/` 下。
 
 ## 6. 阻塞项与风险
 
-本地验收无阻塞。真实 CLI 登录、MA 权限、模型行为、真实 IM 收发及部署环境长期稳定性尚未验证。启动外部底座会将所需消息与上下文交给对应服务。默认轮询，服务端环境变量 `TWINFORGE_MA_SSE=1` 可开启 SSE。上游撤回通知只在实时流提供，断线后不会重播。网络中断时远端取消结果可能需要人工核对。
-
-切换目标未链接时保留旧实例。目标已链接但启动失败时，旧实例已停止，目标进入异常态，需手动重新启动可用底座。重启不会自动恢复外部进程或 MA 会话。
+本地验收无阻塞。真实账号、远端权限、实际可用额度和长期运行稳定性尚未验证。选用外部底座时，模型请求会携带相应材料与上下文。留空时诊断以底座标识表示默认模型，Mock 使用角色对应的演示值。常驻 CLI 轮换失败会保留新配置并进入异常态，需修正配置后重启。服务重启不会自动拉起外部 Agent。
 
 ## 7. 流程签核记录
 
-- [x] 已按托管规范 v1.1 实施
-- [x] Codex 本地自测完成
-- [ ] 维护者验收与合并
+- [x] 已按托管规范 v1.2 实施
+- [x] Codex 本地自测和打包完成
+- [ ] 维护者验收与提交

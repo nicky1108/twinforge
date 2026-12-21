@@ -12,7 +12,15 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    field_validator,
+    model_validator,
+)
 
 from twinforge.privacy import redact
 
@@ -31,6 +39,17 @@ AgentName = Literal[
     "qwenwork-ma",
 ]
 ProtocolType = Literal["acp", "cli", "mock", "ma_openapi"]
+ModelRole = Literal["reply", "recall", "graph"]
+ModelListSource = Literal[
+    "acp_protocol",
+    "cli_command",
+    "cli_local_cache",
+    "ma_openapi_session_modes",
+    "ma_openapi_agent",
+    "mock_demo",
+    "unavailable",
+]
+ModelListStatus = Literal["ok", "empty", "error", "unsupported"]
 CLIMode = Literal["stream_json_daemon", "oneshot_exec"]
 AgentLifecycleStatus = Literal["uninstalled", "detected", "linked_stopped", "running", "error"]
 EnvVarName = Annotated[str, Field(pattern=r"^[A-Z_][A-Z0-9_]{0,63}$")]
@@ -41,6 +60,17 @@ MA_BASE_URL = "https://managed-agent.qwenwork.cn/v1/managed-agent"
 MA_TOKEN_ENV = "MA_WORKSPACE_TOKEN"
 Target = Literal["dingtalk", "feishu", "simulator"]
 Param = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._:/@+-]{0,119}$|^$")]
+
+
+def validate_model_id(value: str) -> str:
+    if redact(value) != value or re.search(
+        r"(?i)^(?:sk-|gh[pousr]_|github_pat_|xox[bp]-|eyJ[\w-]+\.)", value
+    ):
+        raise ValueError("模型 ID 不能包含凭据")
+    return value
+
+
+ModelId = Annotated[Param, AfterValidator(validate_model_id)]
 
 
 def resolve(ref: str) -> str:
@@ -84,7 +114,7 @@ class GlobalConfig(Config):
 
 
 class AgentSettings(Config):
-    model: Param = ""
+    model: ModelId = ""
     effort: Param = ""
     max_turns: int = Field(25, ge=1, le=500)
     timeout_sec: float = Field(45, gt=0, le=600)
@@ -117,12 +147,25 @@ def normalize_ma_base_url(value: str) -> str:
     return url
 
 
+class AgentModelsUpdateInput(Config):
+    reply_model: ModelId = ""
+    graph_model: ModelId = ""
+
+    @model_validator(mode="after")
+    def require_slot(self):
+        if not self.model_fields_set:
+            raise ValueError("请至少提供一个模型槽位")
+        return self
+
+
 class AgentLinkInput(Config):
     protocol: ProtocolType
     cli_mode: CLIMode | None = None
     binary_path: str = ""
     command_args: list[str] = []
-    model: Param = ""
+    model: ModelId = ""
+    reply_model: ModelId = ""
+    graph_model: ModelId = ""
     reasoning_effort: Param = ""
     workdir: str = ""
     env_passthrough: list[EnvVarName] = []
@@ -155,7 +198,7 @@ class AgentLinkInput(Config):
     @classmethod
     def safe_arguments(cls, args):
         forbidden = re.compile(
-            r"(?i)(?:^|\s)(?:-c|--(?:continue|remote-control|dangerously-skip-permissions|"
+            r"(?i)(?:^|\s)(?:-c|-m|--(?:model|continue|remote-control|dangerously-skip-permissions|"
             r"[\w-]*(?:token|api[-_]?key|password|secret|cookie|authorization))|bearer)(?:[=\s]|$)"
         )
         for arg in args:
@@ -182,6 +225,8 @@ class AgentLinkInput(Config):
 
     @model_validator(mode="after")
     def mode_matches_protocol(self):
+        self.reply_model = self.reply_model or self.model
+        self.model = self.reply_model
         if (self.protocol == "cli") != (self.cli_mode is not None):
             raise ValueError("仅 CLI 协议必须指定运行模式")
         if self.protocol == "ma_openapi":
@@ -201,6 +246,7 @@ class AgentLinkInput(Config):
                     for v in (
                         self.base_url,
                         self.model,
+                        self.graph_model,
                         self.reasoning_effort,
                         self.token_env_var,
                         self.workspace_id,

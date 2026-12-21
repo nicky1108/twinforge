@@ -1,22 +1,30 @@
 agy:
+  models_command: [models]
+  models_parser: tsv
   display_name: agy
   acp_candidates: [[acp, --stdio, --sandbox], [--acp]]
   cli_modes: [stream_json_daemon, oneshot_exec]
   env_passthrough_defaults: [GEMINI_API_KEY]
   binary: agy
 codex:
+  models_command: [models]
+  models_parser: auto
+  local_models_cache: models_cache.json
   display_name: Codex
   acp_candidates: [[acp, --stdio, --sandbox], [--acp]]
   cli_modes: [oneshot_exec]
   env_passthrough_defaults: [OPENAI_API_KEY, CODEX_API_KEY]
   binary: codex
 claude-code:
+  models_parser: auto
   display_name: Claude Code
   acp_candidates: [[acp, --stdio, --sandbox], [--acp]]
   cli_modes: [stream_json_daemon, oneshot_exec]
   env_passthrough_defaults: [ANTHROPIC_API_KEY]
   binary: claude
 opencode:
+  models_command: [models]
+  models_parser: auto
   display_name: OpenCode
   acp_candidates: [[acp, --stdio, --sandbox], [--acp]]
   cli_modes: [oneshot_exec]
@@ -26,6 +34,7 @@ opencode:
   model: --model
   effort: --variant
 hermes:
+  models_parser: auto
   display_name: Hermes
   acp_candidates: [[acp, --stdio, --sandbox], [--acp]]
   cli_modes: [oneshot_exec]
@@ -35,6 +44,7 @@ hermes:
   model: --model
   effort: --reasoning-effort
 dsh:
+  models_parser: auto
   display_name: dsh
   acp_candidates: [[acp, --stdio, --sandbox], [--acp]]
   cli_modes: [oneshot_exec]
@@ -44,6 +54,7 @@ dsh:
   model: --model
   effort: --effort
 codebuddy:
+  models_parser: auto
   display_name: CodeBuddy
   acp_candidates: [[acp, --stdio, --sandbox], [--acp]]
   cli_modes: [oneshot_exec]
@@ -53,6 +64,7 @@ codebuddy:
   model: --model
   effort: --effort
 qoder:
+  models_parser: auto
   display_name: Qoder
   acp_candidates: [[acp, --stdio, --sandbox], [--acp]]
   cli_modes: [oneshot_exec]

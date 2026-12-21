@@ -21,6 +21,12 @@ class MAStub:
         self.access = 200
         self.allowed = True
         self.detail = 200
+        self.modes_status = 200
+        self.modes = [
+            {"mode": "performance", "name": "高性能", "description": "综合处理", "default": True},
+            {"mode": "fast", "name": "快速"},
+        ]
+        self.agent_mode = "performance"
         self.archived = False
         self.delay = 0
         self.submit_delay = 0
@@ -93,6 +99,8 @@ class MAStub:
         if path == "/access":
             time.sleep(self.delay)
             return self.access, {"allowed": self.allowed}
+        if path == "/session-modes":
+            return self.modes_status, {"items": self.modes}
         if path.startswith("/agents"):
             if params.get("workspace_id") != self.workspace:
                 return 422, {}
@@ -100,7 +108,7 @@ class MAStub:
                 "id": self.agent,
                 "version": 1,
                 "name": "示例助手",
-                "model": {"mode": "performance"},
+                "model": {"mode": self.agent_mode},
                 "agent_version_id": str(uuid4()),
                 "archived_at": "archived" if self.archived else None,
             }

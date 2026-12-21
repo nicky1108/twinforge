@@ -11,8 +11,18 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import Field, ValidationError, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from twinforge.config import AgentLinkInput, AgentName, Config, Routing, Settings, Slug, Workspace
+from twinforge.config import (
+    AgentLinkInput,
+    AgentModelsUpdateInput,
+    AgentName,
+    Config,
+    Routing,
+    Settings,
+    Slug,
+    Workspace,
+)
 from twinforge.connectors import TrustZone
+from twinforge.context.curation import MAX_SOURCE
 from twinforge.knowledge import ONLINE, KnowledgeSource
 from twinforge.knowledge import Scope as Disclosure
 from twinforge.registry import Entry, ProjectionCompiler, Scope
@@ -40,6 +50,17 @@ class Simulation(Config):
 
 class StartRequest(Config):
     switch: bool = False
+
+
+class RecallInput(Config):
+    query: str = Field(min_length=1, max_length=4000, pattern=r"\S")
+    zone: TrustZone = TrustZone.OWNER_SELF
+    limit: int = Field(5, ge=1, le=20)
+
+
+class CurationInput(Config):
+    source_text: str = Field(min_length=1, max_length=MAX_SOURCE, pattern=r"\S")
+    focus: str = Field("entities_and_relations", max_length=100)
 
 
 class BindingInput(Config):
@@ -290,11 +311,23 @@ def create_app(home: Path | None = None):
             raise ValueError("主备底座不能相同")
         if r.scheduler.pending or r.scheduler.sending:
             raise HTTPException(409, "请待当前会话处理完毕后切换")
+        await r.hosting.sync_profiles(body.profiles)
         r.ws.agents = body
         settings.save(r.ws)
-        r.hosting_store.sync_profiles(body.profiles)
         await r.router.configure(body)
         return r.agents()
+
+    @app.get("/api/agents/{agent_id}")
+    async def agent(agent_id: str, r: Local):
+        return {"twin_id": r.ws.workspace_id, **r.hosting.item(agent_id)}
+
+    @app.get("/api/agents/{agent_id}/models")
+    async def models(agent_id: str, r: Local, refresh: bool = False):
+        return await r.hosting.get_models(agent_id, refresh)
+
+    @app.patch("/api/agents/{agent_id}/models")
+    async def update_models(agent_id: str, body: AgentModelsUpdateInput, r: Local):
+        return await r.hosting.update_models(agent_id, **body.model_dump(exclude_unset=True))
 
     @app.post("/api/agents/{agent_id}/verify")
     async def verify(agent_id: str, body: AgentLinkInput, r: Local):
@@ -351,6 +384,14 @@ def create_app(home: Path | None = None):
             "agent_id": agent_id,
             "connector_id": connector_id,
         }
+
+    @app.post("/api/context/curate")
+    async def curate(body: CurationInput, r: Local):
+        return await r.curate_graph(body.source_text, body.focus)
+
+    @app.post("/api/knowledge/recall")
+    async def knowledge_recall(body: RecallInput, r: Local):
+        return await r.recall_knowledge(body.query, body.zone, body.limit)
 
     @app.get("/api/context/graph")
     def graph(r: Local):

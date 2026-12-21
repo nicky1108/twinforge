@@ -16,6 +16,26 @@ from .base import decode
 PIPE = asyncio.subprocess.PIPE
 
 
+class ACPMethodUnsupported(RuntimeError):
+    pass
+
+
+def model_config_option(payload):
+    return next(
+        (
+            option
+            for option in payload.get("configOptions") or []
+            if isinstance(option, dict) and "model" in (option.get("category"), option.get("id"))
+        ),
+        None,
+    )
+
+
+def declares(capabilities, *keys):
+    # ACP capabilities can be advertised by an empty object as well as true.
+    return any(capabilities.get(key) is True or isinstance(capabilities.get(key), dict) for key in keys)
+
+
 async def finish(coro):
     """Do not let request cancellation interrupt cleanup or leave a detached task."""
     task = asyncio.ensure_future(coro)
@@ -158,6 +178,8 @@ class ACPClient:
         self.session = self.session_id = None
         self.turns = 0
         self.capabilities = {}
+        self.initial_models = {}
+        self.session_models = {}
 
     @property
     def pid(self):
@@ -190,6 +212,11 @@ class ACPClient:
                 raise RuntimeError("ACP initialize 缺少协议信息")
             data = _metadata(data, self.env)
             self.capabilities = data.get("agentCapabilities") or {}
+            self.initial_models = {
+                k: data[k]
+                for k in ("models", "availableModels", "currentModelId", "configOptions")
+                if k in data
+            }
             return ACPHandshakeResult(
                 ok=True,
                 protocol_version=data.get("protocolVersion"),
@@ -249,6 +276,8 @@ class ACPClient:
             if frame.get("id", 1 if expected == 1 else None) != expected:
                 continue
             if "error" in frame:
+                if frame["error"].get("code") == -32601:
+                    raise ACPMethodUnsupported("ACP 不支持该方法")
                 raise RuntimeError(
                     "ACP 请求失败 · "
                     + sanitize(str(frame["error"].get("message", "协议错误")), self.env)[:300]
@@ -258,15 +287,66 @@ class ACPClient:
             raise RuntimeError("ACP 响应格式错误")
         raise BrokenPipeError("ACP 进程退出")
 
+    async def new_session(self):
+        result = await self._call("session/new", {"cwd": str(self.cwd), "mcpServers": []})
+        self.session_models = _metadata(
+            {
+                k: result[k]
+                for k in (
+                    "models",
+                    "availableModels",
+                    "currentModelId",
+                    "configOptions",
+                    "agentCapabilities",
+                    "sessionCapabilities",
+                )
+                if k in result
+            },
+            self.env,
+        )
+        return result.get("sessionId")
+
+    async def list_models(self):
+        return _metadata(await self._call("models/list", {}), self.env)
+
+    async def _set_model(self, model):
+        caps = (
+            self.capabilities,
+            self.capabilities.get("sessionCapabilities") or {},
+            self.session_models.get("sessionCapabilities") or {},
+        )
+        option = next(
+            (
+                opt
+                for data in (self.session_models, self.initial_models, self.capabilities)
+                if (opt := model_config_option(data))
+            ),
+            None,
+        )
+        params = {"sessionId": self.session_id}
+        with suppress(ACPMethodUnsupported):
+            if option or any(
+                declares(c, "setConfigOption", "set_config_option", "session/set_config_option")
+                for c in caps
+            ):
+                await self._call(
+                    "session/set_config_option",
+                    {**params, "configId": (option or {}).get("id") or "model", "value": model},
+                )
+            elif any(declares(c, "setModel", "set_model", "session/set_model") for c in caps):
+                await self._call("session/set_model", {**params, "modelId": model})
+
     async def _session(self, key):
         if self.session_id and self.session == key and self.turns < self.settings.max_turns:
             return
         if self.session_id and self.capabilities.get("sessionCapabilities", {}).get("close"):
             await self._call("session/close", {"sessionId": self.session_id})
-        result = await self._call("session/new", {"cwd": str(self.cwd), "mcpServers": []})
-        if not result.get("sessionId"):
+        self.session = None
+        self.session_id = await self.new_session()
+        if not self.session_id:
             raise RuntimeError("ACP 未返回会话 ID")
-        self.session_id = result["sessionId"]
+        if key[1]:
+            await self._set_model(key[1])
         self.session = key
         self.turns = 0
 
@@ -280,17 +360,19 @@ class ACPClient:
         self.session = None
 
     async def generate(self, request):
+        model = request.effective_model(self.settings.model)
         async with self.lock:
             chunks = []
             prompting = False
             try:
                 async with asyncio.timeout(self.settings.timeout_sec):
-                    await self._session(request.session)
+                    await self._session((request.session, model))
                     prompting = True
                     response = await self._call(
                         "session/prompt",
                         {
                             "sessionId": self.session_id,
+                            **({"model": model} if model else {}),
                             "prompt": [{"type": "text", "text": request.prompt()}],
                         },
                         chunks,
@@ -308,15 +390,13 @@ class ACPClient:
             result = decode(text)
             if not result:
                 raise ValueError("缺少结构化结果")
-            result.backend = self.name
-            result.model_used = self.settings.model or self.name
-            return result
+            return result.record_model(request, self.name, "acp", model)
 
 
-async def probe_acp_initialize(argv, cwd, env, timeout=5.0, process_factory=None):
+async def probe_acp_initialize(argv, cwd, env, timeout=5.0, process_factory=None, *, on_ready=None):
     client = ACPClient(argv, cwd, env, process_factory=process_factory)
     try:
-        return await client.start(timeout)
+        handshake = await client.start(timeout)
     except (
         OSError,
         TimeoutError,
@@ -337,5 +417,9 @@ async def probe_acp_initialize(argv, cwd, env, timeout=5.0, process_factory=None
             error=sanitize(reason, env)[:400],
             stderr_tail=sanitize(client.tail.decode(errors="replace"), env)[-8192:],
         )
+    else:
+        if on_ready:
+            await on_ready(client)
+        return handshake
     finally:
         await client.close()

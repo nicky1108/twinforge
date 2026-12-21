@@ -1,13 +1,16 @@
 import asyncio
+from uuid import uuid4
 
-from twinforge.agents import AgentHostManager, AgentRouter
+from twinforge.agents import AgentHostManager, AgentRequest, AgentRouter
 from twinforge.config import Settings, Workspace
 from twinforge.connectors import ConnectorRegistry
 from twinforge.connectors.dingtalk import DingTalkConnector
 from twinforge.connectors.feishu import FeishuConnector
 from twinforge.connectors.simulator import Simulator
 from twinforge.context import ContextEngine
+from twinforge.context.curation import GraphCurator
 from twinforge.knowledge import KnowledgeIndex
+from twinforge.privacy import redact
 from twinforge.registry import Registry
 from twinforge.silence import SilenceScheduler
 from twinforge.storage import Audit, HostingStore
@@ -54,6 +57,38 @@ class Runtime:
         await self.scheduler.shutdown()
         await self.hosting.shutdown()
         await self.router.close()
+
+    async def recall_knowledge(self, query, zone="owner_self", limit=5):
+        query = redact(query)[:4000]
+        hits = self.knowledge.search(query, zone, min(limit, 20))
+        items = [
+            {key: redact(hit[key]) for key in ("chunk_id", "title", "snippet", "source_name")}
+            for hit in hits
+        ]
+        request = AgentRequest(
+            workspace_id=self.ws.workspace_id,
+            trace_id=uuid4().hex,
+            session=f"knowledge_qa/{zone}",
+            role="knowledge_qa",
+            model_role="recall",
+            system_instructions="仅依据提供的知识片段按相关性重排并回答，citations 填入所引用的片段 ID。无依据时说明不足。",
+            user_payload=query,
+            context_blocks=[
+                {"id": item["chunk_id"], "layer": "knowledge", "text": item["snippet"]}
+                for item in items
+            ],
+        )
+        result = await self.hosting.generate_for_role("recall", request)
+        allowed = {item["chunk_id"] for item in items}
+        return {
+            **result.metadata(request.workspace_id),
+            "answer": redact(result.reply_text) if result.action == "reply" else "",
+            "citations": [key for key in result.citations if key in allowed],
+            "items": items,
+        }
+
+    async def curate_graph(self, source_text, focus="entities_and_relations"):
+        return await GraphCurator(self.graph, self.hosting).curate(source_text, focus)
 
     def health(self):
         return {

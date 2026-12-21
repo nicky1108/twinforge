@@ -1754,3 +1754,84 @@ label.quick-owner {
     animation: none;
   }
 }
+
+/* Dual model selection in the hosting console and running summary. */
+.model-tags {
+  gap: 6px;
+  max-width: 100%;
+}
+.model-tags .tag {
+  max-width: 100%;
+  min-width: 0;
+}
+.model-tags .tag span {
+  min-width: 0;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.agent-models {
+  gap: 8px;
+}
+.agent-models .model-tags {
+  flex: 1 1 160px;
+}
+.agent-models .link {
+  margin-left: auto;
+}
+.dual-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--back);
+}
+.models-only .dual-fields {
+  padding: 0;
+  background: white;
+  border: none;
+}
+.model-tools,
+.model-field > .row {
+  justify-content: space-between;
+  gap: 6px;
+}
+.model-tools button {
+  padding: 5px 10px;
+}
+.catalog-status {
+  gap: 6px 10px;
+  font-variant-numeric: tabular-nums;
+}
+.model-field {
+  min-width: 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.model-field label {
+  color: var(--ink);
+  font-weight: 600;
+}
+.model-field select,
+.model-field input {
+  margin-top: 7px;
+  text-overflow: ellipsis;
+  padding: 9px 10px;
+}
+.model-field select + small {
+  margin-top: 4px;
+}
+@media (max-width: 460px) {
+  .dual-fields {
+    padding: 12px;
+  }
+  .host-banner > .row button {
+    padding: 7px 9px;
+  }
+  .model-field input::placeholder {
+    font-size: 12px;
+  }
+}
