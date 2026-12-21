@@ -143,6 +143,25 @@ def test_real_environment(tmp_path, monkeypatch):
     assert not set(cli.SYSTEM_CLI_BIN_DIRS).intersection(cli.candidate_bin_dirs(tmp_path))
 
 
+def test_cli_preserves_session_environment(tmp_path, monkeypatch):
+    session = {
+        "TMPDIR": "/var/folders/ab/example/T/",
+        "TEMP": "/tmp/temporary",
+        "TMP": "/tmp/scratch",
+        "XDG_RUNTIME_DIR": "/run/user/501",
+        "USER": "demo-user",
+        "LOGNAME": "demo-login",
+    }
+    for key, value in session.items():
+        monkeypatch.setenv(key, value)
+
+    env = cli.cli_subprocess_env(tmp_path)
+    assert {key: env[key] for key in session} == session
+    assert session.keys().isdisjoint(cli._cli_filters(env))
+    line = " ".join(session.values())
+    assert sanitize(line, session) == line
+
+
 async def test_cli_environment_redacts_only_sensitive_values(runtime, tmp_path, monkeypatch):
     ordinary = {
         "TZ": "UTC",

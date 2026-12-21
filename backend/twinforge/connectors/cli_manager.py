@@ -144,6 +144,13 @@ def cli_subprocess_env(home: Path, *, extra_path_dirs: Sequence[Path] = ()) -> d
         "LANG",
         "LC_ALL",
         "TZ",
+        # dws looks for the macOS event bus socket under the session's TMPDIR.
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "XDG_RUNTIME_DIR",
+        "USER",
+        "LOGNAME",
         "SSL_CERT_FILE",
         "NODE_EXTRA_CA_CERTS",
         "DWS_CONFIG_DIR",
