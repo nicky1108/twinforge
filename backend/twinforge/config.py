@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import secrets
+import unicodedata
 from datetime import datetime, time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -317,10 +318,8 @@ DEFAULT_BADGE = "[AI分身代回]"
 
 
 def validate_reply_badge_text(value: str, *, enabled=True) -> str:
-    if re.search(
-        r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]|</?untrusted_im_payload",
-        value,
-        re.IGNORECASE,
+    if any(unicodedata.category(c) in {"Cc", "Cf", "Zl", "Zp"} for c in value) or re.search(
+        r"</?untrusted_im_payload", value, re.IGNORECASE
     ):
         raise ValueError("回复标签文案不能包含换行、控制字符或消息边界")
     cleaned = " ".join(value.split())
@@ -333,6 +332,8 @@ def validate_reply_badge_text(value: str, *, enabled=True) -> str:
         cleaned,
     ):
         raise ValueError("回复标签文案不能包含凭据")
+    if re.search(r"(?:^|[\s\[【(（])(?:[a-zA-Z]:[\\/]|~/|/|\\\\)[^/\\\s]+[/\\]", cleaned):
+        raise ValueError("回复标签文案不能包含本地路径")
     return _reject_secret(cleaned, "回复标签文案")
 
 
@@ -348,10 +349,54 @@ class ReplyBadgeUpdate(Config):
         return self
 
 
-class Policy(ReplyBadgeUpdate):
+class BadgePolicy(ReplyBadgeUpdate):
     reply_badge_enabled: bool = True
     reply_badge_text: str = DEFAULT_BADGE
     legacy_reply_badges: list[str] = Field(default_factory=list)
+
+    @field_validator("legacy_reply_badges", mode="before")
+    @classmethod
+    def clean_legacy_badges(cls, values):
+        result = []
+        for value in values if isinstance(values, list) else []:
+            if not isinstance(value, str):
+                continue
+            try:
+                badge = validate_reply_badge_text(value)
+            except ValueError:
+                continue
+            if badge in result:
+                result.remove(badge)
+            result.append(badge)
+        return result[-10:]
+
+
+TakeoverDetectionMode = Literal["owner_reply", "owner_read"]
+
+
+class ConnectorReplyPolicy(BadgePolicy):
+    silence_seconds: float = Field(30, gt=0, le=600)
+    pause_on_owner_takeover: bool = True
+    takeover_pause_seconds: int = Field(1800, ge=1, le=86400)
+    takeover_detection_mode: TakeoverDetectionMode = "owner_reply"
+
+
+class ConnectorReplyPolicyUpdate(Config):
+    silence_seconds: float | None = Field(None, strict=True, ge=1, le=600)
+    pause_on_owner_takeover: bool | None = Field(None, strict=True)
+    takeover_pause_seconds: int | None = Field(None, strict=True, ge=1, le=86400)
+    takeover_detection_mode: TakeoverDetectionMode | None = None
+    reply_badge_enabled: bool | None = Field(None, strict=True)
+    reply_badge_text: str | None = None
+
+    @model_validator(mode="after")
+    def require_changes(self):
+        if not self.model_fields_set or any(getattr(self, k) is None for k in self.model_fields_set):
+            raise ValueError("请提供非空的回复规则配置项")
+        return self
+
+
+class Policy(BadgePolicy):
     silence_window_sec: float = Field(30, gt=0, le=600)
     max_batch_wait_sec: float = Field(120, gt=0, le=1800)
     cooldown_after_reply_sec: float = Field(20, ge=0)
@@ -376,22 +421,6 @@ class Policy(ReplyBadgeUpdate):
                     data.setdefault("reply_badge_enabled", False)
         return data
 
-    @field_validator("legacy_reply_badges", mode="before")
-    @classmethod
-    def clean_legacy_badges(cls, values):
-        result = []
-        for value in values if isinstance(values, list) else []:
-            if not isinstance(value, str):
-                continue
-            try:
-                badge = validate_reply_badge_text(value)
-            except ValueError:
-                continue
-            if badge in result:
-                result.remove(badge)
-            result.append(badge)
-        return result[-10:]
-
     @field_validator("official_account_regex")
     @classmethod
     def valid_regex(cls, patterns):
@@ -401,6 +430,7 @@ class Policy(ReplyBadgeUpdate):
 
 
 class PlatformConfig(Config):
+    reply_policy: ConnectorReplyPolicy = Field(default_factory=ConnectorReplyPolicy)
     enabled: bool = False
     owner_id_ref: SecretRef | None = None
     bot_id_ref: SecretRef | None = None
@@ -659,6 +689,7 @@ class EnterpriseContextConfig(Config):
 
 
 class DingConfig(PlatformConfig):
+    reply_policy: ConnectorReplyPolicy = ConnectorReplyPolicy(takeover_detection_mode="owner_read")
     mode: Literal["dws", "webhook"] = "webhook"
     dws_profile: DwsProfileId | None = None
     signing_secret_ref: SecretRef = "${DING_APP_SECRET}"
@@ -732,6 +763,12 @@ class GraphContextConfig(Config):
         return value
 
 
+class SimulatorConfig(Config):
+    reply_policy: ConnectorReplyPolicy = ConnectorReplyPolicy(
+        silence_seconds=5, takeover_pause_seconds=300, takeover_detection_mode="owner_read"
+    )
+
+
 class Workspace(Config):
     media: MediaConfig = MediaConfig()
     workspace_id: Slug = "default"
@@ -744,10 +781,37 @@ class Workspace(Config):
     dingtalk: DingConfig = DingConfig()
     feishu: FeishuConfig = FeishuConfig()
     predicates: list[str] = []
+    simulator: SimulatorConfig = SimulatorConfig()
     simulator_window_sec: float = Field(5, ge=2, le=10)
 
     live_knowledge_spaces: list[LiveKnowledgeSpace] = Field(default_factory=list, max_length=20)
     enterprise_context: EnterpriseContextConfig = Field(default_factory=EnterpriseContextConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def inherit_connector_policies(cls, data):
+        if not isinstance(data, dict):
+            return data
+        data = data.copy()
+        old = Policy.model_validate(data.get("orchestration", {}))
+        for cid in ("dingtalk", "feishu", "simulator"):
+            platform = data.get(cid, {})
+            if not isinstance(platform, dict):
+                continue
+            defaults = cls.model_fields[cid].default.reply_policy.model_dump()
+            if "reply_policy" not in platform:
+                defaults.update(old.model_dump(include=set(BadgePolicy.model_fields)))
+                defaults["silence_seconds"] = (
+                    data.get("simulator_window_sec", 5)
+                    if cid == "simulator"
+                    else old.silence_window_sec
+                )
+            elif isinstance(platform["reply_policy"], dict):
+                defaults.update(platform["reply_policy"])
+            else:
+                continue
+            data[cid] = {**platform, "reply_policy": defaults}
+        return data
 
     @field_validator("live_knowledge_spaces")
     @classmethod

@@ -57,7 +57,7 @@ elif args[:3]==["app-server","--listen","stdio://"]:
         record(method=method)
         if method=="initialize":
             assert params["capabilities"]["experimentalApi"]
-            assert params["clientInfo"]["version"]=="1.7.0"
+            assert params["clientInfo"]["version"]=="1.8.0"
             if mode=="init_hang": time.sleep(30)
             emit(id=1,result={"userAgent":"Codex/0.179.0 private-value"})
         elif method=="initialized": continue
@@ -243,7 +243,7 @@ def test_upgrade_v3_twice(tmp_path):
     for _ in range(2):
         store = HostingStore(tmp_path, "default")
         assert store.configs()["agy"]["graph_model"] == "demo"
-        assert store.rows("PRAGMA user_version") == [{"user_version": 4}]
+        assert store.rows("PRAGMA user_version") == [{"user_version": 5}]
         assert not store.rows("PRAGMA foreign_key_check")
 
 

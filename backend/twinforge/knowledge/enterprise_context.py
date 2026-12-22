@@ -171,11 +171,19 @@ def write_agy_mcp_settings(directory: Path, settings: dict) -> Path:
     return path
 
 
-def probe_enterprise_context_status(ws: Workspace, active_agent, *, oauth=None, last_probe=None):
+def probe_enterprise_context_status(
+    ws: Workspace, active_agent=None, *, running_agents=None, oauth=None, last_probe=None
+):
     policy = ws.enterprise_context
+    if running_agents is None:
+        running_agents = (
+            active_agent if isinstance(active_agent, list) else ([active_agent] if active_agent else [])
+        )
+    active_agent = next(iter(running_agents), None)
+    ids = [agent.get("id") or agent.get("agent_id") for agent in running_agents]
     aid = (active_agent or {}).get("id") or (active_agent or {}).get("agent_id")
     protocol = (active_agent or {}).get("protocol")
-    supported = supports_ec(aid, protocol)
+    supported = any(supports_ec(key, agent.get("protocol")) for key, agent in zip(ids, running_agents))
     state = "not_configured"
     token = "missing"
     warnings = []
@@ -221,6 +229,8 @@ def probe_enterprise_context_status(ws: Workspace, active_agent, *, oauth=None, 
         "token_status": token,
         "token_expires_at": auth["expires_at"] if auth else None,
         "oauth": auth,
+        "running_agent_ids": ids,
+        "running_agents_count": len(ids),
         "active_agent_id": aid,
         "active_agent_protocol": protocol,
         "ec_supported_by_active_agent": supported,

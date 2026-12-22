@@ -77,6 +77,8 @@ export type Health = {
   graph_mode: GraphMode;
   twin_id: string;
   active_agent: ActiveAgentSummary | null;
+  running_agents: ActiveAgentSummary[];
+  running_count: number;
   managed_connectors: ConnectorBinding[];
   workspace_id: string;
   display_name: string;
@@ -114,8 +116,26 @@ export type CurationStatus = {
   warnings: string[];
   error: string;
 };
-export type ReplyBadgeConfig = {
-  twin_id: string;
+export type TakeoverMode = "owner_reply" | "owner_read";
+export type TakeoverPauseState = {
+  conv_hash: string;
+  trigger_mode: TakeoverMode;
+  pause_until_ms: number;
+  paused_at_ms: number;
+  remaining_sec: number;
+};
+export type TakeoverRuntimeInfo = {
+  configured_mode: TakeoverMode;
+  effective_mode:
+    TakeoverMode | "owner_reply_degraded" | "owner_read_polling_fallback";
+  degraded: boolean;
+  note: string;
+};
+export type ConnectorReplyPolicy = {
+  silence_seconds: number;
+  pause_on_owner_takeover: boolean;
+  takeover_pause_seconds: number;
+  takeover_detection_mode: TakeoverMode;
   reply_badge_enabled: boolean;
   reply_badge_text: string;
   default_badge_text: string;
@@ -221,7 +241,16 @@ export type Connector = {
   id: string;
   available: boolean;
   config: Record<string, string | boolean | number>;
-  capabilities: Record<string, boolean>;
+  capabilities: {
+    supports_read_status: boolean;
+    supports_read_receipt_event: boolean;
+    read_detection_support:
+      "native_event" | "polling_heuristic" | "unsupported";
+    takeover_detection_note: string;
+  };
+  reply_policy: ConnectorReplyPolicy;
+  takeover_runtime: TakeoverRuntimeInfo;
+  active_pauses_count: number;
 };
 export const names: Record<string, string> = {
   simulator: "本地模拟器",
@@ -623,7 +652,12 @@ export type AgentItem = ModelSlots & {
 export type AgentList = {
   items: AgentItem[];
   active_agent: ActiveAgentSummary | null;
+  running_agents: ActiveAgentSummary[];
+  running_count: number;
 };
+export function runningAgents(data: AgentList | Health) {
+  return data.running_agents ?? (data.active_agent ? [data.active_agent] : []);
+}
 export const statusLabels: Record<Lifecycle, string> = {
   running: "运行中",
   linked_stopped: "已链接 · 已停止",
@@ -783,7 +817,7 @@ export function useBindingEditor(refresh: () => void) {
   async function save(
     cid: string,
     aid: string,
-    reassign = false,
+    reassign = true,
     fromAgent?: string,
   ) {
     setBusy(true);
@@ -977,6 +1011,8 @@ export type EnterpriseContextStatus = {
   resolved_server_url: string;
   token_status: "missing" | "expired" | "valid";
   token_expires_at: string | null;
+  running_agents_count: number;
+  running_agent_ids: string[];
   active_agent_id: string | null;
   active_agent_protocol: Protocol | null;
   ec_supported_by_active_agent: boolean;

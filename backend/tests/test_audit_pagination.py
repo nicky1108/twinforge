@@ -24,7 +24,7 @@ def seed(client, count):
 
 
 def test_audit_compat_and_joins(client):
-    assert client.get("/api/health").json()["version"] == "1.7.0"
+    assert client.get("/api/health").json()["version"] == "1.8.0"
     assert client.get("/api/audit?tab=events").json()["total_pages"] == 0
     first = seed(client, 23)
     audit = client.app.state.runtimes["default"].audit

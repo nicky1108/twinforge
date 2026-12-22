@@ -4,6 +4,7 @@ import asyncio
 import os
 import time
 from collections.abc import Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
@@ -17,7 +18,7 @@ from twinforge.config import (
     ModelRole,
     digest,
 )
-from twinforge.storage import HostingError, TwinAgentAlreadyRunningError, now_ms
+from twinforge.storage import HostingError, now_ms
 
 from .acp import ACPClient, diagnostic_message, finish, probe_acp_initialize
 from .base import AgentBackend, AgentRequest, MockBackend, WorkerClosedError, model_slot
@@ -126,16 +127,33 @@ class AgentHostManager:
         self.twin_id = store.twin_id
         self.connectors = connectors
         self.publish = publish
-        self._lifecycle_lock = asyncio.Lock()
+        self._agent_locks = {aid: asyncio.Lock() for aid in sorted(NAMES)}
+        self._binding_lock = asyncio.Lock()
+        self._global_lock = asyncio.Lock()
+        self.ws = None
         self._handles: dict[str, HostedHandle] = {}
-        self._last_invocations: dict[ModelRole, dict] = {}
+        self._last_invocations: dict[str, dict[ModelRole, dict]] = {}
         self._model_catalog_cache: dict[str, tuple[str, int, ModelCatalogResult]] = {}
         self._catalog_locks = {aid: asyncio.Lock() for aid in NAMES}
         self._process_factory = process_factory
         self.enterprise_context = EnterpriseContextConfig()
         self.probe = CapabilityProbe(store.path.parent / "runtime", store, process_factory)
 
+    def _agent_lock(self, aid):
+        self._agent(aid)
+        return self._agent_locks[aid]
+
+    @asynccontextmanager
+    async def _all_agents(self):
+        # Global operations always take locks in the same order. A normal
+        # lifecycle operation never waits for the global or another agent's lock.
+        async with self._global_lock, AsyncExitStack() as stack:
+            for lock in self._agent_locks.values():
+                await stack.enter_async_context(lock)
+            yield
+
     async def startup(self, ws):
+        self.ws = ws
         self.enterprise_context = ws.enterprise_context
         defaults = TEMPLATES.get(ws.agents.primary, {}).get("env_passthrough_defaults", [])
         self.store.bootstrap_from_workspace(ws, defaults)
@@ -145,7 +163,7 @@ class AgentHostManager:
             await self.start("mock")
 
     async def set_enterprise_context(self, policy: EnterpriseContextConfig, *, force_refresh=False):
-        async with self._lifecycle_lock:
+        async with self._all_agents():
             if not force_refresh and policy == self.enterprise_context:
                 return
             self.enterprise_context = policy
@@ -162,7 +180,6 @@ class AgentHostManager:
                         await self._release(aid, error=reason)
                         self.store.set_state(aid, "error", error=reason)
                         self._state_event(aid)
-                        raise HostingError(502, "AGENT_START_FAILED", reason, agent_id=aid) from None
 
     def _agent(self, aid):
         if aid not in NAMES:
@@ -207,10 +224,24 @@ class AgentHostManager:
             handle.last_error = message
             self._state_event(aid)
 
+    def is_running(self, aid):
+        return aid in self._handles and not self._handles[aid].stopping
+
+    def running_agent_ids(self):
+        return sorted(self._handles)
+
+    def running_agents(self):
+        bindings = self.store.bindings()
+        return [
+            self._summary(row, bindings)
+            for row in self.store.running_agents()
+            if self.is_running(row["agent_id"])
+        ]
+
     def active_agent(self):
-        row = self.store.running()
-        if not row:
-            return None
+        return next(iter(self.running_agents()), None)
+
+    def _summary(self, row, bindings):
         aid = row["agent_id"]
         return {
             **self.probe.results[aid].model_dump(
@@ -231,11 +262,12 @@ class AgentHostManager:
             "cli_mode": row["cli_mode"],
             **_runtime(row),
             **_slots(row),
-            "last_models_used": self._last_invocations.copy(),
+            "last_models_used": self._last_invocations.get(aid, {}).copy(),
+            "last_error": row["last_error"],
             "token_configured": bool(resolve_ma_token(row["ma_token_env_var"]))
             if aid == MA_ID
             else None,
-            "bound_connectors": self._bound(aid, self.store.bindings()),
+            "bound_connectors": self._bound(aid, bindings),
         }
 
     @staticmethod
@@ -289,6 +321,7 @@ class AgentHostManager:
             "status": row["status"],
             "linked": linked,
             **_slots(row),
+            "last_models_used": self._last_invocations.get(aid, {}).copy(),
             "model_catalog": _catalog_summary(row["model_catalog"]),
             "link_config": config,
             "ma_info": ma_info,
@@ -314,7 +347,7 @@ class AgentHostManager:
         return folder, cwd
 
     async def refresh(self):
-        async with self._lifecycle_lock:
+        async with self._all_agents():
             await self.probe.run()
             self._model_catalog_cache.clear()
 
@@ -570,7 +603,7 @@ class AgentHostManager:
         return response, item.recommend()
 
     async def link(self, aid, link: AgentLinkInput):
-        async with self._lifecycle_lock:
+        async with self._agent_lock(aid):
             self._row(aid, stopped=True)
             if aid == MA_ID and link.protocol == "ma_openapi" and not link.remote_agent_id:
                 raise HostingError(422, "INVALID_AGENT_CONFIG", "链接时必须指定远端 Agent ID")
@@ -662,7 +695,7 @@ class AgentHostManager:
         }
 
     async def unlink(self, aid, force=False):
-        async with self._lifecycle_lock:
+        async with self._agent_lock(aid), self._binding_lock:
             self._row(aid, stopped=True)
             status = self.probe.results[aid].status
             removed = self.store.unlink(aid, status, force)
@@ -784,7 +817,7 @@ class AgentHostManager:
         if transport.worker is None and not getattr(transport, "rotating", False):
             async with transport.lock:
                 reason = handle.exit_error or reason
-        async with self._lifecycle_lock:
+        async with self._agent_lock(aid):
             if (
                 self._handles.get(aid) is not handle
                 or handle.stopping
@@ -797,15 +830,16 @@ class AgentHostManager:
             self._state_event(aid)
 
     async def start(self, aid, switch=False):
-        async with self._lifecycle_lock:
+        async with self._all_agents() if switch else self._agent_lock(aid):
             row = self._row(aid, linked=True)
-            running = self.store.running()
-            previous = running["agent_id"] if running else None
-            same = previous == aid
-            if previous and not same:
-                if not switch:
-                    raise TwinAgentAlreadyRunningError(self.twin_id, previous, NAMES[previous], aid)
-                await finish(self._stop(previous))
+            stopped = []
+            if switch:
+                for other in list(self._handles):
+                    if other != aid:
+                        await finish(self._stop(other))
+                        stopped.append(other)
+            previous = stopped[0] if stopped else None
+            same = self.is_running(aid)
             if not same:
                 transport = None
                 try:
@@ -835,7 +869,7 @@ class AgentHostManager:
                         previous_agent_status="linked_stopped" if previous else None,
                     ) from None
                 self._handles[aid] = handle
-                self._last_invocations.clear()
+                self._last_invocations[aid] = {}
                 if pid:
                     handle.monitor_task = asyncio.create_task(self._watch(aid, handle))
                 self._state_event(aid)
@@ -843,7 +877,9 @@ class AgentHostManager:
                 "ok": True,
                 "twin_id": self.twin_id,
                 "already_running": same,
-                "switched_from": previous if not same else None,
+                "switched_from": previous,
+                "stopped_agents": stopped,
+                "running_agents": self.running_agents(),
                 "agent": self.item(aid),
             }
         if not same and self.on_agent_started:
@@ -876,16 +912,20 @@ class AgentHostManager:
         self._state_event(aid)
 
     async def stop(self, aid):
-        async with self._lifecycle_lock:
+        async with self._agent_lock(aid):
             row = self._row(aid, linked=True)
             if row["status"] != "linked_stopped":
                 await finish(self._stop(aid))
-            return {"ok": True, "twin_id": self.twin_id, "agent": self.item(aid)}
+            return {
+                "ok": True,
+                "twin_id": self.twin_id,
+                "agent": self.item(aid),
+                "running_agents": self.running_agents(),
+            }
 
     async def shutdown(self):
-        async with self._lifecycle_lock:
-            for aid in list(self._handles):
-                await finish(self._stop(aid))
+        async with self._all_agents():
+            await asyncio.gather(*(finish(self._stop(aid)) for aid in list(self._handles)))
 
     async def _apply_models(self, aid, reply_model, graph_model):
         handle = self._handles.get(aid)
@@ -926,7 +966,7 @@ class AgentHostManager:
                 raise HostingError(422, "INVALID_AGENT_CONFIG", "模型 ID 不能包含凭据")
 
     async def update_models(self, aid, reply_model=None, graph_model=None):
-        async with self._lifecycle_lock:
+        async with self._agent_lock(aid):
             row = self._row(aid, linked=True)
             if reply_model is None:
                 reply_model = resolve_model_for_role(row, "reply")
@@ -937,7 +977,7 @@ class AgentHostManager:
             return await finish(self._apply_models(aid, reply_model, graph_model))
 
     async def sync_profiles(self, profiles):
-        async with self._lifecycle_lock:
+        async with self._all_agents():
             rows = self.store.configs()
             for aid, profile in profiles.items():
                 self._check_models(rows[aid], profile.model)
@@ -947,19 +987,34 @@ class AgentHostManager:
                 if row["linked_at"] is not None and row["reply_model"] != profile.model:
                     await finish(self._apply_models(aid, profile.model, row["graph_model"]))
 
-    async def generate_for_role(self, role: ModelRole, request):
-        row = self.store.running()
-        if not row:
+    def role_agent(self, role: ModelRole):
+        primary = self.ws.agents.primary if self.ws else None
+        candidates = [
+            row["agent_id"] for row in self.store.running_agents() if self.is_running(row["agent_id"])
+        ]
+
+        def priority(aid):
+            configured = bool(getattr(self._handles[aid], model_slot(role)))
+            return (not configured, aid != primary, aid == "mock")
+
+        return min(candidates, key=priority, default=None)
+
+    async def generate_for_role(self, role: ModelRole, request, *, agent_id=None):
+        if agent_id is not None:
+            self._agent(agent_id)
+        else:
+            agent_id = self.role_agent(role)
+        if not self.is_running(agent_id):
             raise HostingError(
                 409,
                 "NO_RUNNING_AGENT",
-                "当前分身暂无运行中的 Agent，请先启动已链接的 Agent",
+                "目标 Agent 未运行，请先启动已链接的 Agent",
                 twin_id=self.twin_id,
                 model_role=role,
             )
         try:
             return await self.generate(
-                row["agent_id"], request.model_copy(update={"model_role": role}), fail_on_release=True
+                agent_id, request.model_copy(update={"model_role": role}), fail_on_release=True
             )
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
             raise HostingError(
@@ -968,7 +1023,7 @@ class AgentHostManager:
                 "Agent 处理失败，请检查底座与模型配置",
                 twin_id=self.twin_id,
                 model_role=role,
-                agent_id=row["agent_id"],
+                agent_id=agent_id,
             ) from None
 
     async def generate(self, aid, request, *, fail_on_release=False):
@@ -992,7 +1047,7 @@ class AgentHostManager:
                 raise RuntimeError("托管已停止")
             result.latency_ms = round((time.monotonic() - start) * 1000)
             result.diagnostics["latency_ms"] = result.latency_ms
-            self._last_invocations[role] = result.diagnostics.copy()
+            self._last_invocations[aid][role] = result.diagnostics.copy()
             return result
         except asyncio.CancelledError:
             # A release cancels the inner task. Keep real caller cancellation
@@ -1038,7 +1093,7 @@ class AgentHostManager:
         reason = None
         if not aid:
             reason = "UNBOUND_CONNECTOR"
-        elif row["agent_status"] != "running" or aid not in self._handles:
+        elif row["agent_status"] != "running" or not self.is_running(aid):
             reason = "BOUND_AGENT_NOT_RUNNING"
         return {
             "connector_id": cid,
@@ -1081,5 +1136,5 @@ class AgentHostManager:
         return self._change_bindings([cid], aid, reassign)
 
     async def update_bindings(self, ids, aid=None, *, reassign=False, remove=False):
-        async with self._lifecycle_lock:
+        async with self._binding_lock:
             return self._change_bindings(ids, aid, reassign, remove)

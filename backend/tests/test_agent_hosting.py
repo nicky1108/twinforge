@@ -21,7 +21,7 @@ from twinforge.api import create_app
 from twinforge.config import AgentLinkInput, AgentSettings, Routing, Settings
 from twinforge.connectors.base import DeliveryReceipt
 from twinforge.runtime import Runtime
-from twinforge.storage import HostingError, HostingStore, TwinAgentAlreadyRunningError
+from twinforge.storage import HostingError, HostingStore
 from twinforge.storage.hosting import SCHEMA_V1, SCHEMA_V2, _migrate_v3
 
 MA = "/api/agents/qwenwork-ma"
@@ -528,21 +528,21 @@ async def test_oneshot_inflight_stop(runtime, tmp_path):
     gone(int(path.read_text()))
 
 
-def test_conflict_switch_and_failure(client, tmp_path):
+def test_independent_start_and_switch_failure(client, tmp_path):
     install(tmp_path, help_text="--input-format stream-json", mode="exit")
     path = "/api/agents/agy"
     error(client.post(path + "/start", json={"switch": True}), "AGENT_NOT_LINKED")
     assert client.post("/api/agents/mock/start").json()["already_running"]
     client.post(path + "/link", json=STREAM)
-    fail = error(client.post(path + "/start"), "TWIN_AGENT_ALREADY_RUNNING")
-    assert fail["running_agent_id"] == "mock" and fail["requested_agent_id"] == "agy"
+    fail = error(client.post(path + "/start"), "AGENT_START_FAILED", 502)
+    assert fail["previous_agent_id"] is None and item(client, "mock")["status"] == "running"
     fail = error(client.post(path + "/start", json={"switch": True}), "AGENT_START_FAILED", 502)
     assert fail["agent_status"] == "error" and fail["previous_agent_id"] == "mock"
     assert item(client, "mock")["status"] == "linked_stopped"
     assert client.get("/api/agents").json()["active_agent"] is None
 
 
-async def test_concurrent_start_and_unique_index(runtime, tmp_path):
+async def test_concurrent_start_is_idempotent_per_agent(runtime, tmp_path):
     install(tmp_path, "codex", "exec --json")
     host = runtime.hosting
     await host.link("codex", AgentLinkInput(**CLI))
@@ -550,11 +550,9 @@ async def test_concurrent_start_and_unique_index(runtime, tmp_path):
     results = await asyncio.gather(
         *(host.start(aid) for aid in ["mock", "codex"] * 5), return_exceptions=True
     )
-    assert sum(isinstance(r, TwinAgentAlreadyRunningError) for r in results) == 5
-    assert sum(isinstance(r, dict) and r["already_running"] for r in results) == 4
-    with pytest.raises(sqlite3.IntegrityError), runtime.hosting_store.write() as db:
-        db.execute("UPDATE agent_configs SET status='running' WHERE linked_at IS NOT NULL")
-    assert len(runtime.hosting_store.rows("SELECT * FROM agent_configs WHERE status='running'")) == 1
+    assert sum(r["already_running"] for r in results) == 8
+    assert {r["agent_id"] for r in host.store.running_agents()} == {"mock", "codex"}
+    assert len(host.running_agents()) == 2
 
 
 def test_exclusive_binding_and_batch_rollback(client, tmp_path):
@@ -575,12 +573,14 @@ def test_exclusive_binding_and_batch_rollback(client, tmp_path):
     )
     assert len(batch["conflicts"]) == 2 and client.get(SIM).json()["agent_id"] is None
     assert (
-        error(client.put(path, json={"agent_id": "codex"}), "CONNECTOR_ALREADY_BOUND")[
-            "current_agent_id"
-        ]
+        error(
+            client.put(path, json={"agent_id": "codex", "reassign": False}), "CONNECTOR_ALREADY_BOUND"
+        )["current_agent_id"]
         == "agy"
     )
-    changed = client.put(path, json={"agent_id": "codex", "reassign": True}).json()
+    changed = client.put(path, json={"agent_id": "codex"}).json()
+    assert changed["previous_agent_connectors"] == ["feishu"]
+    assert changed["agent_connectors"] == ["dingtalk"]
     assert changed["previous_agent_id"] == "agy" and changed["binding"]["agent_id"] == "codex"
     assert [c["connector_id"] for c in client.get(a).json()["items"]] == ["feishu"]
     store = client.app.state.runtimes["default"].hosting_store
@@ -673,11 +673,11 @@ def test_migrate_v1_and_reject_downgrade(tmp_path):
     assert store.bindings()["dingtalk"]["agent_id"] == "agy"
     assert store.path.stat().st_mode & 0o777 == 0o600
     with store.write() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
         assert store.configs()["agy"]["reply_model"] == "custom"
         assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
-        db.execute("PRAGMA user_version=5")
+        db.execute("PRAGMA user_version=6")
     with pytest.raises(RuntimeError):
         HostingStore(tmp_path, "default")
 
@@ -775,7 +775,7 @@ def test_ma_workspace_token_and_switch_isolation(client, ma, status):
         ).status_code
         == 201
     )
-    error(client.post(MA + "/start"), "TWIN_AGENT_ALREADY_RUNNING")
+    assert len(client.post(MA + "/start").json()["running_agents"]) == 2
     assert client.post(MA + "/start", json={"switch": True}).json()["switched_from"] == "mock"
     summary = client.get("/api/health").json()["active_agent"]
     assert summary["id"] == MA_ID and summary["pid"] is None and summary["hosted_mode"] == "logical"
@@ -1503,7 +1503,7 @@ def test_t39_migrate_v2_repeat(tmp_path, partial):
     store = HostingStore(tmp_path, "default")
     with store.write() as db:
         _migrate_v3(db)
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
     row = store.configs()["agy"]
     assert row["reply_model"] == row["model"] == "legacy-pro"
     assert row["graph_model"] == "" and row["model_catalog"] == {}

@@ -28,15 +28,25 @@ python3 -m venv .venv
 ### 试一次代回
 
 1. 在「运行总览」点击「发送测试消息」。默认等待 5 秒，观察「实时事件」「决策记录」「外发记录」。点开已代回的记录可提交反馈。
-2. 从总览点「打开模拟器」，切到「群聊 @」，将静默窗口设为 2～10 秒。连续点两条预设问题，观察合并条数和倒计时重置。等到期后只生成一条带 `[AI分身代回]` 的回复。
-3. 再发一条，在到期前点击「真人手回」或「本人已读」，对应批次立即取消。「撤回」只移除目标消息。单聊和群聊各有独立历史，进程内最多保留 500 项模拟记录。聊天区首批显示 40 条，向上滚动可加载更早的消息。
+2. 从总览点「打开模拟器」，切到「群聊 @」。可在上方「本地模拟器」配置卡设定 1～600 秒的静默时长并保存。连续点两条预设问题，观察合并条数和倒计时重置。等到期后只生成一条带 `[AI分身代回]` 的回复。
+3. 使用默认规则再发一条，在到期前点击「模拟本人回复」或「模拟本人已读」，对应批次立即取消。空闲时也可用这两个按钮触发接管。在暂停倒计时期间发消息可看到跳过原因，点「解除暂停」后再试。「撤回」只移除目标消息。单聊和群聊各有独立历史，进程内最多保留 500 项模拟记录。聊天区首批显示 40 条，向上滚动可加载更早的消息。
 4. 在「个人图谱」搜索“小林”，查看协作关系的证据。打开“星桥计划”，点「查看原文与上下文」和「试算上下文组装」查看各层内容与 Token 估算。可在「知识源」挂载 `examples/sample-graph` 的绝对路径，切到外部会话验证披露范围。在「MCP 与技能」新增声明、启停并切换投影目标。
 
-### 调整代回标签
+### 分别设置各通道的回复规则
 
-在「IM 连接器 → 回复标签」切换显示状态，或填写最多 32 个字符的文案。预览后点「保存设置」即可生效。「恢复默认」会回填开启状态和 `[AI分身代回]`，点保存后应用。这个设置覆盖所有连接器，包括图片降级和敏感人事婉拒。
+打开「IM 连接器 → IM 连接器独立配置」，在对应卡片调整后点「保存规则」。同一通道的不同会话分别计时。
 
-建议使用带括号的独特文案，避免把以常用短语开头的真人消息识别为代回。工作区保留最近 10 个曾用标签。隐藏后优先按平台消息 ID 识别分身回复。
+| 新工作区默认值 | 静默时长 | 接管判断 | 接管后暂停 |
+| --- | --- | --- | --- |
+| 钉钉 | 30 秒 | 本人已读 | 30 分钟 |
+| 飞书 | 30 秒 | 本人回复 | 30 分钟 |
+| 本地模拟器 | 5 秒 | 本人已读 | 5 分钟 |
+
+- 「本人回复」只根据本人发言接管，忽略已读。「本人已读」也会在本人回复时接管。模拟器支持两种信号。钉钉 dws 无实时已读回执，可用未读列表辅助复检。钉钉 Webhook 和飞书各模式没有实时已读回执，缺少明确已读信号时按本人回复判断。配置卡和运行总览会提示降级。
+- 接管会取消当前待发批次。暂停可设为 1 秒至 24 小时，再次接管会重新计时。关闭暂停会解除该连接器的全部暂停，此后接管只取消当前批次。暂停期间收到的消息跳过代回，恢复后从下一条消息开始判断。
+- 每个连接器可独立显示、隐藏或自定义 AI 分身标签，修改文案时可查看预览。默认显示 `[AI分身代回]`，最多 32 个字符。建议使用带括号的独特文案，避免把以常用短语开头的真人消息识别为代回。每个连接器保留最近 10 个曾用标签。隐藏后优先按平台消息 ID 识别分身回复。
+
+老工作区首次加载时，仅缺少 `reply_policy` 的通道从旧全局配置继承标签、历史标签和静默时长，模拟器的时长取自 `simulator_window_sec`。保存后各段独立生效。
 
 缺少回执 ID 时，仅匹配同一连接器、同一会话中本人或机器人发出的同文消息。为兼容钉钉 `dws` 的整秒时间戳和平台时钟偏差，平台消息时间可比本机发送时间早最多 5 秒、晚最多 30 秒。历史复检按时间正序处理，优先认领窗口内最早发送的未绑定指纹。晚到的回执不会覆盖已绑定的消息 ID。若分身回推缺失且本人恰好在窗口内手回相同内容，仍可能误判。指纹和 ID 均加盐哈希，24 小时后失效。
 
@@ -57,7 +67,7 @@ examples/sample-graph/              脱敏图谱和风格规则
 docs/PRODUCT_SPEC.md                完整产品设计与后续阶段
 ```
 
-入站先以连接器内的事件 ID 和「连接器、会话、事件类型、消息 ID」复合键去重。通过过滤后，入队、静默到期、发送前分别复检。窗口内的新消息复用批次并重置截止时间，默认生产窗口 30 秒，最长累计等待 120 秒。生成期间新消息会取消旧任务并重新合并。真人发言、已读与撤回信号随时可以中断未发送任务。
+入站先以连接器内的事件 ID 和「连接器、会话、事件类型、消息 ID」复合键去重。通过过滤后，入队、静默到期、发送前分别复检。窗口内的新消息复用批次并重置截止时间，最长累计等待取 `max_batch_wait_sec`（默认 120 秒）和本通道静默时长的较大值。生成期间新消息会取消旧任务并重新合并。接管和撤回信号可中断未发送任务。
 
 静默期在后台预取图谱和知识。请求把不可信消息与材料封装到带随机标记的边界中，接受结构化回复、跳过或转真人。实际外发先在数据库占用唯一幂等键。超时或回执不明确记 `DELIVERY_UNKNOWN`，禁止重发，需人工核对。真实平台默认冷却 20 秒，连续 3 次自动代回后等待真人介入。模拟器允许连续演示。重启不重放未完成批次。
 
@@ -175,6 +185,13 @@ graph_context:
 dingtalk:
   enabled: false
   mode: webhook
+  reply_policy:
+    silence_seconds: 30
+    pause_on_owner_takeover: true
+    takeover_pause_seconds: 1800
+    takeover_detection_mode: owner_read
+    reply_badge_enabled: true
+    reply_badge_text: "[AI分身代回]"
   signing_secret_ref: "${DING_APP_SECRET}"
   access_token_ref: "${DING_ACCESS_TOKEN}"
   bot_id_ref: "${DING_ROBOT_CODE}"
@@ -188,9 +205,6 @@ feishu:
   bot_id_ref: "${FEISHU_BOT_ID}"
   owner_id_ref: "${FEISHU_OWNER_ID}"
 orchestration:
-  reply_badge_enabled: true
-  reply_badge_text: "[AI分身代回]"
-  silence_window_sec: 30
   max_batch_wait_sec: 120
   work_hours:
     timezone: Asia/Shanghai
@@ -203,8 +217,8 @@ orchestration:
 ```
 
 - **钉钉个人模式**。`mode: dws` 使用本机已登录的 `dws` 和主人开放 ID，可指定 `dws_profile`。通过 `event consume` 订阅单聊、群 @ 和群消息，优先取 `event_time`，无时区的历史时间按北京时间解析。引用回复用 `chat +messages-reply --as user --message-id … --content … --idempotency-key … --wait-delivery --yes -f json`，仅有消息 ID 时仍记为投递未知。
-  - 引擎要求 `mark_as_read=False`，通过只读 `+chat-messages` 复检主人发言与可用的 `readStatus`。明确的已读信号立即生效。
-  - 最新消息到达 2 秒后的复检还会查询 `+unread-chats --count 100`。会话未读数明确为零，或完整列表中没有该会话时，停止代回。会话在列表中但缺少计数时仍视为未读。查询失败、结果异常或满 100 条时，不凭会话缺失推断已读。
+  - 引擎要求 `mark_as_read=False`，通过只读 `+chat-messages` 复检主人发言与可用的 `readStatus`。选「本人已读」时，明确的已读信号立即生效。
+  - 选「本人已读」时，最新消息到达 2 秒后的复检还会查询 `+unread-chats --count 100`。会话未读数明确为零，或完整列表中没有该会话时，停止代回。会话在列表中但缺少计数时仍视为未读。查询失败、结果异常或满 100 条时，不凭会话缺失推断已读。
 - **钉钉机器人模式**。`mode: webhook` 在 `POST /api/webhooks/dingtalk` 校验机器人回调时间戳与签名，经 OpenAPI 发送文本。该模式无法主动查询本人已读状态，可见的真人介入信息取决于平台推送范围。
 - **飞书 CLI**。`mode: cli` 使用 `lark-cli event consume im.message.receive_v1` 监听事件，支持只读历史、引用回复和图片下载。以连接器当前身份下载图片，找不到资源标识时尝试按消息取回。
 - **飞书 Webhook 与 SDK**。`POST /api/webhooks/feishu` 支持 v2、URL 验证、Verification Token 和[签名验证](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/receive-and-handle-callbacks)。配置 Encrypt Key 时填写 `signing_secret_ref`，否则保留默认 `null`。使用应用机器人 Open ID 匹配群 @。配置主人 Open ID 及读取权限后，通过历史发言和撤回事件复检，普通会话不假设有本人已读能力。发送走消息回复接口。可提供访问令牌，也可设置 `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET` 自动获取应用令牌。可选[官方 SDK 长连接](https://open.feishu.cn/document/server-side-sdk/python--sdk/handle-events)使用 `.venv/bin/pip install -e ".[feishu]"`，设置上述两个环境变量和 `mode: ws`。
@@ -224,17 +238,19 @@ orchestration:
 
 ### 托管与连接器归属
 
-每个工作区同时最多运行一个 Agent。新工作区首次启动会自动链接并启动 Mock，模拟器归属 Mock。升级旧工作区时，原主底座和已启用平台的归属会迁入 `runtime.db`。外部 Agent 在服务重启后需手动启动。首次迁移后，旧版 `PUT /api/agents` 仍可保存配置和同步模型参数，IM 入站只调用当前绑定的 Agent。
+同一工作区可同时运行多个 Agent。新工作区首次启动会自动链接并启动 Mock，模拟器归属 Mock。升级旧工作区时，原主底座和已启用平台的归属会迁入 `runtime.db`。外部 Agent 在服务重启后需手动启动。首次迁移后，旧版 `PUT /api/agents` 仍可保存配置和同步模型参数，IM 入站只调用当前绑定的 Agent。
 
-1. 在「Agent 底座」测试握手并链接，点击「启动」。如果已有运行中的 Agent，确认切换会先停止旧实例。新实例启动失败时，当前工作区暂停代回，可手动启动旧实例。
-2. 在「管理连接器」或「IM 连接器」分配归属。每个连接器只能绑定一个 Agent，同一 Agent 可以管理多个连接器。启动或切换 Agent 不会自动换绑。平台就绪状态与归属分别显示。
-3. 入站、静默到期和发送前检查路由。未绑定或归属 Agent 未启动时，查看「运行总览 → 决策记录」中的 `UNBOUND_CONNECTOR` 或 `BOUND_AGENT_NOT_RUNNING`。编辑、解除链接前请先停止 Agent。
+1. 在「Agent 底座」测试握手并链接，点击「启动」。每个运行实例都有独立的模型配置、冒烟测试、运行信息和停止按钮。单个实例启动失败、停止或退出不会停止其他实例。
+2. 在「管理连接器」或「IM 连接器」分配归属。每个连接器只能绑定一个 Agent，同一 Agent 可以管理多个连接器。从连接器下拉框改绑会在同一事务中解除旧归属。启动 Agent 不会自动换绑。平台就绪状态与归属分别显示。
+3. 入站、静默到期和发送前检查路由。未绑定或归属 Agent 未启动时，查看「运行总览 → 决策记录」中的 `UNBOUND_CONNECTOR` 或 `BOUND_AGENT_NOT_RUNNING`。其他运行实例不会接手。编辑、解除链接前请先停止目标 Agent。
+
+**升级与回滚**。升级前停服，备份工作区的 `workspace.yaml`、`runtime.db` 和 `audit.db`。v1.8 将 `runtime.db` 从 v4 升为 v5，移除单活索引，保留连接器唯一约束与外键。暂停记录只保存会话的加盐哈希和接管状态，重启后继续计时。如需回退到 v1.7，停服后恢复对应代码、静态资源、原工作区配置和 v4 运行库。审计库新增列可空，兼容历史数据。
 
 握手成功后，模型调用仍可能因认证、权限或额度问题失败。决策记录显示 `AGENT_FAILED` 时，可在「Agent 底座」卡片或 `GET /api/agents` 对应项的 `link_config.last_error` 查看脱敏原因。下一次生成成功后，运行期错误会清除。
 
 ### 选择与切换双模型
 
-测试连接和保存链接都会拉取模型列表。可在链接弹窗内选择，也可从已链接卡片的「配置模型」或运行横幅的「配置双模型」进入。运行中保存后，下次请求立即生效。变更常驻 CLI 的回复模型会自动轮换进程。
+测试连接和保存链接都会拉取模型列表。可在链接弹窗内选择，也可从已链接卡片的「配置模型」或运行实例卡片的「配置双模型」进入。运行中保存后，下次请求立即生效。变更常驻 CLI 的回复模型会自动轮换进程。
 
 | 槽位 | 用途 | 选型建议 |
 | --- | --- | --- |
@@ -249,7 +265,7 @@ orchestration:
 
 模型查询默认超时为 CLI 20 秒、ACP 12 秒。在 TwinForge 进程环境中设置 `TWINFORGE_MODEL_DISCOVERY_TIMEOUT` 可统一调整，也可用 `TWINFORGE_CLI_MODEL_DISCOVERY_TIMEOUT` 和 `TWINFORGE_ACP_MODEL_DISCOVERY_TIMEOUT` 分别设置。分项设置优先，单位为秒，非法值回退到相应的默认值。
 
-知识召回将指定披露域内检索到的片段交给运行中的 Agent。只读梳理接口 `/api/context/curate` 与 `/api/graph/curate` 使用脱敏材料及关联图谱上下文，返回实体、关系与洞察建议。两个接口在没有运行中 Agent 时均返回 409 `NO_RUNNING_AGENT`。
+知识召回将指定披露域内检索到的片段交给运行中的 Agent。知识召回、手动和自动图谱梳理可传 `agent_id`。未指定时优先选择已配置对应模型槽位的运行实例，同等条件下优先工作区主底座，再优先非 Mock 实例。只读梳理接口 `/api/context/curate` 与 `/api/graph/curate` 使用脱敏材料及关联图谱上下文，返回实体、关系与洞察建议。两个接口在没有运行中 Agent 时均返回 409 `NO_RUNNING_AGENT`。
 
 ### 千问办公 MA
 
@@ -291,9 +307,11 @@ curl -fsS "$base/api/audit"
 | `GET /api/simulator/history` | 可使用 `conversation_id`、`limit` 和上一批的 `next_before_seq` 作为 `before_seq` 向前翻页 |
 | `GET /api/context/ledger` | 用 `bucket=todo`、`watch` 或 `done` 选择分类，按 `page` 和 `page_size` 分页 |
 | `POST /api/agents/{id}/test` | 对已链接底座执行一次只读冒烟测试，返回模型、耗时和脱敏结果 |
-| `GET/PUT /api/orchestration/reply-badge` | 查看标签与预览，或同时提交 `reply_badge_enabled` 和 `reply_badge_text`。保存后广播 `reply_badge_updated` |
+| `GET/PUT/PATCH /api/connectors/{cid}/reply-policy` | 查询或更新指定连接器的静默、接管与标签规则，返回预览、能力、实际判断方式和暂停会话数 |
+| `GET/DELETE /api/connectors/{cid}/pauses` | 查看或解除暂停。可传 `conversation_id` 限定某个会话，省略时作用于该通道所有会话 |
+| `GET/PUT /api/orchestration/reply-badge` | 旧接口返回 `Deprecation: true`。GET 的 `per_connector` 包含各通道设置。PUT 会把新标签开关和文案写入所有通道 |
 | `GET /api/context/workbench` | 返回习惯、协作、项目、台账，以及 `owner_resolution`、`style_profile` 和 `ledger_meta` |
-| `GET /api/agents`、`GET /api/agents/{id}`、`POST /api/agents/probe` | 查询全部或单个底座、重新探测。最近调用见 `GET /api/health` 中的 `active_agent.last_models_used` |
+| `GET /api/agents`、`GET /api/agents/{id}`、`POST /api/agents/probe` | 查询全部或单个底座、重新探测。列表与 `GET /api/health` 返回 `running_count` 和 `running_agents`，各实例有独立的 `last_models_used`。保留 `active_agent` 兼容旧客户端 |
 | `GET /api/agents/{id}/models?refresh=true` | 强制重新获取模型、来源、状态与推荐值。省略参数时可使用有效内存缓存 |
 | `PATCH /api/agents/{id}/models` | 设置 `reply_model` 或 `graph_model`，可同时修改。传空串重置，省略的槽位保持不变 |
 | `GET/POST /api/knowledge/live-spaces`、`PUT/PATCH/DELETE /api/knowledge/live-spaces/{space_id}` | 查询、新增、替换、局部更新或删除空间配置 |
@@ -309,11 +327,11 @@ curl -fsS "$base/api/audit"
 | `POST /api/graph/curate/auto` | 触发写入并重建，默认等待结果。传 `{"wait":false}` 后立即返回 202 |
 | `POST /api/context/curate`、`POST /api/graph/curate` | 传 `{"source_text":"项目已进入试点","focus":"entities_and_relations"}`，返回摘要、提案与模型诊断 |
 | `POST /api/agents/{id}/verify`、`POST/PUT/DELETE /api/agents/{id}/link` | 预检、链接、编辑和解除链接。解除已有绑定需确认 `?force=true` |
-| `POST /api/agents/{id}/start`、`POST /api/agents/{id}/stop` | 启停。冲突返回 409 `TWIN_AGENT_ALREADY_RUNNING`，确认后发送 `{"switch":true}` |
-| `GET/PUT/DELETE /api/connectors/{cid}/binding` | 查询、分配或解除归属。冲突返回 409 `CONNECTOR_ALREADY_BOUND`，确认换绑时在 `agent_id` 外加 `"reassign":true` |
-| `GET/POST /api/agents/{id}/connectors`、`DELETE /api/agents/{id}/connectors/{cid}` | 查询受管连接器、按 `connector_ids` 原子批量绑定或逐项解绑 |
+| `POST /api/agents/{id}/start`、`POST /api/agents/{id}/stop` | 默认独立启停。仅显式传 `{"switch":true}` 启动时先停其他实例 |
+| `GET/PUT/DELETE /api/connectors/{cid}/binding` | 查询、分配或解除归属。PUT 指定 `agent_id` 即可原子改绑。显式传 `"reassign":false` 时冲突返回 409 `CONNECTOR_ALREADY_BOUND` |
+| `GET/POST /api/agents/{id}/connectors`、`DELETE /api/agents/{id}/connectors/{cid}` | 查询受管连接器、按 `connector_ids` 原子批量绑定或逐项解绑。批量绑定默认检查冲突，确认改绑传 `"reassign":true` |
 
-`/ws/events` 按工作区推送审计变更及 `agent_state`、`agent_models_updated`、`connector_binding`、`agent_action_required`、`cli_connector_status`、`graph_config_updated`、`graph_curation_updated`、`live_spaces_updated`、`enterprise_context_updated`。`POST /api/simulator/reply`、`/read`、`/recall` 与入站接口使用相同的会话标识。API 调用 `GET /api/registry/projection?target=codex` 可查看投影。
+`/ws/events` 按工作区推送审计变更及 `agent_state`、`agent_models_updated`、`connector_binding`、`connector_policy_updated`、`takeover_pause_updated`、`agent_action_required`、`cli_connector_status`、`graph_config_updated`、`graph_curation_updated`、`live_spaces_updated`、`enterprise_context_updated`。`POST /api/simulator/reply`、`/read`、`/recall` 与入站接口使用相同的会话标识。API 调用 `GET /api/registry/projection?target=codex` 可查看投影。
 
 ```bash
 .venv/bin/pytest -q

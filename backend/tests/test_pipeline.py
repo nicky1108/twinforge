@@ -45,10 +45,21 @@ async def test_reset_merge_idempotency_restart(runtime):
     assert not fresh.scheduler.pending
 
 
+async def test_follow_up_deadline_respects_total_wait_limit(runtime):
+    r = runtime
+    r.scheduler.policy.max_batch_wait_sec = 120
+    await inbound(r, seconds=30)
+    batch = r.scheduler.pending[("simulator", "demo-dm")]
+    batch.started -= 110
+    result = await inbound(r, seconds=30)
+    assert result["count"] == 2
+    assert batch.deadline == batch.started + 120
+
+
 async def test_concurrent_replays_and_max_wait(runtime):
     r = runtime
     r.scheduler.policy.max_batch_wait_sec = 0.06
-    results = await asyncio.gather(*(inbound(r, event_id="uniq", seconds=1) for _ in range(20)))
+    results = await asyncio.gather(*(inbound(r, event_id="uniq", seconds=0.06) for _ in range(20)))
     assert [a["status"] for a in results].count("duplicate") == 19
     assert results[0]["deadline_ms"] - now_ms() <= 65
     await settle(r)

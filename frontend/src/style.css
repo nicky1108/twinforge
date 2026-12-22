@@ -1635,43 +1635,8 @@ label.quick-owner {
 .sim-route .tag {
   white-space: normal;
 }
-.owner-help {
-  padding: 15px 20px 0;
-}
-.owner-row {
-  padding: 17px 20px 12px;
-  border-bottom: 1px solid var(--line);
-}
-.owner-row > .row:first-child {
-  justify-content: space-between;
-}
-.owner-state {
-  margin-block: 10px;
-  gap: 6px;
-}
-.owner-edit {
-  gap: 8px;
-}
-.link-agent select,
-.owner-edit select {
+.link-agent select {
   appearance: auto;
-}
-.owner-edit select {
-  flex: 1 1 112px;
-  padding-inline: 7px;
-}
-.owner-row details {
-  margin: 0;
-  border: 0;
-}
-.owner-row summary {
-  color: var(--gray);
-  font-size: var(--text-xs);
-  min-height: 0;
-  padding-top: 10px;
-}
-.owner-row details pre {
-  overflow: auto;
 }
 .node small {
   max-width: 100%;
@@ -1691,8 +1656,6 @@ label.quick-owner {
   .host-banner {
     padding: 16px;
   }
-  .owner-help,
-  .owner-row,
   .sim-route {
     padding-inline: 16px;
   }
@@ -2356,20 +2319,8 @@ label.quick-owner {
   margin-top: 4px;
 }
 
-.reply-badge .form {
-  gap: 13px;
-  font-size: var(--text-sm);
-}
-.reply-badge label small,
 .source-settings .primary {
   margin-left: auto;
-}
-.reply-badge .muted-input {
-  background: var(--back);
-  color: var(--gray);
-}
-.reply-badge [role="alert"] {
-  color: var(--status-red-fg);
 }
 .badge-preview {
   background: var(--back);
@@ -2380,9 +2331,6 @@ label.quick-owner {
 }
 .badge-preview small {
   margin-bottom: 3px;
-}
-.reply-badge + .card {
-  grid-column: 1 / -1;
 }
 .source-settings {
   font-size: var(--text-sm);
@@ -2970,8 +2918,7 @@ article:has(.overview-main) {
     background-clip: padding-box;
   }
   .cli-card summary,
-  .vault-panel summary,
-  .owner-row summary {
+  .vault-panel summary {
     min-height: 40px;
   }
   .agent-grid {
@@ -3137,5 +3084,262 @@ article:has(.overview-main) {
   }
   .heading .primary {
     padding-inline: 11px;
+  }
+}
+
+/* Multi-agent hosting and connector reply policies */
+.running-agents, .connector-rules {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+.running-agents > h2 {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+.running-agent-grid, .connector-rule-grid {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
+}
+.running-agent-grid .host-banner {
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+}
+.running-agent-grid :is(.host-running, .host-managed) {
+  flex: none;
+}
+.running-agent-grid .host-banner > .row {
+  margin-top: auto;
+}
+.running-agent-grid .host-danger {
+  padding: 12px 0 0;
+  border-left: none;
+  border-top: 1px solid var(--line);
+  display: flex;
+  justify-content: flex-end;
+}
+.running-agent-grid .host-banner:only-child {
+  flex-direction: row;
+  align-items: center;
+}
+.running-agent-grid .host-banner:only-child > .row {
+  margin: 0;
+}
+.running-agent-grid .host-banner:only-child .host-running {
+  flex: 1 1 260px;
+}
+.connector-rules > p {
+  margin-top: -8px;
+}
+.connector-rule-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+}
+.connector-rule-card {
+  display: flex;
+  flex-direction: column;
+  font-size: var(--text-sm);
+}
+.connector-rule-card header {
+  min-height: 52px;
+  padding-inline: 18px;
+  background: var(--bg-table-head);
+}
+.rule-section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 11px;
+  padding: 16px 18px;
+  min-width: 0;
+  margin: 0;
+  border: none;
+  border-bottom: 1px solid var(--line);
+}
+.rule-section h2 {
+  font-size: var(--text-base);
+}
+.rule-section b {
+  font-weight: 500;
+}
+.rule-owner select, .rule-value select {
+  appearance: auto;
+  font-size: var(--text-sm);
+  padding-inline: 8px;
+}
+.rule-owner select {
+  flex: 1 1 110px;
+}
+.rule-owner .link {
+  padding-inline: 3px;
+}
+.rule-owner .agent-icon, .sim-route .agent-icon, .ops-instance .agent-icon {
+  width: 28px;
+  height: 28px;
+  flex-basis: 28px;
+  border-radius: 8px;
+}
+.rule-value {
+  flex-direction: row;
+  gap: 6px;
+}
+.rule-value input {
+  width: 86px;
+  margin-left: auto;
+  padding-inline: 8px;
+}
+.rule-value select {
+  width: 72px;
+}
+.rule-presets, .rule-modes {
+  display: grid;
+  gap: 6px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.rule-presets button {
+  padding: 4px;
+  color: var(--text-secondary);
+}
+.rule-presets [aria-pressed=true], .rule-modes label:has(:checked) {
+  color: var(--status-purple-fg);
+  background: var(--status-purple-bg);
+  border-color: var(--focus);
+}
+.rule-modes {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.rule-modes label {
+  flex-direction: row;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  cursor: pointer;
+  border: 1px solid var(--control-line);
+  border-radius: var(--radius-md);
+}
+.rule-modes input {
+  width: 15px;
+  height: 15px;
+  min-height: 0;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  accent-color: var(--primary);
+}
+.rule-line {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.rule-line > :first-child {
+  margin-right: auto;
+}
+.rule-line button.toggle {
+  flex: none;
+}
+.rule-badge {
+  margin-top: auto;
+  border-top: 1px solid var(--line);
+  border-bottom: none;
+}
+fieldset.rule-section:not(.rule-badge) {
+  border-bottom: none;
+}
+.rule-badge label .row {
+  width: 100%;
+}
+.rule-badge .row > small {
+  margin-left: auto;
+}
+.rule-section [role=alert] {
+  color: var(--status-red-fg);
+}
+.rule-section details {
+  margin: 0;
+  border: none;
+}
+.rule-section summary {
+  min-height: 32px;
+  color: var(--gray);
+  padding: 0;
+}
+.rule-section pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.capability-notice, .takeover-pause-banner {
+  display: flex;
+  gap: 7px;
+  color: var(--status-orange-fg);
+  background: var(--status-orange-bg);
+  padding: 9px 12px;
+  line-height: 1.6;
+  border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+}
+.capability-notice svg {
+  margin-top: 2px;
+}
+.takeover-pause-banner {
+  margin: 0 16px 14px;
+}
+.takeover-pause-banner button {
+  margin-left: auto;
+}
+.simulator-layout .stack {
+  display: flex;
+}
+.ops-instance + .ops-instance {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.ops-instance > small {
+  margin-top: 6px;
+}
+.ops-route {
+  flex-wrap: wrap;
+}
+.ops-rule {
+  width: 100%;
+}
+.ops-rule .tag {
+  margin-left: 6px;
+}
+.trace-rule-grid {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px 16px;
+  padding: 16px;
+  background: var(--bg-subtle);
+  border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.trace-rule-grid span {
+  color: var(--gray);
+}
+.trace-rule-grid h2 {
+  grid-column: 1 / -1;
+  margin-bottom: 4px;
+}
+@media (max-width: 960px) {
+  .rule-presets button, .rule-modes label, .rule-section summary,
+  .rule-section :is(select, input:not([type=radio])) {
+    min-height: 40px;
+  }
+  .rule-section {
+    padding: 14px;
+  }
+  .simulator-layout {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
   }
 }

@@ -124,6 +124,9 @@ class Simulator(IMConnector):
             personal_identity=True,
             supports_media_download=True,
             supports_read_status=True,
+            supports_read_receipt_event=True,
+            read_detection_support="native_event",
+            takeover_detection_note="支持模拟本人已读与本人回复，两种信号均可接管。",
             supports_unread_safe_history=True,
         )
 
@@ -191,6 +194,7 @@ class Simulator(IMConnector):
         self.history.append(
             {
                 "seq": self._seq,
+                "connector_id": "simulator",
                 "role": role,
                 "conversation_id": e.conversation_id,
                 "message_id": e.message_id,
@@ -207,7 +211,12 @@ class Simulator(IMConnector):
         self.history.append(
             {
                 "seq": self._seq,
+                "connector_id": "simulator",
                 "role": "assistant",
+                "agent_id": message.agent_id,
+                "agent_name": message.agent_name,
+                "model_used": message.model_used,
+                "reply_badge_enabled": message.reply_badge_enabled,
                 "message_id": msg_id,
                 "text": message.text,
                 "conversation_id": message.event.conversation_id,

@@ -99,6 +99,12 @@ class DingTalkConnector(IMConnector):
             personal_identity=personal,
             bot_identity=not personal,
             supports_read_status=personal,
+            read_detection_support="polling_heuristic" if personal else "unsupported",
+            takeover_detection_note=(
+                "钉钉 dws 没有实时已读回执。消息满 2 秒后通过未读列表辅助判断，列表截断或不可用时按本人回复接管。"
+                if personal
+                else "钉钉 Webhook 暂不支持已读回执。仅接受明确的已读信号，否则按本人回复接管。"
+            ),
             supports_unread_safe_history=personal,
             supports_quote_reply=personal,
             supports_media_download=personal,
@@ -270,7 +276,7 @@ class DingTalkConnector(IMConnector):
             return False
         try:
             result = await self._run("+unread-chats", "--count", str(UNREAD_LIMIT))
-        except (OSError, RuntimeError, ValueError):
+        except (OSError, RuntimeError, ValueError, TimeoutError):
             return False
         return _conversation_read(result, conv_id)
 

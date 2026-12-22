@@ -10,10 +10,10 @@ from twinforge import __version__
 from twinforge.agents import AgentHostManager, AgentRequest, AgentRouter
 from twinforge.agents.acp import finish
 from twinforge.config import (
+    ConnectorReplyPolicyUpdate,
     EnterpriseContextConfig,
     GraphContextConfig,
     LiveKnowledgeSpace,
-    Policy,
     ReplyBadgeUpdate,
     Settings,
     Workspace,
@@ -147,17 +147,16 @@ class Runtime:
             self.hosting.on_agent_started = self._on_agent_started
         for conn in self.connectors.items.values():
             conn.subscribe(self.ingest_event)
+        self.scheduler.restore_pauses()
         await self.cli_manager.startup()
 
     async def ingest_event(self, event: EventEnvelope):
         return await self.scheduler.inbound(event)
 
-    def reply_badge_config(self):
-        policy = self.ws.orchestration
+    @staticmethod
+    def _public_rule(policy):
         return {
-            "twin_id": self.ws.workspace_id,
-            "reply_badge_enabled": policy.reply_badge_enabled,
-            "reply_badge_text": policy.reply_badge_text,
+            **policy.model_dump(exclude={"legacy_reply_badges"}),
             "default_badge_text": DEFAULT_BADGE,
             "preview": format_reply_text(
                 "收到，我看完同步你。",
@@ -166,20 +165,87 @@ class Runtime:
             ),
         }
 
+    def connector_rule(self, cid):
+        policy = self.scheduler.connector_policy(cid)
+        capabilities = self.connectors.get(cid).capabilities()
+        return {
+            "twin_id": self.ws.workspace_id,
+            "connector_id": cid,
+            "reply_policy": self._public_rule(policy),
+            "capabilities": capabilities,
+            "takeover_runtime": capabilities.takeover_runtime(policy.takeover_detection_mode),
+            "active_pauses_count": self.hosting_store.pause_summary(cid)[0],
+        }
+
+    def reply_badge_config(self):
+        policy = self.ws.orchestration
+        badge = self._public_rule(policy)
+        return {
+            "twin_id": self.ws.workspace_id,
+            **{
+                key: badge[key]
+                for key in ("reply_badge_enabled", "reply_badge_text", "default_badge_text", "preview")
+            },
+            "deprecated": True,
+            "per_connector": {
+                cid: self._public_rule(self.scheduler.connector_policy(cid))
+                for cid in self.connectors.items
+            },
+        }
+
+    @staticmethod
+    def _updated_policy(prev, changes):
+        legacy = prev.legacy_reply_badges.copy()
+        if (
+            prev.reply_badge_text
+            and changes.get("reply_badge_text", prev.reply_badge_text) != prev.reply_badge_text
+        ):
+            legacy.append(prev.reply_badge_text)
+        return type(prev).model_validate(
+            {**prev.model_dump(), **changes, "legacy_reply_badges": legacy}
+        )
+
+    def _save_policies(self, ids, changes, *, broadcast=False):
+        updates = {}
+        for cid in ids:
+            previous = self.scheduler.connector_policy(cid)
+            policy = self._updated_policy(previous, changes)
+            updates[cid] = getattr(self.ws, cid).model_copy(update={"reply_policy": policy})
+        if broadcast:
+            updates["orchestration"] = self._updated_policy(self.ws.orchestration, changes)
+        # Save all channels in one atomic workspace replacement before publishing live changes.
+        self.settings.save(self.ws.model_copy(update=updates))
+        if broadcast:
+            self.ws.orchestration = self.scheduler.policy = updates["orchestration"]
+            self.publish({"type": "reply_badge_updated", "twin_id": self.ws.workspace_id, **changes})
+        for cid in ids:
+            config = getattr(self.ws, cid)
+            old = config.reply_policy
+            config.reply_policy = new = updates[cid].reply_policy
+            changed = 0
+            if not new.pause_on_owner_takeover:
+                changed = self.hosting_store.clear_takeover_pauses(cid)
+            elif new.takeover_pause_seconds < old.takeover_pause_seconds:
+                changed = self.hosting_store.clamp_takeover_pauses(cid, new.takeover_pause_seconds)
+            if changed:
+                self.scheduler.publish_pause(cid)
+            self.publish(
+                {
+                    "type": "connector_policy_updated",
+                    "twin_id": self.ws.workspace_id,
+                    "connector_id": cid,
+                    "reply_policy": self._public_rule(new),
+                }
+            )
+
+    async def update_connector_policy(self, cid, body: ConnectorReplyPolicyUpdate):
+        async with self._policy_config_lock:
+            self._save_policies([cid], body.model_dump(exclude_unset=True))
+            return self.connector_rule(cid)
+
     async def update_reply_badge(self, body: ReplyBadgeUpdate):
         async with self._policy_config_lock:
-            prev = self.ws.orchestration
-            legacy = prev.legacy_reply_badges.copy()
-            if prev.reply_badge_text and prev.reply_badge_text != body.reply_badge_text:
-                legacy.append(prev.reply_badge_text)
-            policy = Policy.model_validate(
-                {**prev.model_dump(), **body.model_dump(), "legacy_reply_badges": legacy}
-            )
-            self.settings.save(self.ws.model_copy(update={"orchestration": policy}))
-            self.ws.orchestration = self.scheduler.policy = policy
-            self.publish(
-                {"type": "reply_badge_updated", "twin_id": self.ws.workspace_id, **body.model_dump()}
-            )
+            self._save_policies(self.connectors.items, body.model_dump(), broadcast=True)
             return self.reply_badge_config()
 
     async def stop(self):
@@ -338,7 +404,10 @@ class Runtime:
     def enterprise_context_status(self):
         # active_agent() also checks MA credentials, which this probe must never resolve.
         return public_enterprise_context_status(
-            self.ws, self.hosting_store.running(), oauth=self.ec_oauth, last_probe=self._ec_last_probe
+            self.ws,
+            self.hosting_store.running_agents(),
+            oauth=self.ec_oauth,
+            last_probe=self._ec_last_probe,
         )
 
     async def test_enterprise_context(self, body: ECTestInput):
@@ -350,7 +419,7 @@ class Runtime:
             base = current if body.use_saved else EnterpriseContextConfig()
             policy, secrets = merge_config(base, body, previous)
             snapshot = self.ws.model_copy(update={"enterprise_context": policy})
-            agent = self.hosting_store.running()
+            agent = self.hosting_store.running_agents()
             oauth = (
                 self.ec_oauth
                 if body.use_saved
@@ -377,7 +446,7 @@ class Runtime:
             status = public_enterprise_context_status(snapshot, agent, oauth=oauth, last_probe=result)
             return {**result, "ec_status": status}
 
-    async def recall_knowledge(self, query, zone="owner_self", limit=5):
+    async def recall_knowledge(self, query, zone="owner_self", limit=5, agent_id=None):
         query = redact(query)[:4000]
         hits = self.knowledge.search(query, zone, min(limit, 20))
         items = [
@@ -397,7 +466,7 @@ class Runtime:
                 for item in items
             ],
         )
-        result = await self.hosting.generate_for_role("recall", request)
+        result = await self.hosting.generate_for_role("recall", request, agent_id=agent_id)
         allowed = {item["chunk_id"] for item in items}
         return {
             **result.metadata(request.workspace_id),
@@ -406,15 +475,25 @@ class Runtime:
             "items": items,
         }
 
-    async def curate_graph(self, source_text, focus="entities_and_relations"):
-        return await GraphCurator(self.graph, self.hosting).curate(source_text, focus)
+    async def curate_graph(self, source_text, focus="entities_and_relations", agent_id=None):
+        return await GraphCurator(self.graph, self.hosting).curate(
+            source_text, focus, agent_id=agent_id
+        )
+
+    def running_state(self):
+        agents = self.hosting.running_agents()
+        return {
+            "active_agent": next(iter(agents), None),
+            "running_agents": agents,
+            "running_count": len(agents),
+        }
 
     def health(self):
         return {
             "version": __version__,
             "status": "ok",
             "twin_id": self.ws.workspace_id,
-            "active_agent": self.hosting.active_agent(),
+            **self.running_state(),
             "managed_connectors": self.hosting.managed_connectors(),
             "workspace_id": self.ws.workspace_id,
             "display_name": self.ws.display_name,
@@ -433,7 +512,7 @@ class Runtime:
         return {
             "items": self.hosting.items(),
             "routing": self.ws.agents,
-            "active_agent": self.hosting.active_agent(),
+            **self.running_state(),
             "twin_id": self.ws.workspace_id,
         }
 
@@ -541,8 +620,8 @@ class Runtime:
                 if manual:
                     raise HostingError(409, "CURATION_IN_PROGRESS", "当前已有图谱梳理任务正在运行")
                 return {"started": False, "status": "running"}
-            active = self.hosting.active_agent()
-            status = CurationStatus(trigger=trigger, agent_id=agent_id or (active or {}).get("id", ""))
+            target = self.hosting.role_agent("graph") if agent_id is None else agent_id
+            status = CurationStatus(trigger=trigger, agent_id=target or "")
             if not manual and not self.ws.auto_curate_on_agent_start:
                 status.status = "skipped_disabled"
             elif is_sample_graph(self.ws.vault_path):
@@ -553,7 +632,7 @@ class Runtime:
                 if self.curation_status.status == "skipped_readonly":
                     return {"started": False, "status": "skipped_readonly"}
                 status.status = "skipped_readonly"
-            elif not active or active["id"] != status.agent_id:
+            elif not self.hosting.is_running(status.agent_id):
                 if manual:
                     raise HostingError(409, "NO_RUNNING_AGENT", "请先启动已链接的 Agent")
                 status.status, status.error = "failed", "Agent 已停止"
@@ -599,9 +678,9 @@ class Runtime:
         writing = False
         try:
             result = await GraphCurator(self.graph, self.hosting).curate_workspace(
-                self.audit, self.knowledge, focus=focus
+                self.audit, self.knowledge, focus=focus, agent_id=status.agent_id
             )
-            if result["agent_id"] != status.agent_id:
+            if result["agent_id"] != status.agent_id or not self.hosting.is_running(status.agent_id):
                 raise RuntimeError("梳理期间 Agent 已切换")
             writing = True
             await finish(commit(result))

@@ -60,8 +60,10 @@ class FeishuConnector(IMConnector):
         )
 
     def capabilities(self):
+        note = "飞书通道暂不支持已读回执。仅接受明确的已读信号，否则按本人回复接管。"
         if self.config.mode == "cli":
             return ConnectorCapabilities(
+                takeover_detection_note=note,
                 personal_identity="user" in self._cli_identities,
                 bot_identity="bot" in self._cli_identities or not self._cli_identities,
                 supports_unread_safe_history=True,
@@ -69,7 +71,9 @@ class FeishuConnector(IMConnector):
                 supports_media_download=True,
             )
         return ConnectorCapabilities(
-            supports_unread_safe_history=bool(self.config.get("owner_id")), supports_media_download=True
+            takeover_detection_note=note,
+            supports_unread_safe_history=bool(self.config.get("owner_id")),
+            supports_media_download=True,
         )
 
     def verify_signature(self, headers, body):
@@ -139,6 +143,7 @@ class FeishuConnector(IMConnector):
             sender_id=sid,
             sender_display_name=sender.get("name") or sender.get("sender_name") or "",
             is_from_owner=sid == self.config.get("owner_id"),
+            is_read=m.get("is_read") is True,
             is_bot=sender.get("sender_type") in ("app", "bot"),
             is_mention_owner=at,
             is_mention_all="@_all" in text,
@@ -183,6 +188,7 @@ class FeishuConnector(IMConnector):
             sender_display_name=data.get("sender_name") or sender.get("name") or "",
             event_kind="message_recalled" if data.get("deleted") else "message_received",
             is_from_owner=sid == owner,
+            is_read=data.get("is_read") is True,
             is_bot=(data.get("sender_type") or sender.get("sender_type")) in ("app", "bot"),
             is_mention_owner=bool(ids & mentions),
             is_mention_all="@_all" in text or "@_all" in mentions or "all" in mentions,

@@ -20,19 +20,6 @@ class HostingError(Exception):
         self.payload = {"code": code, "message": message, "detail": message, **context}
 
 
-class TwinAgentAlreadyRunningError(HostingError):
-    def __init__(self, twin, running, name, target):
-        super().__init__(
-            409,
-            "TWIN_AGENT_ALREADY_RUNNING",
-            f"当前分身已有运行中的 Agent（{name}），请先停止或确认切换",
-            twin_id=twin,
-            running_agent_id=running,
-            running_agent_name=name,
-            requested_agent_id=target,
-        )
-
-
 class ConnectorAlreadyBoundError(HostingError):
     def __init__(self, twin, target, conflicts):
         first = conflicts[0]
@@ -229,11 +216,28 @@ def _migrate_v4(db):
             )
 
 
+_MULTI_AGENT = """
+DROP INDEX IF EXISTS uq_agent_configs_one_running_per_twin;
+CREATE TABLE IF NOT EXISTS connector_takeover_pauses (
+    twin_id TEXT NOT NULL DEFAULT 'default',
+    connector_id TEXT NOT NULL,
+    conv_hash TEXT NOT NULL,
+    trigger_mode TEXT NOT NULL CHECK(trigger_mode IN ('owner_reply', 'owner_read')),
+    paused_at_ms INTEGER NOT NULL,
+    pause_until_ms INTEGER NOT NULL,
+    PRIMARY KEY (twin_id, connector_id, conv_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_takeover_pauses_expiry
+    ON connector_takeover_pauses(twin_id, connector_id, pause_until_ms);
+"""
+
+
 MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     1: lambda db: _execute(db, SCHEMA_V1),
     2: lambda db: _rebuild_configs(db, 2),
     3: _migrate_v3,
     4: _migrate_v4,
+    5: lambda db: _execute(db, _MULTI_AGENT),
 }
 
 
@@ -340,10 +344,8 @@ class HostingStore(Database):
                 ELSE '服务重启后已回收上次托管会话，请重新启动' END
                 WHERE twin_id=? AND status='running' RETURNING agent_id""",
                 (now_ms(), self.twin_id),
-            ).fetchone()
-            if running:
-                return running[0] == "mock"
-            return bool(
+            ).fetchall()
+            return any(row[0] == "mock" for row in running) or bool(
                 db.execute(
                     "SELECT 1 FROM hosting_meta WHERE key='bootstrap_autostart_agent' AND value='mock'"
                 ).fetchone()
@@ -404,11 +406,88 @@ class HostingStore(Database):
             for row in self.rows("SELECT * FROM agent_configs WHERE twin_id=?", (self.twin_id,))
         }
 
+    def running_agents(self):
+        return [
+            unpack(row)
+            for row in self.rows(
+                """SELECT * FROM agent_configs WHERE twin_id=? AND status='running'
+               ORDER BY started_at_ms, agent_id""",
+                (self.twin_id,),
+            )
+        ]
+
     def running(self):
-        rows = self.rows(
-            "SELECT * FROM agent_configs WHERE twin_id=? AND status='running'", (self.twin_id,)
-        )
-        return unpack(rows[0]) if rows else None
+        return next(iter(self.running_agents()), None)
+
+    @contextmanager
+    def _pauses(self, cid):
+        with self.write() as db:
+            now = now_ms()
+            db.execute(
+                """DELETE FROM connector_takeover_pauses
+                WHERE twin_id=? AND connector_id=? AND pause_until_ms<=?""",
+                (self.twin_id, cid, now),
+            )
+            yield db, now
+
+    def pause_summary(self, cid):
+        with self._pauses(cid) as (db, _):
+            return db.execute(
+                """SELECT count(*), min(pause_until_ms)
+                FROM connector_takeover_pauses WHERE twin_id=? AND connector_id=?""",
+                (self.twin_id, cid),
+            ).fetchone()
+
+    def set_takeover_pause(self, cid, conv_hash, trigger_mode, seconds):
+        with self._pauses(cid) as (db, now):
+            end = now + seconds * 1000
+            db.execute(
+                """INSERT OR REPLACE INTO connector_takeover_pauses
+                (twin_id,connector_id,conv_hash,trigger_mode,paused_at_ms,pause_until_ms)
+                VALUES (?,?,?,?,?,?)""",
+                (self.twin_id, cid, conv_hash, trigger_mode, now, end),
+            )
+            return {
+                "conv_hash": conv_hash,
+                "trigger_mode": trigger_mode,
+                "paused_at_ms": now,
+                "pause_until_ms": end,
+                "remaining_sec": seconds,
+            }
+
+    def list_takeover_pauses(self, cid, conv_hash=None):
+        with self._pauses(cid) as (db, now):
+            return [
+                dict(row)
+                for row in db.execute(
+                    """
+                SELECT conv_hash,trigger_mode,paused_at_ms,pause_until_ms,
+                       (pause_until_ms - ? + 999) / 1000 AS remaining_sec
+                FROM connector_takeover_pauses WHERE twin_id=? AND connector_id=?
+                  AND (? IS NULL OR conv_hash=?) ORDER BY pause_until_ms""",
+                    (now, self.twin_id, cid, conv_hash, conv_hash),
+                )
+            ]
+
+    def get_takeover_pause(self, cid, conv_hash):
+        return next(iter(self.list_takeover_pauses(cid, conv_hash)), None)
+
+    def clear_takeover_pauses(self, cid, conv_hash=None):
+        with self._pauses(cid) as (db, _):
+            return db.execute(
+                """DELETE FROM connector_takeover_pauses
+                WHERE twin_id=? AND connector_id=? AND (? IS NULL OR conv_hash=?)""",
+                (self.twin_id, cid, conv_hash, conv_hash),
+            ).rowcount
+
+    def clamp_takeover_pauses(self, cid, seconds):
+        with self._pauses(cid) as (db, now):
+            end = now + seconds * 1000
+            return db.execute(
+                """UPDATE connector_takeover_pauses SET pause_until_ms=?
+                WHERE twin_id=? AND connector_id=? AND pause_until_ms>?""",
+                (end, self.twin_id, cid, end),
+            ).rowcount
 
     def save_link(self, aid, link, hosted_mode, acp_meta, ma_meta=None):
         ma = link.protocol == "ma_openapi"
@@ -529,24 +608,11 @@ class HostingStore(Database):
 
     def set_state(self, aid, status, *, pid=None, started_at_ms=None, error=""):
         with self.write() as db:
-            try:
-                db.execute(
-                    """UPDATE agent_configs SET status=?,pid=?,started_at_ms=?,last_error=?,
-                    updated_at_ms=? WHERE twin_id=? AND agent_id=?""",
-                    (status, pid, started_at_ms, redact(error)[:400], now_ms(), self.twin_id, aid),
-                )
-            except sqlite3.IntegrityError:
-                running = db.execute(
-                    """SELECT c.agent_id,s.display_name FROM agent_configs c
-                    LEFT JOIN agent_probe_snapshots s USING(twin_id,agent_id)
-                    WHERE c.twin_id=? AND status='running'""",
-                    (self.twin_id,),
-                ).fetchone()
-                if not running or status != "running":
-                    raise
-                raise TwinAgentAlreadyRunningError(
-                    self.twin_id, running[0], running[1] or running[0], aid
-                ) from None
+            db.execute(
+                """UPDATE agent_configs SET status=?,pid=?,started_at_ms=?,last_error=?,
+                updated_at_ms=? WHERE twin_id=? AND agent_id=?""",
+                (status, pid, started_at_ms, redact(error)[:400], now_ms(), self.twin_id, aid),
+            )
             if status == "running":
                 db.execute("DELETE FROM hosting_meta WHERE key='bootstrap_autostart_agent'")
 
@@ -611,7 +677,7 @@ class HostingStore(Database):
                         """INSERT INTO connector_agent_bindings
                         (twin_id,connector_id,agent_id,bound_at_ms,updated_at_ms) VALUES(?,?,?,?,?)
                         ON CONFLICT(twin_id,connector_id) DO UPDATE SET
-                        agent_id=excluded.agent_id, updated_at_ms=excluded.updated_at_ms""",
+                        agent_id=excluded.agent_id, bound_at_ms=excluded.bound_at_ms, updated_at_ms=excluded.updated_at_ms""",
                         (self.twin_id, cid, aid, now, now),
                     )
             return previous

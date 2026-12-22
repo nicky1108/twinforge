@@ -22,7 +22,7 @@ from twinforge.knowledge import is_sensitive_hr_topic
 from twinforge.knowledge.ec_client import ec_query
 from twinforge.knowledge.guard import SENSITIVE_HR_REPLY
 from twinforge.privacy import redact
-from twinforge.storage import now_ms
+from twinforge.storage import HostingError, now_ms
 
 # Match the image signatures used on the wire (PNG, JPEG, GIF87a/89a and RIFF/WebP).
 # Long document URLs and filesystem paths alone are not evidence of a payload echo.
@@ -40,6 +40,8 @@ class Batch:
     deadline: float = 0
     task: asyncio.Task | None = None
     stage: str = "inbound"
+    silence_seconds: float = 0
+    agent_id: str = ""
 
 
 class SilenceScheduler:
@@ -58,6 +60,7 @@ class SilenceScheduler:
         self.pending = {}
         self.tasks = set()
         self.cooldowns = {}
+        self._pause_timers: dict[str, asyncio.TimerHandle] = {}
         self.sending = set()
         self.policy = ws.orchestration
 
@@ -68,10 +71,98 @@ class SilenceScheduler:
         self.tasks.add(batch.task)
         batch.task.add_done_callback(self.tasks.discard)
 
-    def _decision(self, batch, outcome, reason):
-        self.audit.decision(batch.events[-1], batch.stage, outcome, reason, batch.id)
+    def connector_policy(self, cid):
+        if cid not in self.connectors.items:
+            raise HostingError(404, "UNKNOWN_CONNECTOR", "未知连接器", resource_id=cid)
+        return getattr(self.ws, cid).reply_policy
 
-    def cancel_conversation(self, key, reason):
+    def pause_for(self, key):
+        cid, conversation = key
+        if self.connector_policy(cid).pause_on_owner_takeover:
+            return self.hosting.store.get_takeover_pause(cid, self.audit.hash(conversation))
+
+    def restore_pauses(self):
+        for cid in self.connectors.items:
+            policy = self.connector_policy(cid)
+            if not policy.pause_on_owner_takeover:
+                self.hosting.store.clear_takeover_pauses(cid)
+            else:
+                self.hosting.store.clamp_takeover_pauses(cid, policy.takeover_pause_seconds)
+            self._schedule_expiry(cid)
+
+    def _schedule_expiry(self, cid):
+        # One wakeup per connector, even with many paused conversations.
+        if previous := self._pause_timers.pop(cid, None):
+            previous.cancel()
+        count, end = self.hosting.store.pause_summary(cid)
+        if end:
+            self._pause_timers[cid] = asyncio.get_running_loop().call_later(
+                max(0.001, (end - now_ms()) / 1000), self.publish_pause, cid
+            )
+        return count
+
+    def publish_pause(self, cid, pause=None):
+        self.audit.publish(
+            {
+                "type": "takeover_pause_updated",
+                "connector_id": cid,
+                "twin_id": self.ws.workspace_id,
+                "pause": pause,
+                "active_pauses_count": self._schedule_expiry(cid),
+            }
+        )
+
+    def _takeover(self, key, reason):
+        policy = self.connector_policy(key[0])
+        pause = None
+        if policy.pause_on_owner_takeover and reason in ("OWNER_REPLIED", "READ_STATUS_TRUE"):
+            pause = self.hosting.store.set_takeover_pause(
+                key[0],
+                self.audit.hash(key[1]),
+                "owner_reply" if reason == "OWNER_REPLIED" else "owner_read",
+                policy.takeover_pause_seconds,
+            )
+            self.publish_pause(key[0], pause)
+        self.cancel_conversation(key, reason, pause=pause)
+        return pause
+
+    def _meta(self, event, *, batch=None, route=None, pause=None):
+        cid = event.connector_id
+        policy = self.connector_policy(cid)
+        runtime = (
+            self.connectors.get(cid).capabilities().takeover_runtime(policy.takeover_detection_mode)
+        )
+        route = route or self.hosting.resolve_route(cid)
+        return {
+            "pause_on_owner_takeover": policy.pause_on_owner_takeover,
+            "takeover_pause_seconds": policy.takeover_pause_seconds,
+            "takeover_detection_mode": policy.takeover_detection_mode,
+            "reply_badge_enabled": policy.reply_badge_enabled,
+            "reply_badge_text": policy.reply_badge_text,
+            "agent_id": batch.agent_id if batch else route["agent_id"],
+            "silence_seconds": batch.silence_seconds if batch else policy.silence_seconds,
+            "connector_id": cid,
+            "bound_agent_id": route["agent_id"],
+            "bound_agent_status": route["agent_status"],
+            "running_agent_ids": self.hosting.running_agent_ids(),
+            "effective_takeover_mode": runtime["effective_mode"],
+            "degraded": runtime["degraded"],
+            "pause_until_ms": (pause or {}).get("pause_until_ms"),
+            "trigger_mode": (pause or {}).get("trigger_mode"),
+        }
+
+    def _decision(self, batch, outcome, reason, *, pause=None, meta=None):
+        event = batch.events[-1]
+        self.audit.decision(
+            event,
+            batch.stage,
+            outcome,
+            reason,
+            batch.id,
+            meta=meta or self._meta(event, batch=batch, pause=pause),
+        )
+
+    def cancel_conversation(self, key, reason, *, pause=None):
         if batch := self.pending.pop(key, None):
             self.connectors.get(key[0]).release_media(batch.events)
             if batch.task and batch.task is not asyncio.current_task():
@@ -82,6 +173,7 @@ class SilenceScheduler:
                 if batch.stage in ("generate", "pre_send")
                 else "ABORTED_HUMAN_TAKEOVER",
                 reason,
+                pause=pause,
             )
         self.cooldowns.pop(key, None)
 
@@ -97,7 +189,9 @@ class SilenceScheduler:
         for event in list(b.events):
             if event.message_id != mid:
                 continue
-            self.audit.decision(event, b.stage, "ABORTED_RECALLED", "RECALLED", b.id)
+            self.audit.decision(
+                event, b.stage, "ABORTED_RECALLED", "RECALLED", b.id, meta=self._meta(event, batch=b)
+            )
             self.connectors.get(key[0]).release_media([event])
             b.events.remove(event)
             b.task.cancel()
@@ -106,12 +200,19 @@ class SilenceScheduler:
             else:
                 self._schedule(key, b)
 
-    def _route(self, event, batch_id=None):
+    def _route(self, event, batch=None):
         route = self.hosting.resolve_route(event.connector_id)
         reason = route["route_block_reason"]
         if not reason:
             return route
-        self.audit.decision(event, "route", "SKIPPED", reason, batch_id)
+        self.audit.decision(
+            event,
+            "route",
+            "SKIPPED",
+            reason,
+            batch.id if batch else None,
+            meta=self._meta(event, route=route, batch=batch),
+        )
         message = (
             "连接器尚未绑定 Agent，请先分配归属"
             if reason == "UNBOUND_CONNECTOR"
@@ -134,19 +235,43 @@ class SilenceScheduler:
             e.primary_text,
             e.occurred_at_ms,
             allow_text_claim=e.event_kind == "message_received" and (e.is_from_owner or e.is_bot),
-        ) or matches_known_badge(e, self.policy)
+        ) or matches_known_badge(e, self.connector_policy(e.connector_id), self.policy)
 
     async def inbound(self, e, window=None):
         if e.workspace_id != self.ws.workspace_id or e.platform != e.connector_id:
             raise ValueError("事件不属于当前工作区或连接器")
         conn = self.connectors.get(e.connector_id)
         key = (e.connector_id, e.conversation_id)
-        if not self.audit.inbound(e):
+        meta = self._meta(e)
+        if window:
+            meta["silence_seconds"] = window
+        if not self.audit.inbound(e, meta=meta):
             return {"status": "duplicate", "trace_id": e.trace_id}
 
-        def done(status, reason):
-            self.audit.decision(e, "inbound", status, reason)
-            return {"status": status.lower(), "reason": reason, "trace_id": e.trace_id}
+        policy = self.connector_policy(e.connector_id)
+
+        def done(status, reason, pause=None):
+            if pause:
+                meta.update(pause_until_ms=pause["pause_until_ms"], trigger_mode=pause["trigger_mode"])
+            self.audit.decision(e, "inbound", status, reason, meta=meta)
+            result = {
+                "status": status.lower(),
+                "reason": reason,
+                "trace_id": e.trace_id,
+                "connector_id": e.connector_id,
+                "agent_id": meta["bound_agent_id"],
+            }
+            if pause:
+                result.update(
+                    pause_until_ms=pause["pause_until_ms"], trigger_mode=pause["trigger_mode"]
+                )
+            if (
+                e.platform == "simulator"
+                and conn.history
+                and conn.history[-1]["trace_id"] == e.trace_id
+            ):
+                conn.history[-1]["takeover_result"] = result
+            return result
 
         if self.is_self_reply(e):
             return done("SKIPPED", "SELF_LOOP")
@@ -170,24 +295,24 @@ class SilenceScheduler:
                 except sqlite3.Error:
                     # Optional projection failure must never prevent a takeover or a reply.
                     self.audit.publish({"type": "ledger_signal_failed"})
-        if e.is_from_owner or e.event_kind == "read_receipt" or e.is_read:
-            reason = (
-                "READ_STATUS_TRUE" if e.is_read or e.event_kind == "read_receipt" else "OWNER_REPLIED"
-            )
-            batch = self.pending.get(key)
-            if (
-                e.is_from_owner
-                or not batch
-                or e.is_read
-                or any(ev.message_id == e.message_id for ev in batch.events)
-            ):
-                self.cancel_conversation(key, reason)
-            return done("SKIPPED" if e.is_read else "SIGNAL", reason)
+        if e.is_from_owner and e.event_kind == "message_received":
+            return done("SIGNAL", "OWNER_REPLIED", self._takeover(key, "OWNER_REPLIED"))
+        if e.event_kind == "read_receipt" or e.is_read:
+            if policy.takeover_detection_mode == "owner_read":
+                batch = self.pending.get(key)
+                pause = None
+                if not batch or e.is_read or any(ev.message_id == e.message_id for ev in batch.events):
+                    pause = self._takeover(key, "READ_STATUS_TRUE")
+                return done("SKIPPED" if e.is_read else "SIGNAL", "READ_STATUS_TRUE", pause)
+            if e.event_kind == "read_receipt":
+                return done("SIGNAL", "READ_IGNORED_BY_POLICY")
         if filtered:
             return done("SKIPPED", filtered)
         route = self._route(e)
         if not route["routable"]:
             return route
+        if pause := self.pause_for(key):
+            return done("SKIPPED", "OWNER_TAKEOVER_PAUSED", pause)
         if key in self.sending:
             return done("SKIPPED", "IN_FLIGHT")
         until, count = self.cooldowns.get(key, (0, 0))
@@ -196,6 +321,9 @@ class SilenceScheduler:
         if count >= self.policy.max_consecutive_auto_replies:
             return done("SKIPPED", "LOOP_BREAKER")
         b = self.pending.setdefault(key, Batch())
+        if b.events and b.agent_id != route["agent_id"]:
+            self.cancel_conversation(key, "ROUTE_CHANGED")
+            b = self.pending.setdefault(key, Batch())
         if b.events and b.events[-1].trust_zone != e.trust_zone:
             self.cancel_conversation(key, "TRUST_ZONE_CHANGED")
             b = self.pending.setdefault(key, Batch())
@@ -203,12 +331,10 @@ class SilenceScheduler:
             self._decision(b, "MERGED", "FOLLOW_UP")
         b.events.append(e)
         b.stage = "inbound"
-        window = window or (
-            self.ws.simulator_window_sec
-            if e.platform == "simulator"
-            else self.policy.silence_window_sec
-        )
-        b.deadline = min(b.started + self.policy.max_batch_wait_sec, time.monotonic() + window)
+        b.agent_id = route["agent_id"]
+        b.silence_seconds = window or policy.silence_seconds
+        max_wait = max(self.policy.max_batch_wait_sec, b.silence_seconds)
+        b.deadline = min(b.started + max_wait, time.monotonic() + b.silence_seconds)
         self._schedule(key, b)
         # Inbound history queries must not block webhook acknowledgement or incoming owner signals.
         return {"status": "pending", "trace_id": e.trace_id, **self._state(b)}
@@ -216,6 +342,9 @@ class SilenceScheduler:
     def _state(self, b):
         return {
             "batch_id": b.id,
+            "connector_id": b.events[-1].connector_id,
+            "agent_id": b.agent_id,
+            "silence_seconds": b.silence_seconds,
             "stage": b.stage,
             "count": len(b.events),
             "deadline_ms": now_ms() + max(0, round((b.deadline - time.monotonic()) * 1000)),
@@ -273,7 +402,14 @@ class SilenceScheduler:
             self._update_media(conn, b.events)
             if degraded or not partial:
                 reason = "MEDIA_DEGRADED" if degraded else "MEDIA_PARTIAL"
-                self.audit.decision(b.events[-1], "media", "PROCEED", reason, b.id)
+                self.audit.decision(
+                    b.events[-1],
+                    "media",
+                    "PROCEED",
+                    reason,
+                    b.id,
+                    meta=self._meta(b.events[-1], batch=b),
+                )
             partial = not degraded
         # Never relay an echoed transport payload or a scratch filename, even from a model.
         reply = answer.reply_text
@@ -302,11 +438,20 @@ class SilenceScheduler:
 
         async def guard(stage):
             b.stage = stage
-            reason = await conn.takeover(events)
+            mode = self.connector_policy(key[0]).takeover_detection_mode
+            reason = await conn.takeover(events, detection_mode=mode)
+            if (
+                reason == "READ_STATUS_TRUE"
+                and self.connector_policy(key[0]).takeover_detection_mode != "owner_read"
+            ):
+                reason = None
             if not current():
                 return False
             if reason:
-                self.cancel_conversation(key, reason)
+                self._takeover(key, reason)
+                return False
+            if pause := self.pause_for(key):
+                self._decision(b, "SKIPPED", "OWNER_TAKEOVER_PAUSED", pause=pause)
                 return False
             return True
 
@@ -365,8 +510,11 @@ class SilenceScheduler:
             if not await guard("silence_expire"):
                 return
             self._decision(b, "PROCEED", "NO_TAKEOVER")
-            route = self._route(event, b.id)
+            route = self._route(event, b)
             if not route["routable"]:
+                return
+            if route["agent_id"] != b.agent_id:
+                self._decision(b, "SKIPPED", "ROUTE_CHANGED")
                 return
             b.stage = "media"
             async with prepare_images(
@@ -381,13 +529,6 @@ class SilenceScheduler:
                 if not current():
                     return
                 if batch.entries:
-                    # Both binding and retrieval policy can change during a download.
-                    active = self._route(event, b.id)
-                    if not active["routable"]:
-                        return
-                    if active["agent_id"] != route["agent_id"]:
-                        self._decision(b, "SKIPPED", "ROUTE_CHANGED")
-                        return
                     sensitive = sensitive or any(
                         is_sensitive_hr_topic(t) for t in batch.summaries.values()
                     )
@@ -424,6 +565,13 @@ class SilenceScheduler:
                         self._decision(b, "PROCEED", "MEDIA_DEGRADED")
                     elif images.failed_count or images.truncated_count:
                         self._decision(b, "PROCEED", "MEDIA_PARTIAL")
+                # Media and knowledge retrieval may have yielded to a rebind or stop.
+                active = self._route(event, b)
+                if not active["routable"]:
+                    return
+                if active["agent_id"] != b.agent_id:
+                    self._decision(b, "SKIPPED", "ROUTE_CHANGED")
+                    return
                 b.stage = "generate"
                 request = AgentRequest(
                     trace_id=event.trace_id,
@@ -467,7 +615,7 @@ class SilenceScheduler:
                 answer.reply_text = self._image_reply(b, conn, batch, answer, text)
             if not await guard("pre_send"):
                 return
-            current_route = self._route(event, b.id)
+            current_route = self._route(event, b)
             if not current_route["routable"]:
                 return
             if current_route["agent_id"] != request.agent_id:
@@ -486,16 +634,25 @@ class SilenceScheduler:
             self.pending.pop(key)
             conn.release_media(events)
             idem = digest("out", b.id, "1")
-            if not self.audit.reserve(event, b.id, idem, answer):
+            meta = self._meta(event, batch=b, route=current_route)
+            if not self.audit.reserve(event, b.id, idem, answer, agent_id=request.agent_id, meta=meta):
                 return
             final_text = format_reply_text(
                 answer.reply_text,
-                enabled=self.policy.reply_badge_enabled,
-                badge_text=self.policy.reply_badge_text,
+                enabled=meta["reply_badge_enabled"],
+                badge_text=meta["reply_badge_text"],
             )
             self.audit.register_outbound_fingerprint(idem, *key, final_text, sent_at_ms=now_ms())
             self.sending.add(key)
-            msg = OutboundMessage(event=event, text=final_text, idempotency_key=idem)
+            msg = OutboundMessage(
+                event=event,
+                text=final_text,
+                idempotency_key=idem,
+                agent_id=request.agent_id,
+                agent_name=current_route["agent_name"],
+                model_used=answer.model_used,
+                reply_badge_enabled=meta["reply_badge_enabled"],
+            )
             status = "DELIVERY_UNKNOWN"
             remote_id = None
             try:
@@ -517,7 +674,7 @@ class SilenceScheduler:
                 elif remote_id:
                     self.audit.bind_outbound_remote_id(idem, remote_id)
                 self.audit.finish(idem, status)
-                self._decision(b, status, "AUTO_REPLY" if status == "SENT" else status)
+                self._decision(b, status, "AUTO_REPLY" if status == "SENT" else status, meta=meta)
         except asyncio.CancelledError:
             if current() and b.stage == "generate":
                 self._decision(b, "SKIPPED", "AGENT_CANCELLED")
@@ -545,6 +702,9 @@ class SilenceScheduler:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
     async def shutdown(self):
+        for timer in self._pause_timers.values():
+            timer.cancel()
+        self._pause_timers.clear()
         for key, batch in self.pending.items():
             self.connectors.get(key[0]).release_media(batch.events)
             self._decision(batch, "SKIPPED", "SHUTDOWN")

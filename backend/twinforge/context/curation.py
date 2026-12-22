@@ -32,7 +32,7 @@ class GraphCurator:
         self.graph = graph
         self.hosting = hosting
 
-    async def curate(self, source_text, focus="entities_and_relations"):
+    async def curate(self, source_text, focus="entities_and_relations", agent_id=None):
         text = redact(source_text)[:MAX_SOURCE]
         blocks = self.graph.assemble_context(text, max_tokens=2400)["blocks"]
         request = AgentRequest(
@@ -48,7 +48,7 @@ class GraphCurator:
             context_blocks=[{**b, "text": redact(b["text"])} for b in blocks if b["layer"] == "graph"],
             user_payload=f"关注范围 {redact(focus)[:100]}\n{text}",
         )
-        result = await self.hosting.generate_for_role("graph", request)
+        result = await self.hosting.generate_for_role("graph", request, agent_id=agent_id)
         proposals = result.proposals if result.action == "reply" else {}
         return {
             **result.metadata(request.workspace_id),
@@ -85,10 +85,12 @@ class GraphCurator:
             )
         return "\n".join(source)[:MAX_SOURCE]
 
-    async def curate_workspace(self, audit, knowledge, *, focus="entities_and_relations"):
-        active = self.hosting.active_agent()
+    async def curate_workspace(
+        self, audit, knowledge, *, focus="entities_and_relations", agent_id=None
+    ):
+        agent_id = agent_id if agent_id is not None else self.hosting.role_agent("graph")
         payload = await asyncio.to_thread(self._source, audit, knowledge, focus)
-        if not active or (self.hosting.active_agent() or {}).get("id") != active["id"]:
+        if not self.hosting.is_running(agent_id):
             raise RuntimeError("收集语料期间 Agent 已切换")
         request = AgentRequest(
             workspace_id=self.hosting.twin_id,
@@ -107,7 +109,7 @@ class GraphCurator:
             ),
             user_payload=payload,
         )
-        result = await self.hosting.generate_for_role("graph", request)
+        result = await self.hosting.generate_for_role("graph", request, agent_id=agent_id)
         if result.action != "reply":
             raise RuntimeError("Agent 未生成梳理结果")
         proposals, warnings = clean_proposals(result.proposals, self.graph.predicates)

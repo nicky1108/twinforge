@@ -30,6 +30,7 @@ from twinforge.config import (
     AgentModelsUpdateInput,
     AgentName,
     Config,
+    ConnectorReplyPolicyUpdate,
     DwsProfileId,
     GraphContextConfig,
     GraphMode,
@@ -100,7 +101,7 @@ class Simulation(Config):
     text: str = Field("", max_length=4000)
     mention: bool = True
     is_read: bool = False
-    silence_sec: float | None = Field(None, ge=2, le=10)
+    silence_sec: float | None = Field(None, ge=1, le=600)
 
 
 class StartRequest(Config):
@@ -108,6 +109,7 @@ class StartRequest(Config):
 
 
 class RecallInput(Config):
+    agent_id: AgentName | None = None
     query: str = Field(min_length=1, max_length=4000, pattern=r"\S")
     zone: TrustZone = TrustZone.OWNER_SELF
     limit: int = Field(5, ge=1, le=20)
@@ -123,6 +125,7 @@ class LiveSpaceSearchInput(Config):
 
 
 class CurationInput(Config):
+    agent_id: AgentName | None = None
     source_text: str = Field(min_length=1, max_length=MAX_SOURCE, pattern=r"\S")
     focus: str = Field("entities_and_relations", max_length=100)
 
@@ -154,6 +157,7 @@ class GraphConfigUpdate(Config):
 
 
 class AutoCurateInput(Config):
+    agent_id: AgentName | None = None
     focus: str = Field("entities_and_relations", max_length=100)
     wait: bool = True
 
@@ -165,7 +169,7 @@ class CLIConnectRequest(Config):
 
 class BindingInput(Config):
     agent_id: str
-    reassign: bool = False
+    reassign: bool = True
 
 
 class ConnectorBatch(Config):
@@ -318,7 +322,9 @@ def create_app(home: Path | None = None):
                 ):
                     return JSONResponse({"detail": message}, 422)
             return JSONResponse({"detail": "请检查服务地址、请求头、名称与权限设置"}, 422)
-        if request.url.path == "/api/orchestration/reply-badge":
+        if request.url.path == "/api/orchestration/reply-badge" or request.url.path.endswith(
+            "/reply-policy"
+        ):
             for error in exc.errors():
                 if error["type"] == "value_error":
                     return JSONResponse({"detail": error["msg"].removeprefix("Value error, ")}, 422)
@@ -443,8 +449,48 @@ def create_app(home: Path | None = None):
 
     @app.get("/api/connectors")
     async def connectors(r: Local):
-        items = r.connectors.describe(r.hosting.managed_connectors(), r.ws.simulator_window_sec)
-        return [{**item, "cli": r.cli_manager.status(item["id"])} for item in items]
+        items = r.connectors.describe(
+            r.hosting.managed_connectors(), r.ws.simulator.reply_policy.silence_seconds
+        )
+        return [
+            {**item, **r.connector_rule(item["id"]), "cli": r.cli_manager.status(item["id"])}
+            for item in items
+        ]
+
+    @app.get("/api/connectors/{connector_id}/reply-policy")
+    async def connector_policy(connector_id: str, r: Local):
+        return r.connector_rule(connector_id)
+
+    @app.patch("/api/connectors/{connector_id}/reply-policy")
+    @app.put("/api/connectors/{connector_id}/reply-policy")
+    async def save_policy(connector_id: str, body: ConnectorReplyPolicyUpdate, r: Local):
+        return await r.update_connector_policy(connector_id, body)
+
+    @app.get("/api/connectors/{connector_id}/pauses")
+    async def pauses(
+        connector_id: str, r: Local, conversation_id: str | None = Query(None, min_length=1)
+    ):
+        r.scheduler.connector_policy(connector_id)
+        items = r.hosting_store.list_takeover_pauses(
+            connector_id, r.audit.hash(conversation_id) if conversation_id else None
+        )
+        return {
+            "twin_id": r.ws.workspace_id,
+            "connector_id": connector_id,
+            "count": len(items),
+            "items": items,
+        }
+
+    @app.delete("/api/connectors/{connector_id}/pauses")
+    async def clear_pauses(
+        connector_id: str, r: Local, conversation_id: str | None = Query(None, min_length=1)
+    ):
+        r.scheduler.connector_policy(connector_id)
+        cleared = r.hosting_store.clear_takeover_pauses(
+            connector_id, r.audit.hash(conversation_id) if conversation_id else None
+        )
+        r.scheduler.publish_pause(connector_id)
+        return {"ok": True, "cleared": cleared}
 
     @app.get("/api/connectors/cli/status")
     async def cli_status(r: Local, refresh: bool = False):
@@ -486,6 +532,10 @@ def create_app(home: Path | None = None):
             "ok": True,
             "twin_id": r.ws.workspace_id,
             "changed": old[connector_id] != body.agent_id,
+            "previous_agent_connectors": r.hosting.item(old[connector_id])["bound_connectors"]
+            if old[connector_id]
+            else [],
+            "agent_connectors": r.hosting.item(body.agent_id)["bound_connectors"],
             "previous_agent_id": old[connector_id],
             "binding": r.hosting.resolve_route(connector_id),
         }
@@ -555,6 +605,7 @@ def create_app(home: Path | None = None):
         return {
             **r.simulator.history_page(conversation_id, limit, before_seq),
             "pending": r.scheduler.state(conversation_id),
+            "takeover_pause": r.scheduler.pause_for(("simulator", conversation_id)),
             "now_ms": now_ms(),
         }
 
@@ -652,11 +703,13 @@ def create_app(home: Path | None = None):
         }
 
     @app.get("/api/orchestration/reply-badge")
-    async def reply_badge(r: Local):
+    async def reply_badge(r: Local, response: Response):
+        response.headers["Deprecation"] = "true"
         return r.reply_badge_config()
 
     @app.put("/api/orchestration/reply-badge")
-    async def save_reply_badge(body: ReplyBadgeUpdate, r: Local):
+    async def save_reply_badge(body: ReplyBadgeUpdate, r: Local, response: Response):
+        response.headers["Deprecation"] = "true"
         return await r.update_reply_badge(body)
 
     @app.get("/api/graph/config")
@@ -676,7 +729,9 @@ def create_app(home: Path | None = None):
     @app.post("/api/graph/curate/auto")
     async def auto_curate(r: Local, body: AutoCurateInput | None = None):
         body = body or AutoCurateInput()
-        await r.trigger_auto_curation("manual", focus=body.focus, wait=body.wait)
+        await r.trigger_auto_curation(
+            "manual", focus=body.focus, wait=body.wait, agent_id=body.agent_id
+        )
         data = {"ok": True, "twin_id": r.ws.workspace_id, "curation": r.curation_status.model_dump()}
         if not body.wait:
             return JSONResponse(data, 202)
@@ -685,11 +740,11 @@ def create_app(home: Path | None = None):
     @app.post("/api/graph/curate")
     @app.post("/api/context/curate")
     async def curate(body: CurationInput, r: Local):
-        return await r.curate_graph(body.source_text, body.focus)
+        return await r.curate_graph(body.source_text, body.focus, body.agent_id)
 
     @app.post("/api/knowledge/recall")
     async def knowledge_recall(body: RecallInput, r: Local):
-        return await r.recall_knowledge(body.query, body.zone, body.limit)
+        return await r.recall_knowledge(body.query, body.zone, body.limit, body.agent_id)
 
     @app.get("/api/context/graph")
     def graph(r: Local):

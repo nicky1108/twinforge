@@ -353,7 +353,9 @@ class AgentRouter:
         return self.backends[name]
 
     async def generate(self, request):
-        if request.agent_id and self.host_manager:
+        if self.host_manager:
+            if not request.agent_id:
+                raise RuntimeError("托管消息缺少绑定 Agent")
             return await self.host_manager.generate(request.agent_id, request)
         start = time.monotonic()
         for name in dict.fromkeys([self.routing.primary, self.routing.fallback]):

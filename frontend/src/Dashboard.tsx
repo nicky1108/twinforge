@@ -19,6 +19,8 @@ import {
 } from "lucide-react";
 import {
   RunningAgent,
+  runningAgents,
+  type ConnectorReplyPolicy,
   protocolLabel,
   api,
   clock,
@@ -35,6 +37,8 @@ import {
   useData,
 } from "./ui";
 
+import { AgentIcon } from "./AgentIcon";
+import { ruleSummary } from "./ConnectorRuleCard";
 import { MediaSummary } from "./ImageAttachments";
 
 import Pagination, { PageData } from "./Pagination";
@@ -57,6 +61,9 @@ type Row = {
   reason_code: string;
   delivery_status: string;
   agent_profile: string;
+  agent_id?: string;
+  meta_json?: string;
+  rule_meta_json?: string;
   rating: string;
 };
 const statuses: Record<string, string> = {
@@ -88,6 +95,8 @@ export const reasons: Record<string, string> = {
   AGENT_CANCELLED: "Agent 已取消推理",
   CONNECTOR_DISCONNECTED: "通道已断开或切换账号",
   ROUTE_CHANGED: "生成期间连接器归属已变更",
+  OWNER_TAKEOVER_PAUSED: "本人接管暂停中",
+  READ_IGNORED_BY_POLICY: "已按回复规则忽略已读",
   OWNER_REPLIED: "真人已回复",
   READ_STATUS_TRUE: "真人已读",
   RECALLED: "原消息撤回",
@@ -135,6 +144,16 @@ type AuditPage = PageData<Row> & { tab: Tab };
 type TraceDetail = Record<Tab, Row[]> & {
   event?: Row;
   summary: {
+    agent_id?: string;
+    model_used?: string;
+    applied_rule?: Partial<ConnectorReplyPolicy> & {
+      bound_agent_id?: string | null;
+      effective_takeover_mode?: string;
+      degraded?: boolean;
+      trigger_mode?: string;
+      pause_until_ms?: number;
+      running_agent_ids?: string[];
+    };
     connector_id: string;
     conv_type: string;
     latest_status: string;
@@ -157,6 +176,62 @@ function Status({ value }: { value: string }) {
 
 function conversation(type: string) {
   return type === "group" ? "群聊" : type === "dm" ? "单聊" : "—";
+}
+
+export function TraceRule({ summary }: { summary: TraceDetail["summary"] }) {
+  const rule = summary.applied_rule;
+  const agent = summary.agent_id;
+  const mode = rule?.effective_takeover_mode;
+  const bound = rule?.bound_agent_id;
+  const reassigned = bound !== undefined && (bound ?? null) !== (agent ?? null);
+  return (
+    <section className="trace-rule-grid">
+      <h2>路由与命中规则</h2>
+      <span>连接器</span>
+      <b>{names[summary.connector_id] || summary.connector_id}</b>
+      <span>
+        {reassigned
+          ? "原路由 Agent"
+          : summary.model_used
+            ? "处理 Agent"
+            : "归属 Agent"}
+      </span>
+      <b>{agent ? names[agent] || agent : "未绑定"}</b>
+      {reassigned && (
+        <>
+          <span>决策时归属</span>
+          <b>{bound ? names[bound] || bound : "未绑定"}</b>
+        </>
+      )}
+      <span>处理模型</span>
+      <b>{summary.model_used || "—"}</b>
+      {rule?.silence_seconds != null && (
+        <>
+          <span>静默时长</span>
+          <b>{rule.silence_seconds} 秒</b>
+          <span>接管方式</span>
+          <b>
+            {rule.takeover_detection_mode === "owner_read"
+              ? "本人已读"
+              : "本人回复"}
+            {rule.degraded &&
+              (mode === "owner_read_polling_fallback"
+                ? "（降级 · 未读列表辅助检测）"
+                : "（降级 · 按本人回复）")}
+          </b>
+          <span>接管暂停</span>
+          <b>
+            {rule.pause_on_owner_takeover
+              ? rule.takeover_pause_seconds + " 秒"
+              : "关闭"}
+            {rule.pause_until_ms ? " · 至 " + clock(rule.pause_until_ms) : ""}
+          </b>
+          <span>AI 分身标签</span>
+          <b>{rule.reply_badge_enabled ? rule.reply_badge_text : "已隐藏"}</b>
+        </>
+      )}
+    </section>
+  );
 }
 
 export function TraceModal({
@@ -242,6 +317,7 @@ export function TraceModal({
             <Tag>{conversation(trace.summary.conv_type)}</Tag>
             <Status value={trace.summary.latest_status} />
           </div>
+          <TraceRule summary={trace.summary} />
           {trace.events.map((e) => (
             <MediaSummary key={e.id} json={e.media_meta_json} />
           ))}
@@ -257,7 +333,11 @@ export function TraceModal({
           {trace.outbound.map((o) => (
             <div className="host-note" key={o.id}>
               <div className="row wrap">
-                <b>{names[o.agent_profile] || o.agent_profile}</b>
+                <b>
+                  {names[o.agent_id || o.agent_profile] ||
+                    o.agent_id ||
+                    o.agent_profile}
+                </b>
                 {o.model_used}
                 <Status value={o.delivery_status} />
               </div>
@@ -345,11 +425,19 @@ export function AuditRows({
         ? statuses[r.event_kind] || r.event_kind
         : tab === "decisions"
           ? reasons[reason] || reason
-          : names[r.agent_profile] || r.agent_profile || "回复反馈";
+          : names[r.agent_id || r.agent_profile] ||
+            r.agent_id ||
+            r.agent_profile ||
+            "回复反馈";
+    const agent = r.agent_id && (names[r.agent_id] || r.agent_id);
+    const title =
+      agent && (tab === "events" || tab === "decisions")
+        ? label + " · " + agent
+        : label;
     return {
       r,
       status,
-      label,
+      label: title,
       reason: reasons[reason] || reason,
       source: names[r.connector_id] || r.connector_id || "—",
       type: conversation(r.conv_type),
@@ -564,10 +652,13 @@ const steps = [
   [Send, "安全外发", "发送前复检", "green"],
 ] as const;
 function Pipeline({ health }: { health: Health }) {
-  const a = health.active_agent;
-  const generation = a
-    ? a.display_name + " · " + protocolLabel(a.protocol, a.cli_mode)
-    : "未启动 Agent";
+  const running = runningAgents(health);
+  const generation =
+    running
+      .map(
+        (a) => a.display_name + " · " + protocolLabel(a.protocol, a.cli_mode),
+      )
+      .join("、") || "未启动 Agent";
   const [expanded, setExpanded] = useState<boolean>();
   const open = expanded ?? health.counts.events === 0;
   return (
@@ -576,7 +667,7 @@ function Pipeline({ health }: { health: Health }) {
         <h2>自动代回流程</h2>
         <small>
           {health.pending ? health.pending + " 个会话等待中" : "空闲"} ·
-          当前底座 {a?.display_name || "未启动"}
+          当前底座 {running.map((a) => a.display_name).join("、") || "未启动"}
         </small>
         <button
           className="link"
@@ -650,7 +741,7 @@ export function Overview({
       "含介入与撤回",
     ],
   ] as const;
-  const active = health.active_agent;
+  const running = runningAgents(health);
   const routes = health.managed_connectors;
   const summary =
     routes.filter((c) => c.routable).length + "/" + routes.length + " 可路由";
@@ -682,8 +773,11 @@ export function Overview({
         ))}
       </div>
       <div className="mobile-ops-summary card">
-        <span className={"dot" + (active ? "" : " off")} />
-        <b>{active?.display_name || "未启动 Agent"}</b> · {summary}
+        <span className={"dot" + (running.length ? "" : " off")} />
+        <b>
+          {running.map((a) => a.display_name).join("、") || "未启动 Agent"}
+        </b>{" "}
+        · {summary}
         <a className="link" href="#agents">
           管理
           <ChevronRight size={14} />
@@ -695,16 +789,24 @@ export function Overview({
           <header>
             <h2>
               <Bot />
-              托管 Agent
+              托管 Agent ({running.length})
             </h2>
             <a className="link" href="#agents">
-              {active ? "管理底座" : "前往启动"}
+              {running.length ? "管理底座" : "前往启动"}
               <ChevronRight size={14} />
             </a>
           </header>
           <div className="ops-agent">
-            {active ? (
-              <RunningAgent agent={active} />
+            {running.length ? (
+              running.map((a) => (
+                <div className="ops-instance" key={a.id}>
+                  <RunningAgent agent={a} icon={<AgentIcon agentId={a.id} />} />
+                  <small>
+                    {a.bound_connectors.map((cid) => names[cid]).join("、") ||
+                      "未绑定连接器"}
+                  </small>
+                </div>
+              ))
             ) : (
               <Tag color="orange">未启动 Agent，代回已暂停</Tag>
             )}
@@ -753,6 +855,16 @@ export function Overview({
                         : "未启动"
                       : "未绑定"}
                 </Tag>
+                {channel?.reply_policy && (
+                  <small className="ops-rule">
+                    {ruleSummary(channel)}
+                    {channel.active_pauses_count > 0 && (
+                      <Tag color="orange">
+                        接管暂停中 · {channel.active_pauses_count}
+                      </Tag>
+                    )}
+                  </small>
+                )}
               </div>
             );
           })}

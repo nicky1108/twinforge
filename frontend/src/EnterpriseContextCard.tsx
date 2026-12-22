@@ -170,7 +170,11 @@ export function ECHealth({
         <b>当前底座</b>
         {s.active_agent_id && s.active_agent_protocol ? (
           <>
-            {protocolLabel(s.active_agent_protocol)}
+            {s.running_agents_count > 1
+              ? s.running_agents_count +
+                " 个实例 · " +
+                s.running_agent_ids.join("、")
+              : protocolLabel(s.active_agent_protocol)}
             <Tag color={s.ec_supported_by_active_agent ? "green" : "amber"}>
               {s.ec_supported_by_active_agent ? "运行中" : "未就绪"}
             </Tag>

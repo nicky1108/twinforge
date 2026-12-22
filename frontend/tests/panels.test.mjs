@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { after, test } from "node:test";
-import { createElement } from "react";
+import { Children, createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 
@@ -33,7 +33,7 @@ const { ImageComposer, MediaSummary, checkImages, imageInput } = await vite.ssrL
 );
 const { reasons } = await vite.ssrLoadModule("/src/Dashboard.tsx");
 
-const { default: ReplyBadgeCard } = await vite.ssrLoadModule("/src/ReplyBadgeCard.tsx");
+const { default: ConnectorRuleCard } = await vite.ssrLoadModule("/src/ConnectorRuleCard.tsx");
 const { HabitsPanel, LedgerPanel } = await vite.ssrLoadModule("/src/Graph.tsx");
 
 const { GraphHeading } = await vite.ssrLoadModule("/src/Graph.tsx");
@@ -45,7 +45,7 @@ const { ECJsonForm, ECJsonInput, ECConnectorForm, importedFields, initDraft, pay
   await vite.ssrLoadModule("/src/graph/ECConnectorForm.tsx");
 
 const { Pagination } = await vite.ssrLoadModule("/src/Pagination.tsx");
-const { Overview, AuditRows, TraceModal } =
+const { Overview, AuditRows, TraceModal, TraceRule } =
   await vite.ssrLoadModule("/src/Dashboard.tsx");
 const { AgentPanel } = await vite.ssrLoadModule("/src/Agents.tsx");
 const { AgentIcon } = await vite.ssrLoadModule("/src/AgentIcon.tsx");
@@ -369,23 +369,70 @@ test("审计图片摘要只展示元信息与降级原因", () => {
 });
 
 
-test("回复标签开关、文案、空值校验及消息预览", () => {
-  const badge = (enabled, text) => render(ReplyBadgeCard, {
-    config: {
-      reply_badge_enabled: enabled,
-      reply_badge_text: text,
-      default_badge_text: "[AI分身代回]",
+function ruleCardProps(policy) {
+  return {
+    connector: {
+      id: "feishu",
+      config: { enabled: true },
+      capabilities: { supports_read_receipt_event: false, takeover_detection_note: "不支持已读回执，按本人回复接管" },
+      binding: { agent_id: "agy", routable: true, agent_protocol:"acp" },
+      active_pauses_count: 1,
+      reply_policy: {
+        silence_seconds: 15,
+        pause_on_owner_takeover: true,
+        takeover_pause_seconds: 300,
+        takeover_detection_mode:"owner_read",
+        reply_badge_enabled: true,
+        reply_badge_text: "[AI分身代回]",
+        default_badge_text: "[AI分身代回]",
+        ...policy,
+      }
     },
-    refresh() {},
-  });
+    agents: [{ id: "agy", linked:true, status:"running", display_name:"agy" }, {id:"mock", linked:true, status:"linked_stopped", display_name:"Mock"}],
+    editor: {busy:false}, refresh() {},
+  };
+}
+
+test("回复标签开关、文案、空值校验及消息预览", () => {
+  const badge = (enabled, text) => render(ConnectorRuleCard, ruleCardProps({
+    reply_badge_enabled: enabled,
+    reply_badge_text: text,
+  }));
   const shown = badge(true, "[AI分身代回]");
   assert.match(shown, /已显示.*aria-checked="true".*自定义标签文案.*\[AI分身代回\] 收到，我看完同步你。/);
-  assert.match(shown, /保存设置.*恢复默认/);
+  assert.match(shown, /保存规则.*恢复默认/);
+  assert.match(shown, /飞书归属 Agent.*agy · 运行中.*Mock · 已停止.*解绑.*可路由.*解除暂停/);
+  assert.match(shown, /静默时长.*15s.*本人接管后暂停回复.*暂停时长.*本人回复.*本人已读.*不支持已读回执/);
+  assert.doesNotMatch(shown, /multiple=|orchestration/);
   assert.match(badge(true, "【合成示例】"), /【合成示例】 收到，我看完同步你。/);
   const hidden = badge(false, "【合成示例】");
   assert.match(hidden, /已隐藏.*aria-checked="false".*不拼接标签/);
   assert.doesNotMatch(hidden, /【合成示例】 收到/);
   assert.match(badge(true, "  "), /开启时文案不能为空/);
+});
+
+test("暂停时长清空重填或输入小数时保持已保存值对应的单位", () => {
+  function controls({ props }) {
+    return props ? [props, ...Children.toArray(props.children).flatMap(controls)] : [];
+  }
+  function edit(seconds, ...values) {
+    const props = ruleCardProps({ takeover_pause_seconds: seconds });
+    const states = [];
+    // 在同一次服务端渲染中触发 onChange，让 React 保留每次输入后的草稿。
+    render(function EditingCard() {
+      const card = ConnectorRuleCard(props);
+      const fields = controls(card);
+      const input = fields.find((p) => p.id === "feishu-pause");
+      const unit = fields.find((p) => p["aria-label"] === "暂停时长单位");
+      states.push([input.value, unit.value]);
+      if (values.length) input.onChange({ target: { value: values.shift() } });
+      return card;
+    });
+    return states;
+  }
+  assert.deepEqual(edit(45, "", "10"), [[45, 1], ["", 1], [10, 1]]);
+  assert.deepEqual(edit(300, "1.5"), [[5, 60], [1.5, 60]]);
+  assert.deepEqual(edit(0, "1.5"), [["", 60], [1.5, 60]]);
 });
 
 test("沟通风格、来源说明和空态指引", () => {
@@ -995,4 +1042,89 @@ test("视觉审计的八组正文和标签配色均满足 WCAG 4.5 比 1", () =>
       (luminance(colors[bg]) + 0.05) / (luminance(colors[fg]) + 0.05);
     assert.ok(ratio >= 4.5, fg + " / " + bg + " = " + ratio);
   }
+});
+
+test("多实例各自拥有一个运行管理入口，底座网格不重复", () => {
+  const items = ["agy", "codex"].map((id, i) => ({
+    id,
+    display_name: i ? "Codex" : "agy",
+    protocol: i ? "app_server" : "acp",
+    pid: i ? null : 1234,
+    checked_locations: ["PATH"],
+    status: "running",
+    linked: true,
+    ma_info: {},
+    bound_connectors: i ? ["simulator", "feishu"] : ["dingtalk"],
+    started_at_ms: Date.now(),
+  }));
+  const data = { items, active_agent: items[0], running_agents: items, running_count: 2 };
+  const html = render(AgentPanel, { data, rev: 0 });
+  assert.match(html, /运行中 Agent \(2\).*3 个连接器可路由.*running-agent-grid.*PID 1234.*钉钉.*App Server.*本地模拟器/);
+  assert.doesNotMatch(html, /只能运行一个|切换运行中的 Agent/);
+  for (const id of ["agy", "codex"])
+    assert.equal(html.split('data-agent-icon="' + id + '"').length, 2);
+  for (const text of ["停止运行", "配置双模型", "管理连接器", "冒烟测试"])
+    assert.equal(html.split(text).length, 3);
+  const summary = render(Overview, {
+    health: {
+      ...data,
+      counts: { events: 0, sent: 0, aborted: 0 },
+      pending: 0,
+      graph: { entities: 5 },
+      managed_connectors: [{ connector_id: "feishu", agent_name: "Codex", routable: true }],
+    },
+    connectors: [{
+      id: "feishu",
+      config: { enabled: true },
+      takeover_runtime: { effective_mode: "owner_reply_degraded" },
+      reply_policy: { silence_seconds: 22, reply_badge_enabled: true, reply_badge_text: "【合成】" },
+      active_pauses_count: 2,
+    }],
+  });
+  assert.match(summary, /agy、Codex.*托管 Agent \(2\).*PID 1234.*App Server.*22 秒静默.*【合成】.*接管暂停中.*agy · ACP、Codex · App Server/);
+});
+
+test("追踪展示独立规则快照、处理模型与已读降级，旧记录正常显示", () => {
+  const summary = {
+    connector_id: "dingtalk",
+    agent_id: "codex",
+    model_used: "demo",
+    applied_rule: {
+      silence_seconds: 45,
+      takeover_detection_mode: "owner_read",
+      effective_takeover_mode: "owner_read_polling_fallback",
+      degraded: true,
+      pause_on_owner_takeover: true,
+      takeover_pause_seconds: 300,
+      reply_badge_enabled: true,
+      reply_badge_text: "【合成】",
+    },
+  };
+  assert.match(render(TraceRule, { summary }), /钉钉.*Codex.*demo.*45 秒.*本人已读.*降级.*300 秒.*【合成】/);
+  for (const [bound, expected] of [["agy", /决策时归属.*agy/i], [null, /决策时归属.*未绑定/]]) {
+    const moved = render(TraceRule, { summary: {
+      ...summary, applied_rule: { ...summary.applied_rule, bound_agent_id: bound },
+    } });
+    assert.match(moved, /原路由 Agent.*Codex/);
+    assert.match(moved, expected);
+  }
+  assert.doesNotMatch(render(TraceRule, { summary: { connector_id: "simulator" } }), /undefined|null/);
+  for (const [reason, expected] of [
+    ["OWNER_TAKEOVER_PAUSED", "本人接管暂停中"],
+    ["READ_IGNORED_BY_POLICY", "已按回复规则忽略已读"],
+  ]) {
+    const html = render(AuditRows, {
+      tab: "decisions",
+      rows: [{ id: 1, connector_id: "feishu", agent_id: "codex", outcome: "SKIPPED", reason_code: reason }],
+    });
+    assert.ok(html.includes(expected + " · Codex"));
+  }
+});
+
+test("EC 运行信息显示所有底座", () => {
+  const html = render(ECHealth, { status: {
+    active_agent_id: "agy", active_agent_protocol: "acp", running_agents_count: 2,
+    running_agent_ids: ["agy","codex"], ec_supported_by_active_agent: true, warnings: [],
+  } });
+  assert.match(html, /当前底座.*2 个实例.*agy、codex.*运行中/);
 });

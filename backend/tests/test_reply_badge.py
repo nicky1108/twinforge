@@ -74,6 +74,8 @@ def test_badge_validation(client, monkeypatch):
 
 def test_api_isolation_and_events(client):
     initial = client.get(URL).json()
+    assert initial.pop("deprecated")
+    assert set(initial.pop("per_connector")) == {"simulator", "feishu", "dingtalk"}
     assert initial == {
         "twin_id": "default",
         **body(),

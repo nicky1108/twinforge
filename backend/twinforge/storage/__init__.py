@@ -87,13 +87,14 @@ CREATE INDEX IF NOT EXISTS outbound_fp_expiry ON outbound_fingerprints(expires_a
 AUDIT_TABLES = ("events", "decisions", "outbound", "feedback")
 _PAGE_QUERIES = {
     "events": """SELECT e.*, d.outcome latest_outcome, d.stage latest_stage,
-        d.reason_code latest_reason_code, d.batch_id latest_batch_id
+        d.reason_code latest_reason_code, d.batch_id latest_batch_id,
+        d.meta_json, json_extract(d.meta_json, '$.agent_id') agent_id
         FROM events e LEFT JOIN decisions d ON d.id = (
           SELECT id FROM decisions WHERE trace_id=e.trace_id ORDER BY id DESC LIMIT 1
         ) ORDER BY e.id DESC""",
-    "decisions": """SELECT d.*, e.connector_id, e.conv_type, e.event_kind, e.media_meta_json
+    "decisions": """SELECT d.*, json_extract(d.meta_json, '$.agent_id') agent_id, e.connector_id, e.conv_type, e.event_kind, e.media_meta_json
         FROM decisions d LEFT JOIN events e USING(trace_id) ORDER BY d.id DESC""",
-    "outbound": """SELECT o.*, e.connector_id, e.conv_type, e.event_kind
+    "outbound": """SELECT coalesce(o.connector_id, e.connector_id) connector_id, o.*, e.conv_type, e.event_kind
         FROM outbound o LEFT JOIN events e USING(trace_id) ORDER BY o.id DESC""",
     "feedback": """SELECT f.*, e.connector_id, e.conv_type, o.agent_profile,
         o.model_used, o.delivery_status, o.batch_id
@@ -118,10 +119,15 @@ class Audit(Database):
     def __init__(self, folder: Path, salt: str, publish=lambda event: None):
         super().__init__(folder / "audit.db", SCHEMA)
         with self.connect(write=True) as db:
-            if "media_meta_json" not in {
-                row["name"] for row in db.execute("PRAGMA table_info(events)")
-            }:
-                db.execute("ALTER TABLE events ADD COLUMN media_meta_json TEXT")
+            for table, fields in {
+                "events": ["media_meta_json"],
+                "decisions": ["meta_json"],
+                "outbound": ["connector_id", "agent_id", "rule_meta_json"],
+            }.items():
+                present = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+                for field in fields:
+                    if field not in present:
+                        db.execute(f"ALTER TABLE {table} ADD COLUMN {field} TEXT")
         self.salt = salt
         self.publish = publish
         self.folder = folder
@@ -201,6 +207,9 @@ class Audit(Database):
 
     def _emit(self, table, record):
         data = {"type": table, **record}
+        if table in ("events", "decisions") and record.get("meta_json"):
+            meta = json.loads(record["meta_json"])
+            data.update(connector_id=meta["connector_id"], agent_id=meta["agent_id"])
         self.publish(data)
         path = self.folder / datetime.now().strftime("audit-%Y%m%d-%H.jsonl")
         try:
@@ -210,7 +219,7 @@ class Audit(Database):
         except OSError:
             self.publish({"type": "backup_failed"})
 
-    def _add(self, table, **fields):
+    def _add(self, table, *, emit_meta=None, **fields):
         fields["created_at_ms"] = now_ms()
         with self.connect(write=True) as db:
             row = db.execute(
@@ -219,7 +228,10 @@ class Audit(Database):
             ).fetchone()
         if row:
             if table != "outbound":  # Publish once, after the transport returns.
-                self._emit(table, dict(row))
+                record = dict(row)
+                if emit_meta:
+                    record["meta_json"] = json.dumps(emit_meta, ensure_ascii=False)
+                self._emit(table, record)
             return row["id"]
 
     @staticmethod
@@ -229,13 +241,24 @@ class Audit(Database):
             return (preview + " · " if e.text else "") + f"{len(e.image_blocks)} 张图片"
         return preview
 
-    def inbound(self, e):
+    def inbound(self, e, *, meta=None):
         summary = json.dumps(e.media_summary()) if e.has_images else None
         return self._add(
             "events",
+            emit_meta=meta,
             trace_id=e.trace_id,
             event_hash=self.hash(e.event_id),
-            dedup_hash=self.hash(digest(e.connector_id, e.conversation_id, e.event_kind, e.message_id)),
+            # The simulator can explicitly issue a new read signal for the same last message.
+            dedup_hash=self.hash(
+                digest(
+                    e.connector_id,
+                    e.conversation_id,
+                    e.event_kind,
+                    e.event_id
+                    if e.platform == "simulator" and e.event_kind == "read_receipt"
+                    else e.message_id,
+                )
+            ),
             workspace_id=e.workspace_id,
             connector_id=e.connector_id,
             conv_hash=self.hash(e.conversation_id),
@@ -264,7 +287,7 @@ class Audit(Database):
             {"trace_id": event.trace_id, "media_meta_json": summary, "preview_text": preview},
         )
 
-    def decision(self, e, stage, outcome, reason, batch=None):
+    def decision(self, e, stage, outcome, reason, batch=None, *, meta=None):
         self._add(
             "decisions",
             trace_id=e.trace_id,
@@ -272,14 +295,18 @@ class Audit(Database):
             stage=stage,
             outcome=outcome,
             reason_code=reason,
+            meta_json=json.dumps(meta, ensure_ascii=False) if meta else None,
         )
 
-    def reserve(self, event, batch, key, response):
+    def reserve(self, event, batch, key, response, *, agent_id=None, meta=None):
         return self._add(
             "outbound",
             trace_id=event.trace_id,
             batch_id=batch,
             idempotency_key=key,
+            connector_id=event.connector_id,
+            agent_id=agent_id or response.backend,
+            rule_meta_json=json.dumps(meta, ensure_ascii=False) if meta else None,
             agent_profile=response.backend,
             model_used=response.model_used,
             delivery_status="DELIVERY_UNKNOWN",
@@ -365,6 +392,9 @@ class Audit(Database):
             return None
         event = next((r for r in events if r["trace_id"] == trace_id), None)
         source = event or (events[0] if events else {})
+        delivery = outbound[-1] if outbound else {}
+        rule = delivery.get("rule_meta_json") or (decisions[-1]["meta_json"] if decisions else None)
+        applied = json.loads(rule) if rule else {}
         ratable = next((r["id"] for r in reversed(outbound) if r["delivery_status"] == "SENT"), None)
         return {
             "trace_id": trace_id,
@@ -376,6 +406,12 @@ class Audit(Database):
             "feedback": feedback,
             "summary": {
                 **{key: source.get(key) for key in ("connector_id", "conv_type", "event_kind")},
+                "agent_id": delivery.get("agent_id")
+                or delivery.get("agent_profile")
+                or applied.get("agent_id")
+                or applied.get("bound_agent_id"),
+                "model_used": delivery.get("model_used"),
+                "applied_rule": applied,
                 "latest_status": (decisions and decisions[-1]["outcome"])
                 or (outbound and outbound[-1]["delivery_status"])
                 or source.get("event_kind"),
@@ -398,7 +434,6 @@ from .hosting import (
     ConnectorAlreadyBoundError,
     HostingError,
     HostingStore,
-    TwinAgentAlreadyRunningError,
 )
 
 __all__ = [
@@ -407,6 +442,5 @@ __all__ = [
     "Database",
     "HostingError",
     "HostingStore",
-    "TwinAgentAlreadyRunningError",
     "now_ms",
 ]

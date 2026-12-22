@@ -1,7 +1,7 @@
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
-_RELEASE = "1.7.0"
+_RELEASE = "1.8.0"
 try:
     __version__ = version("twinforge")
 except PackageNotFoundError:

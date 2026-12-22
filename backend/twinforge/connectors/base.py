@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field, computed_field
 
-from twinforge.config import DEFAULT_BADGE, Policy, digest
+from twinforge.config import DEFAULT_BADGE, BadgePolicy, Policy, TakeoverDetectionMode, digest
 from twinforge.storage import now_ms
 
 BADGE = DEFAULT_BADGE
@@ -176,14 +176,38 @@ class ConnectorCapabilities(BaseModel):
     personal_identity: bool = False
     bot_identity: bool = True
     supports_read_status: bool = False
+    supports_read_receipt_event: bool = False
+    read_detection_support: Literal["native_event", "polling_heuristic", "unsupported"] = "unsupported"
+    takeover_detection_note: str = ""
     supports_unread_safe_history: bool = False
     supports_quote_reply: bool = True
     supports_recall_event: bool = True
     supports_interactive_card: bool = False
     supports_media_download: bool = False
 
+    def takeover_runtime(self, mode: TakeoverDetectionMode):
+        effective = mode
+        if mode == "owner_read" and not self.supports_read_receipt_event:
+            effective = (
+                "owner_read_polling_fallback"
+                if self.read_detection_support == "polling_heuristic"
+                else "owner_reply_degraded"
+            )
+        return {
+            "configured_mode": mode,
+            "effective_mode": effective,
+            "degraded": effective != mode,
+            "note": self.takeover_detection_note
+            if mode == "owner_read"
+            else "仅本人回复触发接管，忽略已读信号。",
+        }
+
 
 class OutboundMessage(BaseModel):
+    agent_id: str | None = None
+    agent_name: str | None = None
+    model_used: str = ""
+    reply_badge_enabled: bool = True
     event: EventEnvelope
     text: str
     idempotency_key: str
@@ -229,13 +253,17 @@ def fresh(value):
     return ms is not None and abs(now_ms() - ms) < 300_000
 
 
-def matches_known_badge(e: EventEnvelope, policy: Policy) -> bool:
+def matches_known_badge(
+    e: EventEnvelope, policy: BadgePolicy, workspace_policy: Policy | None = None
+) -> bool:
     primary = e.primary_text
     if not primary and not any(b.kind in ("quote", "forward") for b in e.blocks):
         primary = e.text
     return BADGE in primary or any(
         _badge_prefix(primary, badge)
-        for badge in (policy.reply_badge_text, *policy.legacy_reply_badges)
+        for source in (policy, workspace_policy)
+        if source
+        for badge in (source.reply_badge_text, *source.legacy_reply_badges)
     )
 
 
@@ -306,7 +334,7 @@ class IMConnector(ABC):
                     "RECALLED"
                     if e.event_kind == "message_recalled"
                     else "READ_STATUS_TRUE"
-                    if e.is_read or e.event_kind == "read_receipt"
+                    if e.event_kind == "read_receipt" or (e.is_read and not e.is_from_owner)
                     else "OWNER_REPLIED",
                 )
             )
@@ -325,7 +353,8 @@ class IMConnector(ABC):
     async def history_for(self, events):
         return await self.fetch_history(events[0].conversation_id, mark_as_read=False)
 
-    async def takeover(self, events):
+    async def takeover(self, events, *, detection_mode: TakeoverDetectionMode = "owner_read"):
+        detect_read = detection_mode == "owner_read"
         conv = events[0].conversation_id
         ids = {e.message_id for e in events}
         first = min(e.occurred_at_ms for e in events)
@@ -340,21 +369,24 @@ class IMConnector(ABC):
         for item in history:
             if (
                 item.is_from_owner
+                and item.event_kind == "message_received"
                 and item.occurred_at_ms >= first
                 and item.message_id not in self_replies
             ):
                 return "OWNER_REPLIED"
             if item.message_id in ids:
-                if item.is_read:
-                    return "READ_STATUS_TRUE"
                 if item.event_kind == "message_recalled":
                     return "RECALLED"
-        if self.capabilities().supports_read_status:
+                if detect_read and (item.is_read or item.event_kind == "read_receipt"):
+                    return "READ_STATUS_TRUE"
+        if detect_read and self.capabilities().supports_read_status:
             latest = max(e.occurred_at_ms for e in events)
             ready = not self.read_status_delay_ms or now_ms() - latest >= self.read_status_delay_ms
             if ready and await self.check_read_state(conv, ids):
                 return "READ_STATUS_TRUE"
         for chat, mid, ts, reason in reversed(self.signals):
+            if reason == "READ_STATUS_TRUE" and not detect_read:
+                continue
             if chat == conv and (
                 (reason == "OWNER_REPLIED" and ts >= first)
                 or (reason != "OWNER_REPLIED" and mid in ids)
@@ -449,7 +481,9 @@ class ConnectorRegistry:
                     "id": name,
                     "available": route["available"],
                     "capabilities": conn.capabilities(),
-                    "config": conn.config or {"silence_sec": simulator_window_sec, "enabled": True},
+                    "config": conn.config.model_dump(exclude={"reply_policy"})
+                    if conn.config
+                    else {"silence_sec": simulator_window_sec, "enabled": True},
                     "binding": {k: v for k, v in route.items() if k != "available"},
                 }
             )
