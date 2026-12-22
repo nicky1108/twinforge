@@ -14,8 +14,7 @@ from pathspec import GitIgnoreSpec
 from pydantic import Field
 
 from twinforge.config import Config, Slug, digest
-from twinforge.context import scopes
-from twinforge.privacy import redact
+from twinforge.privacy import PRIVATE_CONFIG_FILES, redact, scopes
 from twinforge.storage import Database, now_ms
 from twinforge.storage.fts import expression, terms
 
@@ -184,6 +183,10 @@ class KnowledgeIndex(Database):
             if root.is_symlink():
                 raise ValueError("知识源路径已变化")
             for path in documents(root):
+                if path.name.casefold() in PRIVATE_CONFIG_FILES or (
+                    path.name == "workspace.yaml" and path.parent.parent.name == "workspaces"
+                ):
+                    continue
                 if path.is_symlink() or not path.is_file() or path.stat().st_size > 8 * 1024 * 1024:
                     continue
                 uri = str(path)

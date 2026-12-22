@@ -68,6 +68,15 @@ CREATE TABLE IF NOT EXISTS feedback (
  id INTEGER PRIMARY KEY, outbound_id INTEGER NOT NULL UNIQUE REFERENCES outbound(id),
  trace_id TEXT NOT NULL REFERENCES events(trace_id), rating TEXT, created_at_ms INTEGER
 );
+CREATE TABLE IF NOT EXISTS outbound_fingerprints (
+ id INTEGER PRIMARY KEY, idempotency_key TEXT UNIQUE NOT NULL, connector_id TEXT NOT NULL,
+ conv_hash TEXT NOT NULL, remote_msg_hash TEXT, text_fp TEXT NOT NULL,
+ sent_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS outbound_fp_conv
+ ON outbound_fingerprints(connector_id,conv_hash,expires_at_ms);
+CREATE INDEX IF NOT EXISTS outbound_fp_msg ON outbound_fingerprints(connector_id,remote_msg_hash);
+CREATE INDEX IF NOT EXISTS outbound_fp_expiry ON outbound_fingerprints(expires_at_ms);
 """
 
 
@@ -85,6 +94,76 @@ class Audit(Database):
 
     def hash(self, value):
         return digest(self.salt, value)
+
+    def _reply_fp(self, connector_id, conversation_id, text):
+        from twinforge.connectors.base import normalize_reply_text
+
+        return self.hash(digest("reply_fp", connector_id, conversation_id, normalize_reply_text(text)))
+
+    def register_outbound_fingerprint(self, idem, connector_id, conversation_id, text, sent_at_ms):
+        with self.connect(write=True) as db:
+            db.execute("DELETE FROM outbound_fingerprints WHERE expires_at_ms < ?", (now_ms(),))
+            db.execute(
+                """INSERT INTO outbound_fingerprints
+                (idempotency_key,connector_id,conv_hash,text_fp,sent_at_ms,expires_at_ms)
+                VALUES (?,?,?,?,?,?)""",
+                (
+                    idem,
+                    connector_id,
+                    self.hash(conversation_id),
+                    self._reply_fp(connector_id, conversation_id, text),
+                    sent_at_ms,
+                    sent_at_ms + 86_400_000,
+                ),
+            )
+
+    def bind_outbound_remote_id(self, idem, remote_message_id):
+        with self.connect(write=True) as db:
+            db.execute(
+                """UPDATE outbound_fingerprints SET remote_msg_hash=?
+                   WHERE idempotency_key=? AND remote_msg_hash IS NULL""",
+                (self.hash(remote_message_id), idem),
+            )
+
+    def delete_outbound_fingerprint(self, idem):
+        with self.connect(write=True) as db:
+            db.execute("DELETE FROM outbound_fingerprints WHERE idempotency_key=?", (idem,))
+
+    def match_outbound_fingerprint(
+        self, connector_id, conversation_id, message_id, text, occurred_at_ms, *, allow_text_claim=False
+    ):
+        if not message_id:
+            return False
+        now, remote = now_ms(), self.hash(message_id)
+        with self.connect(write=allow_text_claim) as db:
+            if db.execute(
+                """SELECT 1 FROM outbound_fingerprints
+                   WHERE connector_id=? AND remote_msg_hash=? AND expires_at_ms>=?""",
+                (connector_id, remote, now),
+            ).fetchone():
+                return True
+            if not allow_text_claim or not text:
+                return False
+            # Claim the oldest pending send once, even if the echo beats the receipt.
+            # Allow 5s of clock skew, including dws createTime truncation to whole seconds.
+            return bool(
+                db.execute(
+                    """UPDATE outbound_fingerprints SET remote_msg_hash=? WHERE id=(
+                    SELECT id FROM outbound_fingerprints
+                    WHERE connector_id=? AND conv_hash=? AND text_fp=? AND remote_msg_hash IS NULL
+                      AND expires_at_ms>=? AND sent_at_ms BETWEEN ? AND ?
+                    ORDER BY sent_at_ms ASC, id ASC LIMIT 1)""",
+                    (
+                        remote,
+                        connector_id,
+                        self.hash(conversation_id),
+                        self._reply_fp(connector_id, conversation_id, text),
+                        now,
+                        occurred_at_ms - 30_000,
+                        occurred_at_ms + 5_000,
+                    ),
+                ).rowcount
+            )
 
     def _emit(self, table, record):
         data = {"type": table, **record}

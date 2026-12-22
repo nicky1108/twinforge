@@ -56,11 +56,11 @@ _SENSITIVE_HR_RE = re.compile(
     re.IGNORECASE,
 )
 
-SENSITIVE_HR_REPLY = "这类涉及敏感人事信息，我不方便代答，建议直接联系本人或 HR 确认。"
+SENSITIVE_HR_REPLY = "这类人事信息我不方便代答，直接找本人或 HR 确认吧。"
 SENSITIVE_HR_PROMPT_RULE = (
     "涉及薪酬、绩效、薪资、工资、奖金、股权、考核等级、纪律处分、激励规则等敏感人事话题时，"
     "一律婉拒代答，不检索知识库或企业上下文，也不做任何猜测或承诺，"
-    f"可礼貌回复「{SENSITIVE_HR_REPLY}」。"
+    f"可直接回复「{SENSITIVE_HR_REPLY}」。"
 )
 
 

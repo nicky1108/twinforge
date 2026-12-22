@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import sqlite3
 import time
 from dataclasses import dataclass, field
 from uuid import uuid4
@@ -9,8 +10,14 @@ from uuid import uuid4
 from twinforge.agents import AgentRequest
 from twinforge.agents.base import IMAGE_PARTIAL, IMAGE_UNAVAILABLE
 from twinforge.config import digest
-from twinforge.connectors.base import BADGE, OutboundMessage, filter_reason
+from twinforge.connectors.base import (
+    OutboundMessage,
+    filter_reason,
+    format_reply_text,
+    matches_known_badge,
+)
 from twinforge.connectors.media import prepare_images, prepare_voice
+from twinforge.context.ledger_extractor import extract_message_signal
 from twinforge.knowledge import is_sensitive_hr_topic
 from twinforge.knowledge.enterprise_context import supports_ec
 from twinforge.knowledge.guard import SENSITIVE_HR_REPLY
@@ -116,6 +123,16 @@ class SilenceScheduler:
             "trace_id": event.trace_id,
         }
 
+    def is_self_reply(self, e):
+        return self.audit.match_outbound_fingerprint(
+            e.connector_id,
+            e.conversation_id,
+            e.message_id,
+            e.primary_text,
+            e.occurred_at_ms,
+            allow_text_claim=e.event_kind == "message_received" and (e.is_from_owner or e.is_bot),
+        ) or matches_known_badge(e, self.policy)
+
     async def inbound(self, e, window=None):
         if e.workspace_id != self.ws.workspace_id or e.platform != e.connector_id:
             raise ValueError("事件不属于当前工作区或连接器")
@@ -128,7 +145,7 @@ class SilenceScheduler:
             self.audit.decision(e, "inbound", status, reason)
             return {"status": status.lower(), "reason": reason, "trace_id": e.trace_id}
 
-        if BADGE in e.text:
+        if self.is_self_reply(e):
             return done("SKIPPED", "SELF_LOOP")
         for block in e.blocks:
             block.text = redact(block.text)
@@ -136,6 +153,20 @@ class SilenceScheduler:
         if e.event_kind == "message_recalled":
             self.drop_message(key, e.message_id)
             return done("SIGNAL", "RECALLED")
+        filtered = filter_reason(e, self.policy, self.audit.hash)
+        if (
+            self.ws.graph_context.extract_ledger_from_messages
+            and filtered in (None, "WORK_HOURS_OFF", "NOT_DIRECTED")
+            and e.primary_text
+            and not is_sensitive_hr_topic(e.text)
+        ):
+            signal = extract_message_signal(e, e.primary_text, self.audit.hash)
+            if signal:
+                try:
+                    self.graph.record_ledger_signal(signal)
+                except sqlite3.Error:
+                    # Optional projection failure must never prevent a takeover or a reply.
+                    self.audit.publish({"type": "ledger_signal_failed"})
         if e.is_from_owner or e.event_kind == "read_receipt" or e.is_read:
             reason = (
                 "READ_STATUS_TRUE" if e.is_read or e.event_kind == "read_receipt" else "OWNER_REPLIED"
@@ -149,8 +180,8 @@ class SilenceScheduler:
             ):
                 self.cancel_conversation(key, reason)
             return done("SKIPPED" if e.is_read else "SIGNAL", reason)
-        if reason := filter_reason(e, self.policy, self.audit.hash):
-            return done("SKIPPED", reason)
+        if filtered:
+            return done("SKIPPED", filtered)
         route = self._route(e)
         if not route["routable"]:
             return route
@@ -195,9 +226,20 @@ class SilenceScheduler:
         last = events[-1]
         text = "\n".join(e.text for e in events)
         chunks = self.knowledge.search(text, last.trust_zone, 5)
-        return self.graph.assemble_context(
-            text, last.sender_display_name, zone=last.trust_zone, knowledge=chunks
+        graph = self.graph
+        style = graph.resolve_owner_style(zone=last.trust_zone)
+        context = graph.assemble_context(
+            text,
+            last.sender_display_name,
+            zone=last.trust_zone,
+            knowledge=chunks,
+            separate_style=True,
         )
+        context["owner_style"] = style
+        context["sender_context"] = graph.resolve_sender_context(
+            last.sender_display_name, zone=last.trust_zone, conversation_type=last.conversation_type
+        )
+        return context
 
     def _update_media(self, conn, events):
         for event in events:
@@ -239,8 +281,8 @@ class SilenceScheduler:
             return reply
         if degraded and not text.strip():
             return IMAGE_UNAVAILABLE
-        if re.search(r"重发|重新发|文字|描述", reply) and re.search(
-            r"没能|未能|无法|没看|未读|看不|未看", reply
+        if re.search(r"重发|重新发|文字|描述|补一句|补充", reply) and re.search(
+            r"没能|未能|无法|没看|未读|看不|未看|没打开|打不开|没加载", reply
         ):
             return reply
         hint = IMAGE_UNAVAILABLE if degraded else IMAGE_PARTIAL
@@ -362,6 +404,8 @@ class SilenceScheduler:
                         else digest(*key, event.trust_zone)
                     ),
                     context_blocks=blocks,
+                    owner_style="" if sensitive else context.get("owner_style", ""),
+                    sender_context="" if sensitive else context.get("sender_context", ""),
                     user_payload=batch.payload(events) if images and not sensitive else text,
                     tool_policy="read_only" if allow_tools else "none",
                     mcp_policy=policy if allow_tools else None,
@@ -411,14 +455,20 @@ class SilenceScheduler:
             idem = digest("out", b.id, "1")
             if not self.audit.reserve(event, b.id, idem, answer):
                 return
-            self.sending.add(key)
-            msg = OutboundMessage(
-                event=event, text=BADGE + " " + answer.reply_text, idempotency_key=idem
+            final_text = format_reply_text(
+                answer.reply_text,
+                enabled=self.policy.reply_badge_enabled,
+                badge_text=self.policy.reply_badge_text,
             )
+            self.audit.register_outbound_fingerprint(idem, *key, final_text, sent_at_ms=now_ms())
+            self.sending.add(key)
+            msg = OutboundMessage(event=event, text=final_text, idempotency_key=idem)
             status = "DELIVERY_UNKNOWN"
+            remote_id = None
             try:
                 receipt = await asyncio.wait_for(conn.send_reply(msg), 15)
                 status = receipt.status
+                remote_id = receipt.remote_message_id
             except Exception:  # noqa: BLE001 - a connector error must never trigger a retry
                 status = "DELIVERY_UNKNOWN"
             finally:
@@ -429,6 +479,10 @@ class SilenceScheduler:
                         time.monotonic() + self.policy.cooldown_after_reply_sec,
                         count + 1,
                     )
+                if status == "FAILED":
+                    self.audit.delete_outbound_fingerprint(idem)
+                elif remote_id:
+                    self.audit.bind_outbound_remote_id(idem, remote_id)
                 self.audit.finish(idem, status)
                 self._decision(b, status, "AUTO_REPLY" if status == "SENT" else status)
         except asyncio.CancelledError:

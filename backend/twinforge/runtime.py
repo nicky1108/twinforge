@@ -1,13 +1,26 @@
 import asyncio
+import json
 import sqlite3
+from contextlib import suppress
 from uuid import uuid4
 
 import yaml
 
 from twinforge.agents import AgentHostManager, AgentRequest, AgentRouter
 from twinforge.agents.acp import finish
-from twinforge.config import EnterpriseContextConfig, LiveKnowledgeSpace, Settings, Workspace
+from twinforge.config import (
+    EnterpriseContextConfig,
+    GraphContextConfig,
+    LiveKnowledgeSpace,
+    Policy,
+    ReplyBadgeUpdate,
+    Settings,
+    Workspace,
+    atomic_write,
+    digest,
+)
 from twinforge.connectors import ConnectorRegistry, EventEnvelope
+from twinforge.connectors.base import DEFAULT_BADGE, format_reply_text
 from twinforge.connectors.cli_manager import CLIConnectorManager, resolve_cli_binary
 from twinforge.connectors.dingtalk import DingTalkConnector
 from twinforge.connectors.feishu import FeishuConnector
@@ -15,14 +28,26 @@ from twinforge.connectors.images import cleanup_workspace
 from twinforge.connectors.simulator import Simulator
 from twinforge.context import ContextEngine
 from twinforge.context.curation import CurationStatus, GraphCurator
+from twinforge.context.external_sources import SOURCE_LABELS, load_sources
 from twinforge.context.vault_paths import (
     ensure_vault_skeleton,
     is_sample_graph,
+    validate_readonly_file_path,
     validate_vault_path,
     writable,
 )
 from twinforge.context.vault_writer import GraphVaultWriter, load_summary
-from twinforge.knowledge import KnowledgeIndex, LiveKnowledgeService, probe_enterprise_context_status
+from twinforge.knowledge import KnowledgeIndex, LiveKnowledgeService
+from twinforge.knowledge.ec_import import ECImport, parse_import
+from twinforge.knowledge.ec_probe import probe_connector
+from twinforge.knowledge.ec_secrets import (
+    ECSecrets,
+    ECSecretStore,
+    ECTestInput,
+    EnterpriseContextUpdate,
+    merge_config,
+)
+from twinforge.knowledge.enterprise_context import public_enterprise_context_status
 from twinforge.privacy import redact
 from twinforge.registry import Registry
 from twinforge.silence import SilenceScheduler
@@ -39,10 +64,15 @@ class Runtime:
         ws.vault_path = validate_vault_path(
             ws.vault_path, settings_home=settings.home, allow_sample=True, must_exist=True
         )
-        self.graph = ContextEngine(self.folder / "context_index.db", ws.vault_path, ws.predicates)
+        self.graph = self._context_engine(ws.vault_path)
         self.knowledge = KnowledgeIndex(self.folder / "knowledge.db")
         self.live_kb = LiveKnowledgeService(ws)
         self._knowledge_config_lock = asyncio.Lock()
+        self.ec_secrets = ECSecretStore(self.folder)
+        self._ec_probe_lock = asyncio.Lock()
+        self._ec_cache = self.folder / "ec_tools_cache.json"
+        self._ec_last_probe = self._load_ec_cache()
+        self._policy_config_lock = asyncio.Lock()
         self.registry = Registry(settings.home, self.folder)
         self.hosting_store = HostingStore(self.folder, ws.workspace_id)
         self.simulator = Simulator(ws.workspace_id)
@@ -73,6 +103,8 @@ class Runtime:
             self.live_kb,
         )
         self.index_status = {}
+        for connector in self.connectors.items.values():
+            connector.bind_self_reply_checker(self.scheduler.is_self_reply)
         self.cli_manager = CLIConnectorManager(self)
 
     def publish(self, event):
@@ -107,6 +139,36 @@ class Runtime:
 
     async def ingest_event(self, event: EventEnvelope):
         return await self.scheduler.inbound(event)
+
+    def reply_badge_config(self):
+        policy = self.ws.orchestration
+        return {
+            "twin_id": self.ws.workspace_id,
+            "reply_badge_enabled": policy.reply_badge_enabled,
+            "reply_badge_text": policy.reply_badge_text,
+            "default_badge_text": DEFAULT_BADGE,
+            "preview": format_reply_text(
+                "收到，我看完同步你。",
+                enabled=policy.reply_badge_enabled,
+                badge_text=policy.reply_badge_text,
+            ),
+        }
+
+    async def update_reply_badge(self, body: ReplyBadgeUpdate):
+        async with self._policy_config_lock:
+            prev = self.ws.orchestration
+            legacy = prev.legacy_reply_badges.copy()
+            if prev.reply_badge_text and prev.reply_badge_text != body.reply_badge_text:
+                legacy.append(prev.reply_badge_text)
+            policy = Policy.model_validate(
+                {**prev.model_dump(), **body.model_dump(), "legacy_reply_badges": legacy}
+            )
+            self.settings.save(self.ws.model_copy(update={"orchestration": policy}))
+            self.ws.orchestration = self.scheduler.policy = policy
+            self.publish(
+                {"type": "reply_badge_updated", "twin_id": self.ws.workspace_id, **body.model_dump()}
+            )
+            return self.reply_badge_config()
 
     async def stop(self):
         self._stopping = True
@@ -170,12 +232,47 @@ class Runtime:
             raise HostingError(422, "UNKNOWN_SPACE", "未知知识库空间")
         return await self.live_kb.search(**body.model_dump())
 
-    async def set_enterprise_context(self, policy: EnterpriseContextConfig):
+    def _load_ec_cache(self):
+        path = self._ec_cache
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024 * 1024:
+                return None
+            data = json.loads(path.read_bytes())
+            if data["policy"] == digest(self.ws.enterprise_context.model_dump_json()):
+                probe = data["probe"]
+                if probe["ok"] is True and isinstance(probe["tools"], list):
+                    return {**probe, "tools_source": "cache"}
+        except (ValueError, KeyError, TypeError, OSError, RecursionError):
+            pass
+        return None
+
+    async def set_enterprise_context(
+        self, body: EnterpriseContextConfig | EnterpriseContextUpdate | ECImport
+    ):
         async with self._knowledge_config_lock:
-            self.settings.save(self.ws.model_copy(update={"enterprise_context": policy}))
+            current = self.ws.enterprise_context
+            if isinstance(body, ECImport):
+                body = parse_import(body, current, save=True)
+            if isinstance(body, EnterpriseContextConfig):
+                body = EnterpriseContextUpdate.model_validate(body.model_dump())
+            previous = self.ec_secrets.read()
+            policy, secrets = merge_config(current, body, previous)
+            changed = previous != secrets
+            if changed:
+                self.ec_secrets.write(secrets)
+            try:
+                self.settings.save(self.ws.model_copy(update={"enterprise_context": policy}))
+            except (OSError, ValueError, yaml.YAMLError):
+                if changed:
+                    self.ec_secrets.write(previous)
+                raise HostingError(500, "EC_STORAGE_ERROR", "工作区保存失败，已保留原配置") from None
+            if changed or policy != current:
+                self._ec_last_probe = None
+                with suppress(OSError):
+                    self._ec_cache.unlink(missing_ok=True)
             self.ws.enterprise_context = policy
             try:
-                await finish(self.hosting.set_enterprise_context(policy))
+                await finish(self.hosting.set_enterprise_context(policy, force_refresh=changed))
             finally:
                 self.publish(
                     {
@@ -188,7 +285,41 @@ class Runtime:
 
     def enterprise_context_status(self):
         # active_agent() also checks MA credentials, which this probe must never resolve.
-        return probe_enterprise_context_status(self.ws, self.hosting_store.running())
+        return public_enterprise_context_status(
+            self.ws, self.hosting_store.running(), last_probe=self._ec_last_probe
+        )
+
+    async def test_enterprise_context(self, body: ECTestInput):
+        if self._ec_probe_lock.locked():
+            raise HostingError(409, "EC_PROBE_BUSY", "已有检测正在进行")
+        async with self._ec_probe_lock:
+            current = self.ws.enterprise_context
+            previous = self.ec_secrets.read() if body.use_saved else ECSecrets()
+            base = current if body.use_saved else EnterpriseContextConfig()
+            policy, secrets = merge_config(base, body, previous)
+            snapshot = self.ws.model_copy(update={"enterprise_context": policy})
+            agent = self.hosting_store.running()
+            status = await asyncio.to_thread(public_enterprise_context_status, snapshot, agent)
+            result = await probe_connector(
+                policy, secrets, status["token_status"], status["server_registered_in_agy"]
+            )
+            # A draft cannot become the saved connector's status, even if another tab saves mid-probe.
+            if (
+                body.use_saved
+                and not body.model_fields_set - {"use_saved"}
+                and self.ws.enterprise_context is current
+            ):
+                self._ec_last_probe = result
+                with suppress(OSError):
+                    if result["ok"]:
+                        data = {"policy": digest(policy.model_dump_json()), "probe": result}
+                        atomic_write(self._ec_cache, json.dumps(data, ensure_ascii=False))
+                    else:
+                        self._ec_cache.unlink(missing_ok=True)
+            status = await asyncio.to_thread(
+                public_enterprise_context_status, snapshot, agent, last_probe=result
+            )
+            return {**result, "ec_status": status}
 
     async def recall_knowledge(self, query, zone="owner_self", limit=5):
         query = redact(query)[:4000]
@@ -234,6 +365,7 @@ class Runtime:
             "pending": len(self.scheduler.pending),
             "counts": self.audit.counts(),
             "graph": self.index_status,
+            "graph_mode": self.ws.graph_context.mode,
             "vault_path": str(self.ws.vault_path),
             "is_sample_graph": is_sample_graph(self.ws.vault_path),
             "auto_curate_on_agent_start": self.ws.auto_curate_on_agent_start,
@@ -248,8 +380,25 @@ class Runtime:
             "twin_id": self.ws.workspace_id,
         }
 
+    def _context_engine(self, path):
+        return ContextEngine(
+            self.folder / "context_index.db",
+            path,
+            self.ws.predicates,
+            config=self.ws.graph_context,
+            settings_home=self.settings.home,
+        )
+
+    def workbench(self):
+        return self.graph.workbench(self.audit)
+
     def graph_config(self):
+        context = self.ws.graph_context
+        sources = load_sources(context, self.settings.home)
         return {
+            "graph_context": context.model_dump(mode="json"),
+            "graph_mode": context.mode,
+            "external_sources_status": {f"readonly_{k}_file": s.info() for k, s in sources.items()},
             "twin_id": self.ws.workspace_id,
             "vault_path": str(self.ws.vault_path),
             "auto_curate_on_agent_start": self.ws.auto_curate_on_agent_start,
@@ -266,6 +415,20 @@ class Runtime:
 
     async def update_graph_config(self, body):
         async with self._graph_config_lock:
+            changes = body.model_dump(include=set(GraphContextConfig.model_fields), exclude_none=True)
+            for kind in SOURCE_LABELS:
+                key = f"readonly_{kind}_file"
+                if key in changes:
+                    if self._curation_lock.locked():
+                        raise HostingError(409, "CURATION_IN_PROGRESS", "图谱梳理期间不能更换只读文件")
+                    changes[key] = (
+                        validate_readonly_file_path(changes[key], settings_home=self.settings.home)
+                        if changes[key]
+                        else None
+                    )
+            context = GraphContextConfig.model_validate(
+                {**self.ws.graph_context.model_dump(), **changes}
+            )
             path = self.ws.vault_path
             if body.vault_path is not None:
                 if self._curation_lock.locked():
@@ -281,7 +444,7 @@ class Runtime:
                         path, init_skeleton=body.init_skeleton, settings_home=self.settings.home
                     )
             if path != self.ws.vault_path:
-                graph = ContextEngine(self.folder / "context_index.db", path, self.ws.predicates)
+                graph = self._context_engine(path)
                 index = await asyncio.to_thread(graph.rebuild_index)
                 self.ws.vault_path = path
                 self.graph = self.scheduler.graph = graph
@@ -289,8 +452,9 @@ class Runtime:
                 self.curation_status = load_summary(path)
             if body.auto_curate_on_agent_start is not None:
                 self.ws.auto_curate_on_agent_start = body.auto_curate_on_agent_start
-            self.settings.save(self.ws)
-            data = self.graph_config()
+            self.settings.save(self.ws.model_copy(update={"graph_context": context}))
+            self.ws.graph_context = self.graph.config = context
+            data = await asyncio.to_thread(self.graph_config)
             self.publish({"type": "graph_config_updated", **data})
             return data
 
@@ -341,7 +505,13 @@ class Runtime:
             else:
                 try:
                     writer = GraphVaultWriter(
-                        self.ws.vault_path, self.graph.predicates, self.settings.home
+                        self.ws.vault_path,
+                        self.graph.predicates,
+                        self.settings.home,
+                        readonly_files=[
+                            getattr(self.ws.graph_context, f"readonly_{kind}_file")
+                            for kind in SOURCE_LABELS
+                        ],
                     )
                 except (HostingError, OSError, ValueError):
                     status.status, status.error = "failed", "图谱目录不可写"

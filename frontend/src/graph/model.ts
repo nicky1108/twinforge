@@ -1,3 +1,5 @@
+import type { SourceStatus } from "../ui";
+
 export interface Entity {
   id: string;
   name: string;
@@ -43,6 +45,9 @@ export interface Entry {
   entity_id: string;
   entity_name: string;
   updated_at: string;
+  source?: string;
+  source_label?: string;
+  clickable?: boolean;
 }
 
 export interface Project extends Detail {
@@ -55,8 +60,21 @@ export interface Project extends Detail {
   tasks: Entry[];
 }
 
+export interface HabitCard {
+  key: Habit;
+  title: string;
+  text: string;
+  full_text?: string;
+  source?: string;
+  source_label?: string;
+  is_empty?: boolean;
+}
+
 export interface Workbench {
-  habits: { key: Habit; title: string; text: string }[];
+  habits: HabitCard[];
+  owner_resolution?: { owner_id: string; owner_name: string; method: string; hint: string };
+  style_profile?: { summary: string; has_custom_style: boolean; sources: SourceStatus[]; updated_at: string };
+  ledger_meta?: { sources: SourceStatus[]; total_before_limit: number; truncated: boolean };
   people: { owner: Person; nodes: Person[]; edges: Edge[] };
   projects: { owner: Person; items: Project[]; customers: Project[] };
   ledger: { updated_at: string } & Record<Bucket, Entry[]>;

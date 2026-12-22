@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { RefreshCw, ShieldCheck } from "lucide-react";
+import { ExternalLink, RefreshCw, ShieldCheck } from "lucide-react";
 import {
   api,
   commaList,
@@ -24,23 +24,38 @@ const oauth = {
   missing: ["无授权记录", ""],
 };
 
-function ECHealth({ status: s }: { status: EnterpriseContextStatus }) {
+export function ECPortal() {
+  return (
+    <a
+      className="button ec-portal-link"
+      href="https://ec.dingtalk.com"
+      target="_blank"
+      rel="noopener noreferrer"
+    >
+      打开千问办公 EC 控制台 <ExternalLink size={15} />
+    </a>
+  );
+}
+
+export function ECHealth({ status: s }: { status: EnterpriseContextStatus }) {
   return (
     <div className="stack ec-health">
       <div>
         <div className="row wrap">
-          <b>本机 agy · mcp_config.json</b>
-          <Tag color={s.server_registered_in_agy ? "green" : ""}>
-            {s.server_registered_in_agy
-              ? "已注册"
-              : s.mcp_config_found
-                ? "未注册"
-                : "未找到配置"}
-          </Tag>
+          <b>{s.server_name}</b>
+          <Tag>{s.transport === "sse" ? "SSE" : "Streamable HTTP"}</Tag>
+          {s.server_registered_in_agy != null && (
+            <Tag color={s.server_registered_in_agy ? "green" : ""}>
+              {s.server_registered_in_agy ? "已注册" : "未注册"}
+            </Tag>
+          )}
         </div>
         <small>
-          {s.server_name}{" "}
-          {s.resolved_server_url && "· " + s.resolved_server_url}
+          {s.server_url_configured ? "已设置请求地址" : "未设置直连地址"}
+          {s.auth_type === "oauth" &&
+            !s.server_url_configured &&
+            s.resolved_server_configured &&
+            " · 已按本机 agy 注册地址检查授权"}
         </small>
       </div>
       <div className="row wrap">
@@ -57,47 +72,50 @@ function ECHealth({ status: s }: { status: EnterpriseContextStatus }) {
           <Tag>未启动</Tag>
         )}
       </div>
-      <div>
-        <b>OAuth 授权状态</b>
-        <div className="scroll ec-stores">
-          <table>
-            <thead>
-              <tr>
-                <th>本机目录</th>
-                <th>状态</th>
-                <th>过期时间（北京时间）</th>
-              </tr>
-            </thead>
-            <tbody>
-              {s.token_stores.map((store) => {
-                const [label, color] = oauth[store.token_status];
-                return (
-                  <tr key={store.store}>
-                    <td>
-                      <code>{store.store}</code>
-                    </td>
-                    <td>
-                      <Tag color={color}>
-                        {store.file_exists ? label : "无文件"}
-                      </Tag>
-                    </td>
-                    <td>
-                      {store.expires_at ? (
-                        <time dateTime={store.expires_at}>
-                          {store.expires_at.slice(0, 19).replace("T", " ")}
-                        </time>
-                      ) : (
-                        "—"
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+      {s.auth_type !== "api_key" && (
+        <div>
+          <b>OAuth 授权状态</b>
+          <div className="scroll ec-stores">
+            <table>
+              <thead>
+                <tr>
+                  <th>本机目录</th>
+                  <th>状态</th>
+                  <th>过期时间（北京时间）</th>
+                </tr>
+              </thead>
+              <tbody>
+                {s.token_stores.map((store) => {
+                  const [label, color] = oauth[store.token_status];
+                  return (
+                    <tr key={store.store}>
+                      <td>
+                        <code>{store.store}</code>
+                      </td>
+                      <td>
+                        <Tag color={color}>
+                          {store.file_exists ? label : "无文件"}
+                        </Tag>
+                        {store.has_refresh_token && <small>有刷新记录</small>}
+                      </td>
+                      <td>
+                        {store.expires_at ? (
+                          <time dateTime={store.expires_at}>
+                            {store.expires_at.slice(0, 19).replace("T", " ")}
+                          </time>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          <small>只读检查本机授权元数据，凭据由 agy 管理。</small>
         </div>
-        <small>只读检查本机授权元数据，凭据由 agy 管理。</small>
-      </div>
+      )}
       {!!s.denied_servers_present_locally.length && (
         <p className="host-note success">
           已隔离本机黑名单服务 · {s.denied_servers_present_locally.join("、")}
@@ -135,6 +153,7 @@ export default function EnterpriseContextCard({
       enabled: form.has("enabled"),
       server_name: String(form.get("server_name")).trim(),
       server_url: String(form.get("server_url")).trim(),
+      server_url_configured: config.server_url_configured,
       allowed_mcp_servers: commaList(form.get("allowed_mcp_servers")),
       denied_mcp_servers: commaList(form.get("denied_mcp_servers")),
       preferred_tool: String(form.get("preferred_tool")).trim(),
@@ -181,10 +200,13 @@ export default function EnterpriseContextCard({
           </h2>
           <Tag color={color}>{label}</Tag>
         </div>
-        <button disabled={busy} onClick={refresh}>
-          <RefreshCw />
-          刷新状态
-        </button>
+        <div className="row wrap">
+          <ECPortal />
+          <button disabled={busy} onClick={refresh}>
+            <RefreshCw />
+            刷新状态
+          </button>
+        </div>
       </header>
       <div className="form ec-grid">
         <ECHealth status={status} />
@@ -234,7 +256,11 @@ export default function EnterpriseContextCard({
               maxLength={512}
               autoComplete="off"
               defaultValue={config.server_url}
-              placeholder="留空使用本机 agy 配置"
+              placeholder={
+                config.server_url_configured
+                  ? "已设置，留空不修改"
+                  : "留空由底座自行管理"
+              }
             />
           </label>
           <div className="pair">

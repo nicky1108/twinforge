@@ -400,6 +400,7 @@ class DingTalkConnector(IMConnector):
             if status == "failed":
                 return DeliveryReceipt(status="FAILED")
             sent = status in ("delivered", "sent", "success")
+            remote_id = result.get("openMessageId") or result.get("messageId")
         else:
             code = self.config.get("bot_id")
             token = self.config.get("access_token")
@@ -419,9 +420,10 @@ class DingTalkConnector(IMConnector):
                         "msgParam": json.dumps({"content": message.text}),
                     },
                 )
-                sent = (
-                    res.is_success
-                    and bool(res.json().get("processQueryKey"))
-                    and not res.json().get("invalidStaffIdList")
-                )
-        return DeliveryReceipt(status="SENT" if sent else "DELIVERY_UNKNOWN")
+                payload = res.json() if res.is_success else {}
+                remote_id = payload.get("processQueryKey")
+                sent = bool(remote_id) and not payload.get("invalidStaffIdList")
+        return DeliveryReceipt(
+            status="SENT" if sent else "DELIVERY_UNKNOWN",
+            remote_message_id=str(remote_id or "") or None,
+        )

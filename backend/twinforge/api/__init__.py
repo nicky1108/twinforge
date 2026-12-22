@@ -17,8 +17,10 @@ from twinforge.config import (
     AgentName,
     Config,
     DwsProfileId,
-    EnterpriseContextConfig,
+    GraphContextConfig,
+    GraphMode,
     LiveKnowledgeSpace,
+    ReplyBadgeUpdate,
     Routing,
     Settings,
     Slug,
@@ -30,6 +32,8 @@ from twinforge.context.curation import MAX_SOURCE
 from twinforge.context.vault_paths import browse_vault, validate_vault_path
 from twinforge.knowledge import ONLINE, KnowledgeSource
 from twinforge.knowledge import Scope as Disclosure
+from twinforge.knowledge.ec_import import ECImport, parse_import
+from twinforge.knowledge.ec_secrets import ECTestInput, EnterpriseContextUpdate, public_config
 from twinforge.registry import Entry, ProjectionCompiler, Scope
 from twinforge.runtime import Runtime
 from twinforge.storage import HostingError, now_ms
@@ -86,14 +90,27 @@ class CurationInput(Config):
 
 
 class GraphConfigUpdate(Config):
+    mode: GraphMode | None = None
+    graph_mode: GraphMode | None = None
     vault_path: str | None = Field(None, min_length=1, max_length=1024)
     auto_curate_on_agent_start: bool | None = None
     create_if_missing: bool = False
     init_skeleton: bool = True
+    owner_entity_id: str | None = Field(None, max_length=256)
+    readonly_habits_file: str | None = None
+    readonly_style_file: str | None = None
+    readonly_ledger_file: str | None = None
+    extract_ledger_from_messages: bool | None = None
+    ledger_max_items_per_bucket: int | None = Field(None, ge=10, le=200)
 
     @model_validator(mode="after")
     def require_field(self):
-        if self.vault_path is None and self.auto_curate_on_agent_start is None:
+        if self.graph_mode is not None:
+            if self.mode and self.mode != self.graph_mode:
+                raise ValueError("graph_mode 与 mode 不能冲突")
+            self.mode = self.graph_mode
+        fields = ("vault_path", "auto_curate_on_agent_start", *GraphContextConfig.model_fields)
+        if all(getattr(self, key) is None for key in fields):
             raise ValueError("请至少提供一个配置项")
         return self
 
@@ -167,16 +184,18 @@ def create_app(home: Path | None = None):
     async def protect(request: Request, call_next):
         if not same_host(request):
             return JSONResponse({"detail": "仅允许同源访问"}, 403)
-        if request.url.path.startswith("/api/simulator/"):
-            limit = 20 * 1024 * 1024
+        is_ec = request.url.path.startswith("/api/knowledge/enterprise-context")
+        if is_ec or request.url.path.startswith("/api/simulator/"):
+            limit = 256 * 1024 if is_ec else 20 * 1024 * 1024
+            oversized = "EC 请求不能超过 256 KiB" if is_ec else "模拟器请求不能超过 20 MiB"
             length = request.headers.get("content-length", "0")
             if not length.isdecimal() or len(length) > 12 or int(length) > limit:
-                return JSONResponse({"detail": "模拟器请求不能超过 20 MiB"}, 413)
+                return JSONResponse({"detail": oversized}, 413)
             chunks, size = [], 0
             async for chunk in request.stream():
                 size += len(chunk)
                 if size > limit:
-                    return JSONResponse({"detail": "模拟器请求不能超过 20 MiB"}, 413)
+                    return JSONResponse({"detail": oversized}, 413)
                 chunks.append(chunk)
             # BaseHTTPMiddleware replays the cached body to FastAPI, including chunked uploads.
             request._body = b"".join(chunks)
@@ -195,6 +214,27 @@ def create_app(home: Path | None = None):
     @app.exception_handler(RequestValidationError)
     @app.exception_handler(ValidationError)
     async def validation(request, exc):
+        if request.url.path.startswith("/api/knowledge/enterprise-context"):
+            for error in exc.errors():
+                message = error["msg"].removeprefix("Value error, ")
+                if error["type"] == "value_error" and message.startswith(
+                    (
+                        "MCP ",
+                        "启用 EC",
+                        "主 EC",
+                        "工具白名单",
+                        "首选工具",
+                        "不能覆盖",
+                        "密钥请求头",
+                        "请求头",
+                    )
+                ):
+                    return JSONResponse({"detail": message}, 422)
+            return JSONResponse({"detail": "请检查服务地址、请求头、名称与权限设置"}, 422)
+        if request.url.path == "/api/orchestration/reply-badge":
+            for error in exc.errors():
+                if error["type"] == "value_error":
+                    return JSONResponse({"detail": error["msg"].removeprefix("Value error, ")}, 422)
         if request.url.path.startswith("/api/simulator/") and any(
             "images" in error["loc"] for error in exc.errors()
         ):
@@ -207,6 +247,8 @@ def create_app(home: Path | None = None):
 
     @app.exception_handler(ValueError)
     async def invalid(request, exc):
+        if request.url.path.startswith("/api/knowledge/enterprise-context"):
+            return JSONResponse({"detail": "连接器参数无效，请检查输入"}, 422)
         return JSONResponse({"detail": str(exc)[:100]}, 400)
 
     @app.exception_handler(sqlite3.IntegrityError)
@@ -490,8 +532,16 @@ def create_app(home: Path | None = None):
             "connector_id": connector_id,
         }
 
+    @app.get("/api/orchestration/reply-badge")
+    async def reply_badge(r: Local):
+        return r.reply_badge_config()
+
+    @app.put("/api/orchestration/reply-badge")
+    async def save_reply_badge(body: ReplyBadgeUpdate, r: Local):
+        return await r.update_reply_badge(body)
+
     @app.get("/api/graph/config")
-    async def graph_config(r: Local):
+    def graph_config(r: Local):
         return r.graph_config()
 
     @app.put("/api/graph/config")
@@ -528,7 +578,7 @@ def create_app(home: Path | None = None):
 
     @app.get("/api/context/workbench")
     def workbench(r: Local):
-        return r.graph.workbench()
+        return r.workbench()
 
     @app.post("/api/context/rebuild")
     async def rebuild(r: Local):
@@ -574,11 +624,23 @@ def create_app(home: Path | None = None):
 
     @app.get("/api/knowledge/enterprise-context")
     async def enterprise_context(r: Local):
-        return r.ws.enterprise_context
+        return public_config(r.ws.enterprise_context)
 
     @app.put("/api/knowledge/enterprise-context")
-    async def save_enterprise_context(r: Local, body: EnterpriseContextConfig):
-        return await r.set_enterprise_context(body)
+    async def save_enterprise_context(r: Local, body: EnterpriseContextUpdate):
+        return public_config(await r.set_enterprise_context(body))
+
+    @app.post("/api/knowledge/enterprise-context/parse-json")
+    async def parse_enterprise_context(r: Local, body: ECImport):
+        return parse_import(body, r.ws.enterprise_context)
+
+    @app.post("/api/knowledge/enterprise-context/import-json")
+    async def import_enterprise_context(r: Local, body: ECImport):
+        return public_config(await r.set_enterprise_context(body))
+
+    @app.post("/api/knowledge/enterprise-context/test")
+    async def test_enterprise_context(r: Local, body: ECTestInput | None = None):
+        return await r.test_enterprise_context(body or ECTestInput())
 
     @app.get("/api/knowledge/enterprise-context/status")
     def enterprise_context_status(r: Local):

@@ -10,8 +10,7 @@ from itertools import zip_longest
 from urllib.parse import unquote, urlsplit
 
 from twinforge.config import LiveKnowledgeSpace, Workspace
-from twinforge.context import scopes
-from twinforge.privacy import credential_values, redact
+from twinforge.privacy import credential_values, redact, scopes
 
 from .guard import is_sensitive_hr_topic
 

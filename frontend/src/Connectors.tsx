@@ -24,6 +24,7 @@ import {
   Loading,
   names,
   notify,
+  type ReplyBadgeConfig,
   RevProps,
   Tabs,
   Tag,
@@ -31,6 +32,7 @@ import {
 } from "./ui";
 
 import CLIConnectorCard from "./CLIConnectorCard";
+import ReplyBadgeCard from "./ReplyBadgeCard";
 import { Attachment, AttachmentBadges, ImageComposer, imageInput } from "./ImageAttachments";
 
 type History = {
@@ -130,6 +132,7 @@ function OwnerRow({
 export default function Connectors({ rev }: RevProps) {
   const [agents] = useData<AgentList>("agents", rev);
   const [connectors, refresh] = useData<Connector[]>("connectors", rev);
+  const [badge, refreshBadge] = useData<ReplyBadgeConfig>("orchestration/reply-badge", rev);
   const editor = useBindingEditor(refresh);
   const binding = connectors?.find((c) => c.id === "simulator")?.binding;
   const [type, setType] = useState("单聊");
@@ -367,6 +370,7 @@ export default function Connectors({ rev }: RevProps) {
               </div>
             </div>
           </section>
+          {badge && <ReplyBadgeCard config={badge} refresh={refreshBadge} />}
           <section className="card">
             <header>
               <h2>

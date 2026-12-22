@@ -142,9 +142,9 @@ class AgentHostManager:
         if activate:
             await self.start("mock")
 
-    async def set_enterprise_context(self, policy: EnterpriseContextConfig):
+    async def set_enterprise_context(self, policy: EnterpriseContextConfig, *, force_refresh=False):
         async with self._lifecycle_lock:
-            if policy == self.enterprise_context:
+            if not force_refresh and policy == self.enterprise_context:
                 return
             self.enterprise_context = policy
             for aid, handle in list(self._handles.items()):

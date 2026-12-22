@@ -32,6 +32,9 @@ const { ImageComposer, MediaSummary, checkImages, imageInput } = await vite.ssrL
 );
 const { reasons } = await vite.ssrLoadModule("/src/Dashboard.tsx");
 
+const { default: ReplyBadgeCard } = await vite.ssrLoadModule("/src/ReplyBadgeCard.tsx");
+const { HabitsPanel, LedgerPanel } = await vite.ssrLoadModule("/src/Graph.tsx");
+
 function cli(overrides) {
   const status = {
     platform: "dingtalk",
@@ -334,4 +337,270 @@ test("审计图片摘要只展示元信息与降级原因", () => {
   assert.equal(render(MediaSummary, { json: "invalid" }), "");
   assert.match(reasons.MEDIA_PARTIAL, /部分图片/);
   assert.match(reasons.MEDIA_DEGRADED, /图片未能读取/);
+});
+
+
+test("回复标签开关、文案、空值校验及消息预览", () => {
+  const badge = (enabled, text) => render(ReplyBadgeCard, {
+    config: {
+      reply_badge_enabled: enabled,
+      reply_badge_text: text,
+      default_badge_text: "[AI分身代回]",
+    },
+    refresh() {},
+  });
+  const shown = badge(true, "[AI分身代回]");
+  assert.match(shown, /已显示.*aria-checked="true".*自定义标签文案.*\[AI分身代回\] 收到，我看完同步你。/);
+  assert.match(shown, /保存设置.*恢复默认/);
+  assert.match(badge(true, "【合成示例】"), /【合成示例】 收到，我看完同步你。/);
+  const hidden = badge(false, "【合成示例】");
+  assert.match(hidden, /已隐藏.*aria-checked="false".*不拼接标签/);
+  assert.doesNotMatch(hidden, /【合成示例】 收到/);
+  assert.match(badge(true, "  "), /开启时文案不能为空/);
+});
+
+test("沟通风格、来源说明和空态指引", () => {
+  const habits = ["expression", "pace", "decision", "focus"].map((key, i) => ({
+    key,
+    title: ["表达风格", "工作节奏", "决策偏好", "关注焦点"][i],
+    source_label: "配置的风格文件",
+    text: "样例偏好",
+    full_text: "完整的风格内容",
+  }));
+  const markup = render(HabitsPanel, { habits });
+  assert.match(markup, /来自配置的风格文件.*表达风格.*完整的风格内容.*全文.*工作节奏.*决策偏好.*关注焦点/);
+  assert.match(render(HabitsPanel, {
+    habits: habits.map((c) => ({ ...c, is_empty: true })),
+  }), /未配置风格来源.*尚未读取到沟通风格.*profile\/style.md.*中心人物页/);
+});
+
+test("事项分桶、无实体的只读条目、不可用提示与空态", () => {
+  const ledger = { todo: [], watch: [], done: [], updated_at: "" };
+  assert.match(render(LedgerPanel, { ledger }), /暂无工作事项.*复选框.*近期消息提炼/);
+  ledger.todo.push({ id: "local", title: "合成待办", summary: "确认样本",
+    entity_id: "", source_label: "近期消息 · 模拟器", clickable: false, updated_at: "2026-01-01" });
+  const markup = render(LedgerPanel, { ledger, meta: { sources: [
+    { source: "recent_messages", label: "近期消息", count: 1 },
+    { source: "external_ledger", label: "外部台账", warning: "不可用" },
+  ] } });
+  assert.match(markup, /近期消息 1.*外部台账不可用.*我要处理的.*<span>1<\/span>.*合成待办.*近期消息 · 模拟器.*确认样本/);
+});
+
+test("中心人物和三个外部来源的只读配置", () => {
+  const markup = graph({ status: "idle" });
+  assert.match(markup, /中心人物与外部只读数据源.*仅本机只读.*指定中心人物/);
+  assert.match(markup, /外部习惯文件.*外部风格偏好文件.*外部台账文件.*近期消息按规则提炼事项.*保存来源设置/);
+});
+
+const { GraphHeading } = await vite.ssrLoadModule("/src/Graph.tsx");
+const { ECPortal } = await vite.ssrLoadModule("/src/EnterpriseContextCard.tsx");
+const { ECEditor } = await vite.ssrLoadModule(
+  "/src/graph/EnterpriseGraphPanel.tsx",
+);
+const { ECJsonForm, ECJsonInput, ECConnectorForm, importedFields, initDraft, payload } =
+  await vite.ssrLoadModule("/src/graph/ECConnectorForm.tsx");
+
+const ecConfig = {
+  server_name: "ec-oauth",
+  server_url: "",
+  transport: "streamable_http",
+  auth_type: "oauth",
+  api_key_header: "Authorization",
+  headers: [],
+  allowed_tools: [],
+  denied_tools: ["personal_context_search"],
+  allowed_mcp_servers: ["ec-oauth"],
+  denied_mcp_servers: ["contextui"],
+  preferred_tool: "context_graph_ask",
+  max_calls_per_reply: 2,
+  pass_server_in_acp_session: true,
+  require_nested_payload_query: true,
+  enabled: false,
+};
+const ecStatus = {
+  ...ecConfig,
+  connection_state: "not_configured",
+  token_stores: [],
+  denied_servers_present_locally: [],
+  warnings: [],
+  oauth_guide: { agy_installed: true },
+};
+
+test("个人图谱选择本地或千问办公 EC，控制台在隔离标签页打开", () => {
+  const local = render(GraphHeading, { mode: "local" });
+  assert.match(
+    local,
+    /aria-pressed="true">本地模式.*aria-pressed="false">千问办公 EC 模式/,
+  );
+  const ec = render(GraphHeading, {
+    mode: "qwenwork_ec",
+    children: createElement(ECPortal),
+  });
+  assert.match(
+    ec,
+    /aria-pressed="true">千问办公 EC 模式.*本地图谱目录与数据已保留/,
+  );
+  assert.match(
+    ec,
+    /href="https:\/\/ec\.dingtalk\.com" target="_blank" rel="noopener noreferrer"/,
+  );
+});
+
+test("EC 表单默认 OAuth 和 Streamable HTTP，授权状态与代回开关独立", () => {
+  for (const [state, label] of [
+    ["not_configured", "未配置"],
+    ["needs_reauth", "需重新授权"],
+    ["connected", "已连接"],
+  ]) {
+    const status = {
+      ...ecStatus,
+      connection_state: state,
+      token_expires_at:
+        state === "not_configured" ? null : "2030-01-02T03:04:05+08:00",
+    };
+    const html = render(ECEditor, { config: ecConfig, status });
+    assert.ok(html.includes(label));
+    if (state !== "not_configured")
+      assert.match(html, /北京时间.*2030-01-02 03:04:05/);
+    assert.match(
+      html,
+      /OAuth 授权.*刷新状态.*填写配置.*JSON 配置.*名称.*描述.*传输方式/,
+    );
+    assert.match(
+      html,
+      /value="streamable_http" selected=""[^<]*Streamable HTTP.*SSE（兼容）.*请求地址/,
+    );
+    assert.match(
+      html,
+      /API-Key 认证.*checked=""[^>]*value="oauth".*OAuth 认证/,
+    );
+    assert.match(
+      html,
+      /请求头（Headers）.*添加一行.*连接器检测.*保存\/连接.*重新加载工具.*尚未加载工具/,
+    );
+    assert.match(
+      html,
+      /服务白名单.*服务黑名单.*contextui.*工具白名单.*工具黑名单.*personal_context_search/,
+    );
+  }
+});
+
+test("EC 未填直连地址时显示本机注册和授权来源，隐藏注册地址", () => {
+  const status = {
+    ...ecStatus,
+    server_registered_in_agy: true,
+    server_url_configured: false,
+    resolved_server_configured: true,
+    resolved_server_url: "https://mcp.example.org/context",
+    denied_servers_present_locally: ["contextui"],
+    connection_state: "connected",
+  };
+  const html = render(ECEditor, { config: ecConfig, status });
+  assert.match(html, /已连接.*已注册.*未设置直连地址.*本机 agy 注册地址检查授权.*已隔离本机黑名单服务/);
+  assert.ok(!html.includes(status.resolved_server_url));
+});
+
+test("EC API Key 与请求头回填仅显示已设置，空值提交保留配置", () => {
+  const hidden = randomUUID();
+  const config = {
+    ...ecConfig,
+    auth_type: "api_key",
+    api_key_configured: true,
+    api_key: hidden,
+    headers: [{ name: "X-Tenant", value: hidden, configured: true }],
+  };
+  const draft = initDraft(config);
+  const markup = render(ECConnectorForm, { draft });
+  assert.ok(!markup.includes(hidden));
+  assert.match(
+    markup,
+    /密钥请求头名.*type="password".*已设置，留空不修改.*清除密钥.*X-Tenant.*删除请求头/,
+  );
+  const body = payload(draft);
+  assert.equal(body.api_key, "");
+  assert.deepEqual(body.headers, [{ name: "X-Tenant", value: "" }]);
+});
+
+test("JSON 框只接收粘贴，隐藏后再次粘贴替换原文，按键不能回写提示语", () => {
+  let raw = "";
+  const replace = (text) => { raw = text; };
+  const field = () => ECJsonInput({ received: !!raw, reading: false, replace });
+  for (const value of [randomUUID(), randomUUID()]) {
+    const text = JSON.stringify({ headers: { "X-Test": value } });
+    let prevented = false;
+    field().props.onPaste({
+      preventDefault() { prevented = true; },
+      clipboardData: { getData: (type) => type === "text" ? text : "" },
+    });
+    const input = field();
+    assert.ok(prevented && input.props.readOnly);
+    assert.equal(input.props.onChange, undefined);
+    assert.match(input.props.value, /内容已隐藏.*重新粘贴/);
+    assert.ok(!renderToStaticMarkup(input).includes(value));
+    assert.equal(raw, text);
+  }
+  replace("");
+  assert.equal(field().props.value, "");
+});
+
+test("多服务 JSON 回填仅在提交时使用选中服务的私有值", () => {
+  const hidden = randomUUID();
+  const url = "https://mcp.example.com/oauth/server/demo";
+  const raw = JSON.stringify({
+    mcpServers: {
+      other: { url, headers: { Authorization: randomUUID() } },
+      contextui: { serverUrl: url, headers: { Authorization: hidden } },
+    },
+  });
+  const html = render(ECJsonForm, {});
+  assert.match(html, /mcpServers.*ec-oauth.*导入.*导入并保存/s);
+  const item = {
+    ...ecConfig,
+    name: "contextui",
+    header_names: ["Authorization"],
+    auth_type: "api_key",
+  };
+  const draft = { ...initDraft(ecConfig), ...importedFields(raw, item) };
+  const markup = render(ECConnectorForm, { draft });
+  assert.ok(!markup.includes(hidden) && !markup.includes(url));
+  assert.match(markup, /已从 JSON 导入/);
+  const body = payload(draft);
+  assert.equal(body.server_name, "ec-oauth");
+  assert.deepEqual(body.denied_mcp_servers, ["contextui"]);
+  assert.equal(body.server_url, url);
+  assert.equal(body.headers[0].value, hidden);
+});
+
+test("EC 工具显示简介、策略判定和快捷操作，不为写工具提供放行按钮", () => {
+  const status = {
+    ...ecStatus,
+    last_probe: {
+      ok: true,
+      tools_source: "cache",
+      message: "连接成功",
+      latency_ms: 24,
+      tools: [
+        {
+          name: "query_docs",
+          description: "检索文档",
+          read_only: true,
+          policy_status: "allowed",
+          policy_reason: "允许只读",
+        },
+        {
+          name: "write_doc",
+          description: "写入文档",
+          read_only: false,
+          policy_status: "not_read_only",
+          policy_reason: "写操作或未确认只读",
+        },
+      ],
+    },
+  };
+  const html = render(ECEditor, { config: ecConfig, status });
+  assert.match(
+    html,
+    /上次缓存.*query_docs.*允许只读.*检索文档.*加入白名单.*加入黑名单.*设为首选.*write_doc.*写操作或未确认只读/,
+  );
+  assert.doesNotMatch(html.split("write_doc")[1], /加入白名单|设为首选/);
 });

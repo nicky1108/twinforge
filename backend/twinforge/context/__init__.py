@@ -1,16 +1,22 @@
-"""Markdown is authoritative. All graph tables can be discarded together."""
+"""Markdown is authoritative for graph data. Local message signals survive rebuilds."""
 
 import json
+import os
 import re
+import stat
 from collections import defaultdict
 from pathlib import Path
 
 import yaml
 
-from twinforge.config import digest
-from twinforge.context.workbench import build_workbench
-from twinforge.privacy import redact
-from twinforge.storage import Database
+from twinforge.config import GraphContextConfig, digest
+from twinforge.context.external_sources import load_sources
+from twinforge.context.ledger_extractor import RETENTION_MS, legacy_signals
+from twinforge.context.sections import first, sections
+from twinforge.context.style import habit_views, sanitize_style_text
+from twinforge.context.workbench import build_workbench, relation_label, resolve_owner
+from twinforge.privacy import redact, scopes
+from twinforge.storage import Database, now_ms
 from twinforge.storage.fts import expression, terms
 
 PREDICATES = (
@@ -40,6 +46,14 @@ CREATE TABLE IF NOT EXISTS relationships(
 CREATE INDEX IF NOT EXISTS rel_target ON relationships(object_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS entities_fts USING fts5(id UNINDEXED, title, content);
 CREATE TABLE IF NOT EXISTS profile(name TEXT PRIMARY KEY,content TEXT);
+CREATE TABLE IF NOT EXISTS vault_meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS ledger_signals(
+ id INTEGER PRIMARY KEY, dedup_key TEXT UNIQUE NOT NULL, connector_id TEXT NOT NULL,
+ conv_hash TEXT NOT NULL, bucket TEXT NOT NULL CHECK(bucket IN ('todo','watch','done')),
+ title TEXT NOT NULL, summary TEXT NOT NULL, tag TEXT NOT NULL, source_label TEXT NOT NULL,
+ updated_at TEXT NOT NULL, updated_at_ms INTEGER NOT NULL, occurrences INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS ledger_signals_bucket ON ledger_signals(bucket,updated_at_ms DESC);
 """
 
 
@@ -52,7 +66,11 @@ def markdown(raw):
 
 def link(value):
     # Unquoted YAML wikilinks can be parsed as nested sequences.
+    seen = set()
     while isinstance(value, list) and len(value) == 1:
+        if id(value) in seen:
+            return ""
+        seen.add(id(value))
         value = value[0]
     return (
         str(value)
@@ -66,31 +84,75 @@ def link(value):
     )
 
 
+def _owner_ref(path):
+    limit = 256 * 1024
+    try:
+        if (
+            path.is_symlink()
+            or not path.is_file()
+            or not path.resolve().is_relative_to(path.parent.resolve())
+        ):
+            return ""
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as f:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+                return ""
+            raw = f.read(limit + 1)
+        if len(raw) > limit:
+            return ""
+        meta, body = markdown(raw.decode("utf-8-sig").replace("\r\n", "\n"))
+        values = [
+            link(meta[k])
+            for k in ("owner", "center_person", "center_entity", "owner_id", "owner_slug")
+            if isinstance(meta, dict) and meta.get(k)
+        ]
+        # Prefer frontmatter, then explicit links. Plain prose after 是/为 is not an ID.
+        plain = []
+        for separator, value in re.findall(
+            r"^[ \t]*(?:[-*+][ \t]*)?(?:\*\*)?(?:中心人物|中心页|本人页|本人|核心人物|图谱主体|Owner)"
+            r"(?:\*\*)?[ \t]*([：:为是])[ \t]*([^\n]+)",
+            body,
+            re.IGNORECASE | re.MULTILINE,
+        ):
+            wiki = re.search(r"\[\[([^\]]+)\]\]", value)
+            if wiki:
+                values.append(link(wiki[1]))
+            elif separator in "：:":
+                plain.append(link(re.split(r"[\s,，。;；（(]", value.strip(" *`\"'"))[0]))
+        for ref in values + plain:
+            if ref and Path(ref).name.lower() not in ("xxx", "姓名", "你的名字", "示例", "placeholder"):
+                return redact(ref[:256])
+    except (OSError, ValueError, RuntimeError, yaml.YAMLError):
+        pass
+    return ""
+
+
 def public(row):
     item = dict(row)
     item["aliases"] = json.loads(item.pop("aliases_json"))
     return item
 
 
-def scopes(zone):
-    if zone == "owner_self":
-        return ("owner_only", "workspace_internal", "external_safe")
-    if zone in ("internal_dm", "internal_group"):
-        return ("workspace_internal", "external_safe", None)
-    return ("external_safe", None, None)
-
-
 class ContextEngine(Database):
-    def __init__(self, path, vault_path, predicates=()):
+    def __init__(self, path, vault_path, predicates=(), *, config=None, settings_home=None):
         super().__init__(path, SCHEMA)
         self.root = Path(vault_path)
         self.predicates = set(PREDICATES).union(predicates)
+        self.config = config or GraphContextConfig()
+        self.settings_home = (
+            settings_home or Path(os.getenv("TWINFORGE_HOME", "~/.twinforge")).expanduser()
+        )
 
     def rebuild_index(self):
         if not self.root.is_dir():
             raise ValueError("图谱根目录不存在")
         aliases = defaultdict(set)
         pages = {}
+        metadata = {
+            "index_owner_ref": _owner_ref(self.root / "index.md"),
+            "format_owner_ref": _owner_ref(self.root / "FORMAT.md"),
+        }
         warnings = []
         for folder in FOLDERS:
             if (self.root / folder).is_symlink():
@@ -107,7 +169,7 @@ class ContextEngine(Database):
                     raw = path.read_text(encoding="utf-8-sig")
                     meta, body = markdown(raw)
                     uid = str(meta.get("id") or rel[:-3])
-                    name = str(meta.get("name") or path.stem)
+                    name = str(meta.get("name") or meta.get("title") or path.stem)
                     alt = meta.get("aliases") or []
                     alt = [str(s) for s in (alt if isinstance(alt, list) else [alt])]
                     edges = (meta.get("graph") or {}).get("relationships") or []
@@ -127,19 +189,27 @@ class ContextEngine(Database):
                         rel,
                         str(meta.get("status", "active")),
                         digest(raw),
-                        str(meta.get("updated", "")),
+                        str(
+                            meta.get("updated")
+                            or meta.get("updated_date")
+                            or meta.get("updated_at")
+                            or ""
+                        ),
                         redact(body.strip()),
                         str(scope),
                     )
                     pages[uid] = (row, alt, edges)
+                    if meta.get("is_owner") is True or str(meta.get("role", "")).lower() == "owner":
+                        metadata["owner_marker:" + uid] = "1"
                     for alias in [uid, rel[:-3], name, path.stem, *alt]:
                         aliases[alias.lower()].add(uid)
                 except (yaml.YAMLError, ValueError, AttributeError, TypeError):
                     warnings.append(rel)
         count = 0
         with self.connect(write=True) as db:
-            for table in ("relationships", "entities_fts", "entities", "profile"):
+            for table in ("relationships", "entities_fts", "entities", "profile", "vault_meta"):
                 db.execute(f"DELETE FROM {table}")
+            db.executemany("INSERT INTO vault_meta VALUES(?,?)", metadata.items())
             for uid, (row, alt, _) in pages.items():
                 db.execute("INSERT INTO entities VALUES(?,?,?,?,?,?,?,?,?,?)", row)
                 db.execute(
@@ -175,7 +245,12 @@ class ContextEngine(Database):
                     ).rowcount
             for label in ("boundaries", "style", "habits", "ledger"):
                 p = self.root / "profile" / f"{label}.md"
-                if p.is_file() and p.resolve().is_relative_to(self.root):
+                if (
+                    p.is_file()
+                    and not p.is_symlink()
+                    and not p.parent.is_symlink()
+                    and p.resolve().is_relative_to(self.root)
+                ):
                     db.execute("INSERT INTO profile VALUES(?,?)", (label, redact(p.read_text()[:8192])))
         return {"entities": len(pages), "relationships": count, "warnings": sorted(set(warnings))}
 
@@ -186,14 +261,137 @@ class ContextEngine(Database):
             "predicates": sorted(self.predicates),
         }
 
-    def workbench(self):
-        # Keep all three reads on one snapshot even if a rebuild commits mid-request.
+    def record_ledger_signal(self, signal):
+        if not self.config.extract_ledger_from_messages:
+            return
+        with self.connect(write=True) as db:
+            db.execute(
+                """INSERT INTO ledger_signals
+                 (dedup_key,connector_id,conv_hash,bucket,title,summary,tag,source_label,updated_at,updated_at_ms)
+                 VALUES (:dedup_key,:connector_id,:conv_hash,:bucket,:title,:summary,:tag,:source_label,:updated_at,:updated_at_ms)
+                 ON CONFLICT(dedup_key) DO UPDATE SET
+                  summary=CASE WHEN excluded.updated_at_ms>=updated_at_ms THEN excluded.summary ELSE summary END,
+                  updated_at=max(updated_at,excluded.updated_at), updated_at_ms=max(updated_at_ms,excluded.updated_at_ms),
+                  occurrences=occurrences+1""",
+                signal,
+            )
+            db.execute("DELETE FROM ledger_signals WHERE updated_at_ms<?", (now_ms() - RETENTION_MS,))
+            db.execute(
+                """DELETE FROM ledger_signals WHERE id IN
+                          (SELECT id FROM ledger_signals WHERE bucket=? ORDER BY updated_at_ms DESC,id DESC LIMIT -1 OFFSET 60)""",
+                (signal["bucket"],),
+            )
+
+    def list_ledger_signals(self):
+        return self.rows(
+            "SELECT * FROM ledger_signals WHERE updated_at_ms>=? ORDER BY updated_at_ms DESC,id DESC",
+            (now_ms() - RETENTION_MS,),
+        )
+
+    def workbench(self, audit=None):
+        # Keep the Markdown reads on one snapshot even if a rebuild commits mid-request.
+        config = self.config
         with self.connect() as db:
             db.execute("BEGIN")
             entities = [public(row) for row in db.execute("SELECT * FROM entities ORDER BY name,id")]
             edges = [dict(row) for row in db.execute("SELECT * FROM relationships ORDER BY as_of DESC")]
             profile = dict(db.execute("SELECT name,content FROM profile"))
-        return build_workbench(entities, edges, profile)
+            meta = dict(db.execute("SELECT key,value FROM vault_meta"))
+        external = load_sources(config, self.settings_home)
+        recent = []
+        if config.extract_ledger_from_messages:
+            recent = self.list_ledger_signals()
+            if audit:
+                recent.extend(legacy_signals(audit))
+        return build_workbench(entities, edges, profile, meta, config, external, recent)
+
+    def _owner(self, db):
+        people = [
+            public(row)
+            for row in db.execute(
+                "SELECT id,rel_path,name,type,aliases_json FROM entities WHERE type IN ('person','people','owner')"
+            )
+        ]
+        meta = dict(db.execute("SELECT key,value FROM vault_meta"))
+        return resolve_owner(people, meta, self.config.owner_entity_id)["owner_id"]
+
+    def resolve_owner_style(self, *, zone="owner_self"):
+        external = load_sources(self.config, self.settings_home, include_ledger=False)
+        with self.connect() as db:
+            db.execute("BEGIN")
+            owner = self._owner(db)
+            # Never promote a private person's page or private document across a zone boundary.
+            allowed = scopes(zone)
+            row = db.execute(
+                "SELECT * FROM entities WHERE id=? AND scope IN (?,?,?)", (owner, *allowed)
+            ).fetchone()
+            pages = db.execute(
+                """SELECT name,rel_path,body,updated_date FROM entities
+                 WHERE scope IN (?,?,?) AND (rel_path LIKE 'knowledge/%' OR rel_path LIKE 'topics/%')
+                 ORDER BY name,id""",
+                allowed,
+            )
+            profile = (
+                dict(db.execute("SELECT name,content FROM profile"))
+                if zone in ("owner_self", "internal_dm", "internal_group")
+                else {}
+            )
+            _, style = habit_views(profile, row, pages, external)
+        return style["summary"]
+
+    def resolve_sender_context(self, sender_name, *, zone, conversation_type):
+        mode = "群聊" if conversation_type == "group" else "单聊"
+        external = zone not in ("owner_self", "internal_dm", "internal_group")
+        scene = "对话场景：" + ("外部" if external else "内部") + mode
+        if external:
+            scene += "，自然得体，简洁直接，不透露内部信息。"
+        if not sender_name:
+            return scene
+        with self.connect() as db:
+            db.execute("BEGIN")
+            rows = list(
+                db.execute(
+                    """SELECT * FROM entities WHERE type IN ('people','person','owner')
+                AND scope IN (?,?,?) AND (name=? OR id=? OR EXISTS
+                (SELECT 1 FROM json_each(aliases_json) WHERE value=?)) LIMIT 2""",
+                    (*scopes(zone), sender_name, sender_name, sender_name),
+                )
+            )
+            if len(rows) != 1:
+                return scene
+            page = public(rows[0])
+            fields = [scene, "姓名：" + page["name"]]
+            if page["aliases"]:
+                fields.append("常用称呼：" + "、".join(page["aliases"][:3]))
+            if not external:
+                owner = self._owner(db)
+                edges = db.execute(
+                    """SELECT r.* FROM relationships r JOIN entities e ON e.id=?
+                      WHERE e.scope IN (?,?,?) AND ((subject_id=? AND object_id=?)
+                      OR (subject_id=? AND object_id=?)) ORDER BY as_of DESC""",
+                    (owner, *scopes(zone), owner, page["id"], page["id"], owner),
+                )
+                label = relation_label(edges, owner)
+                fields.extend(
+                    [
+                        "关系：" + label,
+                        "尊重得体，直奔主题，不卑不亢。"
+                        if label in ("上级", "客户")
+                        else "熟人日常口吻，不默认用「您」「您好」。",
+                    ]
+                )
+                notes = sections(page["body"])
+                background = [
+                    first(notes, *labels)
+                    for labels in (
+                        ("职位", "职责"),
+                        ("称呼", "称呼/语气", "表达风格"),
+                        ("主人对该人的总结",),
+                        ("与主人的往来事实",),
+                    )
+                ]
+                fields.append(sanitize_style_text("\n".join(background), max_chars=120))
+        return sanitize_style_text("\n".join(fields), max_chars=300)
 
     def search(self, q, sender="", limit=20, zone="owner_self"):
         results = {}
@@ -236,7 +434,9 @@ class ContextEngine(Database):
             (uid, uid, uid, uid, *scopes(zone), *scopes(zone)),
         )
 
-    def assemble_context(self, q, sender="", max_tokens=4000, zone="owner_self", knowledge=()):
+    def assemble_context(
+        self, q, sender="", max_tokens=4000, zone="owner_self", knowledge=(), *, separate_style=False
+    ):
         """UTF-8 byte upper bound, including block delimiters. No network tokenizer."""
         remaining = max_tokens
         parts = []
@@ -264,6 +464,8 @@ class ContextEngine(Database):
 
         if zone in ("owner_self", "internal_dm", "internal_group"):
             for p in self.rows("SELECT * FROM profile ORDER BY rowid"):
+                if separate_style and p["name"] == "style":
+                    continue
                 add("hot", p["name"], p["content"].strip())
         hits = self.search(q, sender, 6, zone) if q or sender else []
         seen = set()

@@ -49,7 +49,9 @@ export function useData<T>(path: string, rev = 0) {
   return [data, load] as const;
 }
 export type RevProps = { rev: number };
+export type GraphMode = "local" | "qwenwork_ec";
 export type Health = {
+  graph_mode: GraphMode;
   twin_id: string;
   active_agent: ActiveAgentSummary | null;
   managed_connectors: ConnectorBinding[];
@@ -89,8 +91,31 @@ export type CurationStatus = {
   warnings: string[];
   error: string;
 };
+export type ReplyBadgeConfig = {
+  twin_id: string;
+  reply_badge_enabled: boolean;
+  reply_badge_text: string;
+  default_badge_text: string;
+  preview: string;
+};
+export type SourceStatus = {
+  source: string;
+  label: string;
+  status: "ok" | "unconfigured" | "unavailable" | "empty";
+  warning: string;
+  updated_at?: string;
+  count?: number;
+};
+export type ReadonlyFile = "readonly_habits_file" | "readonly_style_file" | "readonly_ledger_file";
+export type GraphContextConfig = Record<ReadonlyFile, string | null> & {
+  mode: GraphMode;
+  owner_entity_id: string;
+  extract_ledger_from_messages: boolean;
+  ledger_max_items_per_bucket: number;
+};
 export type GraphConfig = Pick<
   Health,
+  | "graph_mode"
   | "twin_id"
   | "vault_path"
   | "is_sample_graph"
@@ -99,6 +124,8 @@ export type GraphConfig = Pick<
 > & {
   writable: boolean;
   index_status: Health["graph"];
+  graph_context?: GraphContextConfig;
+  external_sources_status?: Record<ReadonlyFile, SourceStatus>;
 };
 export type BrowseEntry = {
   name: string;
@@ -727,6 +754,16 @@ export type EnterpriseContextConfig = {
   enabled: boolean;
   server_name: string;
   server_url: string;
+  server_url_configured?: boolean;
+  display_name: string;
+  description: string;
+  transport: "streamable_http" | "sse";
+  auth_type: "oauth" | "api_key";
+  api_key_header: string;
+  api_key_configured: boolean;
+  headers: { name: string; configured: boolean; sensitive: boolean }[];
+  allowed_tools: string[];
+  denied_tools: string[];
   allowed_mcp_servers: string[];
   denied_mcp_servers: string[];
   max_calls_per_reply: number;
@@ -735,8 +772,51 @@ export type EnterpriseContextConfig = {
   pass_server_in_acp_session: boolean;
   custom_guidance: string;
 };
+export type ECProbeResult = {
+  ok: boolean;
+  probe_status: string;
+  message: string;
+  latency_ms: number;
+  checked_at_ms: number;
+  tools_source: "live_probe" | "cache" | "unprobed_oauth_proxy" | "none";
+  tools: {
+    name: string;
+    description: string;
+    read_only: boolean;
+    policy_status: string;
+    policy_reason: string;
+  }[];
+  oauth_discovery?: {
+    authorization_servers: string[];
+    scopes_supported: string[];
+  };
+};
+export type ECImportCandidate = Pick<
+  EnterpriseContextConfig,
+  "server_name" | "display_name" | "description" | "auth_type" | "transport"
+> & {
+  name: string;
+  header_count: number;
+  header_names: string[];
+  warning: string;
+  allowed_mcp_servers?: string[];
+  denied_mcp_servers?: string[];
+};
+export type ECParseJsonResult = {
+  candidates: ECImportCandidate[];
+  recommended_server: string;
+  config?: ECImportCandidate;
+};
 type OAuthState = "missing" | "unknown" | "expired" | "valid";
 export type EnterpriseContextStatus = {
+  connection_state:
+    "not_configured" | "needs_reauth" | "connected" | "configured";
+  auth_type: EnterpriseContextConfig["auth_type"];
+  transport: EnterpriseContextConfig["transport"];
+  server_url_configured: boolean;
+  resolved_server_configured: boolean;
+  last_probe: ECProbeResult | null;
+  oauth_guide: { agy_installed: boolean; steps: string[] } | null;
   twin_id: string;
   enabled: boolean;
   status: "disabled" | "not_configured" | "needs_reauth" | "ready";

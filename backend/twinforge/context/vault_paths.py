@@ -1,16 +1,18 @@
 """Validate local graph roots before browsing, indexing, creating or writing them."""
 
 import os
+import stat
 from pathlib import Path
 
 from twinforge.config import sample_graph
 from twinforge.connectors.cli_manager import real_user_home
-from twinforge.privacy import credential_values, redact
+from twinforge.privacy import PRIVATE_CONFIG_FILES, credential_values, redact
 from twinforge.storage import HostingError
 
 from . import FOLDERS
 
 VAULT_SKELETON_DIRS = (*FOLDERS, "graph")
+MAX_EXTERNAL_FILE_BYTES = 2 * 1024 * 1024
 FORBIDDEN_EXACT_DIRS = tuple(
     map(Path, ("/", "/Users", "/home", "/Volumes", "/tmp", "/private/tmp", "/var", "/private/var"))
 )
@@ -54,6 +56,8 @@ FORBIDDEN_HOME_SUBDIRS = (
     ".kube",
     ".docker",
     ".config",
+    ".gemini",
+    ".codex",
     ".dws",
     ".lark-cli",
     ".twinforge",
@@ -61,6 +65,7 @@ FORBIDDEN_HOME_SUBDIRS = (
     ".cache",
     "Library",
 )
+_FORBIDDEN_FILE_DIRS = {name.casefold() for name in FORBIDDEN_HOME_SUBDIRS}
 
 
 def is_sample_graph(path: Path) -> bool:
@@ -71,7 +76,7 @@ def invalid(message="请选择安全的本地目录"):
     return HostingError(400, "INVALID_VAULT_PATH", message)
 
 
-def _resolve(raw, settings_home):
+def _resolve(raw, settings_home, *, directory=True):
     value = str(raw)
     if any(c in value for c in "\x00\n\r") or redact(value) != value:
         raise invalid()
@@ -105,11 +110,82 @@ def _resolve(raw, settings_home):
             or any(secret in str(root) for secret in credential_values().values())
         ):
             raise invalid("系统目录、凭据目录与工作区数据目录不可访问")
-        if root.exists() and (not root.is_dir() or not os.access(root, os.R_OK | os.X_OK)):
+        if (
+            directory
+            and root.exists()
+            and (not root.is_dir() or not os.access(root, os.R_OK | os.X_OK))
+        ):
             raise invalid("目标路径不是可读目录")
         return root
     except (OSError, RuntimeError):
         raise invalid() from None
+
+
+def _invalid_file():
+    return HostingError(
+        400, "INVALID_EXTERNAL_FILE_PATH", "请选择安全的本地 JSON、Markdown 或 TXT 普通文件"
+    )
+
+
+def _check_file(info, limit):
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_mode & 0o444:
+        raise _invalid_file()
+    if info.st_size > limit:
+        raise HostingError(400, "EXTERNAL_FILE_TOO_LARGE", "只读文件大小不得超过 2 MiB")
+
+
+def validate_readonly_file_path(raw, *, settings_home: Path) -> Path:
+    value = str(raw)
+    if (
+        not value.startswith(("/", "~/"))
+        or value.startswith("//")
+        or any(secret in value for secret in credential_values().values())
+    ):
+        raise _invalid_file()
+    try:
+        path = _resolve(value, settings_home, directory=False)
+    except (HostingError, OSError, ValueError, RuntimeError):
+        raise _invalid_file() from None
+    if (
+        path.suffix.lower() not in {".json", ".md", ".markdown", ".txt"}
+        or path.name.casefold() in PRIVATE_CONFIG_FILES
+        or any(part.casefold() in _FORBIDDEN_FILE_DIRS for part in path.parts)
+    ):
+        raise _invalid_file()
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        raise HostingError(400, "EXTERNAL_FILE_NOT_FOUND", "未找到配置的只读文件") from None
+    except OSError:
+        raise _invalid_file() from None
+    _check_file(info, MAX_EXTERNAL_FILE_BYTES)
+    if not os.access(path, os.R_OK):
+        raise _invalid_file()
+    return path
+
+
+def read_readonly_file_bounded(
+    path: Path, *, settings_home: Path, max_bytes=MAX_EXTERNAL_FILE_BYTES
+) -> str:
+    path = validate_readonly_file_path(path, settings_home=settings_home)
+    limit = min(max_bytes, MAX_EXTERNAL_FILE_BYTES)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    # Anchor every component to its parent fd, including after a concurrent rename.
+    parent = os.open(path.anchor, flags | os.O_DIRECTORY)
+    try:
+        for name in path.parts[1:-1]:
+            child = os.open(name, flags | os.O_DIRECTORY, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        fd = os.open(path.name, flags | os.O_NONBLOCK, dir_fd=parent)
+    finally:
+        os.close(parent)
+    with os.fdopen(fd, "rb") as source:
+        _check_file(os.fstat(fd), limit)
+        data = source.read(limit + 1)
+    if len(data) > limit:
+        raise HostingError(400, "EXTERNAL_FILE_TOO_LARGE", "只读文件超过读取上限")
+    return data.decode("utf-8-sig")
 
 
 def validate_vault_path(raw, *, settings_home: Path, allow_sample=False, must_exist=False) -> Path:

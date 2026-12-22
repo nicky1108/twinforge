@@ -32,6 +32,14 @@ python3 -m venv .venv
 3. 再发一条，在到期前点击「真人手回」或「本人已读」，对应批次立即取消。「撤回」只移除目标消息。单聊和群聊各有独立历史，进程内最多保留 300 项模拟记录。
 4. 在「个人图谱」搜索“小林”，查看协作关系的证据。打开“星桥计划”，点「查看原文与上下文」和「试算上下文组装」查看各层内容与 Token 估算。可在「知识源」挂载 `examples/sample-graph` 的绝对路径，切到外部会话验证披露范围。在「MCP 与技能」新增声明、启停并切换投影目标。
 
+### 调整代回标签
+
+在「IM 连接器 → 回复标签」切换显示状态，或填写最多 32 个字符的文案。预览后点「保存设置」即可生效。「恢复默认」会回填开启状态和 `[AI分身代回]`，点保存后应用。这个设置覆盖所有连接器，包括图片降级和敏感人事婉拒。
+
+建议使用带括号的独特文案，避免把以常用短语开头的真人消息识别为代回。工作区保留最近 10 个曾用标签。隐藏后优先按平台消息 ID 识别分身回复。
+
+缺少回执 ID 时，仅匹配同一连接器、同一会话中本人或机器人发出的同文消息。为兼容钉钉 `dws` 的整秒时间戳和平台时钟偏差，平台消息时间可比本机发送时间早最多 5 秒、晚最多 30 秒。历史复检按时间正序处理，优先认领窗口内最早发送的未绑定指纹。晚到的回执不会覆盖已绑定的消息 ID。若分身回推缺失且本人恰好在窗口内手回相同内容，仍可能误判。指纹和 ID 均加盐哈希，24 小时后失效。
+
 ## 运行结构
 
 ```text
@@ -99,7 +107,24 @@ $TWINFORGE_HOME/
 2. 用「询时试搜」核对改写词、命中文档和链接。勾选「验证业务触发判定」可复现代回的触发条件。静默期并行检索本地和实时资料，最多合并 10 条、读取 4 篇文字文档。实时摘要只供本次请求使用，TwinForge 不将它写入本地索引或审计。
 3. 在「Enterprise Context」配置主服务和白黑名单。代回优先依据本地图谱处理人物关系，优先用实时文档回答业务问题。仅在需要补充企业知识时使用 EC。敏感人事问题不触发实时检索或 EC 授权，分身婉拒代答。
 4. ACP 逐次检查只读工具与调用上限。agy CLI 通过工作区私有的 `--settings` 文件隔离服务，单轮次数由提示词约束。请只允许已确认只提供只读工具的服务。图谱梳理、知识召回及敏感轮次均关闭 EC。修改策略后，常驻 agy CLI 会自动轮换。
-5. 「刷新状态」只检查本机配置和 OAuth 元数据。过期或缺失时，在本机终端完成授权后刷新。状态页不会代为登录、刷新或复制凭据。
+5. 「刷新状态」只读检查本机 agy 的 MCP 注册信息和 OAuth 授权元数据，显示北京时间过期时间。仅提取目标服务的 `url` 或 `serverUrl`，检查主服务和黑名单服务是否存在。按工作区地址、本机注册地址及服务名查找授权记录。请求头、环境变量和令牌值均不解码，不写回任何 agy 文件。状态接口以布尔值表示地址是否已设置、是否可解析，不返回私有地址。
+
+### 在个人图谱切换千问办公 EC 模式
+
+旧工作区和新工作区默认使用「本地模式」。切换到「千问办公 EC 模式」会保存页面选择，保留本地目录、索引、外部来源与事项，不触发梳理。两种模式都沿用同一套代回策略。「启用企业上下文」单独控制代回权限，与「知识源」页共用配置。企业图谱正文请在 [千问办公 EC 控制台](https://ec.dingtalk.com) 查看。
+
+1. 在「填写配置」输入名称、服务标识、传输方式和请求地址。支持 Streamable HTTP 和 SSE。直连检测需要用户提供地址，仅允许 HTTPS 公网或明确指定的本机回环地址，禁止网址携带凭据、查询参数或片段。
+2. 也可在「JSON 配置」粘贴下列格式或单个服务对象。输入框仅支持粘贴，内容自动隐藏，可重新粘贴替换或点「清空」。多服务需确认选择。「导入」回填表单供检查，「导入并保存」直接替换连接设置、密钥和请求头。导入 `contextui` 时提取连接信息，映射到安全主服务（默认 `ec-oauth`），保留 `contextui` 黑名单。不会自动扩大白名单。
+
+   ```json
+   {"mcpServers":{"ec-oauth":{"url":"https://mcp.example.com/oauth/server/demo","headers":{}}}}
+   ```
+
+3. 默认 OAuth 由 agy 托管。点「发起 OAuth 授权」查看引导。在本机终端运行 `agy`，在交互界面输入 `/mcp`，选择与工作区标识一致的服务，核对地址后选择 `Authenticate`，在浏览器完成授权。回到 TwinForge 刷新状态。服务未列出时需先在 agy 中配置。若工作区地址留空，已注册服务仍可检查授权状态，「连接器检测」只检查本机元数据，不会自动向注册地址发请求。
+4. 「连接器检测」使用当前表单，不保存草稿。「保存/连接」保存后再检测。「重新加载工具」通过 MCP 握手和 `tools/list` 获取名称、简介和只读判定，不执行业务工具。若服务要求 OAuth，直连检测没有 agy 的授权，可能只显示服务可达。已保存连接的成功检测结果缓存在工作区的 `ec_tools_cache.json`。
+5. 工具白名单留空时使用默认只读规则。指定白名单后还须包含首选工具。ACP 会拦截写操作、`personal_context_search`、黑名单和超预算调用。CLI 的权限匹配由 agy 执行。只有可信只读服务才能加入代回白名单。
+
+请求地址保存在本机工作区配置中，已保存的远程地址在控制台与 API 中隐藏。API Key 和所有请求头值只用于直连检测，存入 `TWINFORGE_HOME/workspaces/<id>/ec_secrets.json`（本机明文文件，权限 `0600`），不会传给代回底座。保存后留空保留已有值，删除行或清除密钥后再保存可移除。更换地址或鉴权方式时需要重填或清除旧凭据。请保护整个数据目录和备份。
 
 ### 使用个人图谱工作台
 
@@ -108,11 +133,33 @@ $TWINFORGE_HOME/
 | 区域 | 如何准备 Markdown |
 | --- | --- |
 | 我的工作习惯 | 在 `profile/style.md` 写表达风格，在 [habits.md](examples/sample-graph/profile/habits.md) 写工作节奏、决策偏好，在 `profile/ledger.md` 写关注焦点。可用同名小标题或“工作节奏：…”这样的单行标注。 |
-| 协作 | 用 `people/owner.md` 表示本人。本人指向他人的“上级”“下级”“客户”关系决定角色，反向关系会对调上下级。其余人物归入协同方。在人物正文用“职位：…”和“要点”补充介绍。 |
+| 协作 | 可用 `people/owner.md` 表示本人，或在根目录 `index.md` 声明中心人物。本人指向他人的“上级”“下级”“客户”“同事”关系决定角色，反向关系会对调上下级。在人物正文用“职位：…”和“要点”补充介绍。 |
 | 我的工作台账 | 在本人、项目、组织或任务页记录事项。未勾选的 `- [ ]` 进入待办，已勾选的 `- [x]` 进入已完成。风险和未标记完成的普通里程碑进入关注。用 `日期 标题｜摘要` 补充细节，省略日期时沿用页面的 `updated`。 |
 | 项目与客户 | 参考[项目页](examples/sample-graph/projects/bridge.md)和[客户组织页](examples/sample-graph/orgs/spruce.md)，按里程碑、决策、风险、事项分节。参与人取自直接相连的人物，两个节点共享至少两位参与人时显示虚线。 |
 
 点击人物或在项目全景中选择「查看原文与上下文」，可核对索引中的 Markdown 正文和关系证据。「试算上下文组装」默认使用当前实体，可另设问题、发送人和预算。试算只做检索与裁剪，不调用模型或发送消息。
+
+### 补充中心人物、沟通风格和事项
+
+展开「个人图谱 → 中心人物与外部只读数据源」。按工作区指定值、`index.md`、`FORMAT.md`、`people/owner.md`、本人标记或别名依次识别中心人物。同一文件优先采用 Frontmatter 声明，其次是带双括号链接的声明，最后才取冒号标注的纯文本。例如在 `index.md` 中写 `中心人物：[[people/owner]]`。重名时建议直接指定实体 ID。
+
+```yaml
+graph_context:
+  mode: local  # local 或 qwenwork_ec
+  owner_entity_id: ""
+  readonly_habits_file: null
+  readonly_style_file: null
+  readonly_ledger_file: null
+  extract_ledger_from_messages: true
+  ledger_max_items_per_bucket: 50
+```
+
+三个文件均可选，使用本机绝对路径或以 `~/` 开头的路径。支持 UTF-8 的 JSON、Markdown 和 TXT，单个文件最多 2 MiB。拒绝符号链接、多重硬链接、系统目录、凭据目录（含 `.gemini` 和 `.codex`）与工作区数据目录。任何目录下的 `ec_secrets.json`、`mcp_config.json` 和 `mcp_oauth_tokens.json` 均不能用作外部来源。文件只读，不会写回。保存后检查可读状态，清空路径再保存即可解除关联。
+
+- 习惯卡先查 `profile/`，再查本人页、有效的图谱风格页和外部文件。只记录查看行为的页面会被跳过。习惯 JSON 支持 `items` 列表，每项可写 `key`、`title` 和 `text`。风格 JSON 支持 `notes` 列表，每项可写 `rating` 和 `comment`。
+- 代回优先采用图谱档案中的表达偏好，再依次补充配置的风格文件、本人页、图谱风格页和习惯文件。仅向当前会话提供披露范围允许的人物和图谱内容。外部会话不使用内部档案。**外部风格文件和习惯文件中的表达偏好可用于所有会话，并可能发往绑定的模型**，请只填写语气与措辞规则。台账文件不参与代回提示词。
+- `knowledge/` 页仅提取复选框和明确的事项章节，如「行动项」「风险」「已完成」。同类最多保留 40 个知识页事项。台账 JSON 支持 `items` 列表，每项填写 `title`、`bucket`（`todo`、`watch` 或 `done`），可选 `summary`、`tags`、`updated_at`、`source_label`。同类同标题优先使用图谱，其次是近期消息和外部台账。
+- 默认从后续消息按本地规则提炼事项。标题最多 36 字，脱敏摘要最多 80 字，短消息可能完整出现在摘要里。摘要单独保存在 `context_index.db` 的 `ledger_signals`，不进入审计或自动梳理。每类最多存 60 条，展示近 30 天，写入时清理过期记录。重建索引保留这些记录。关闭开关会停止提炼并隐藏近期来源。旧版只含字数的审计预览无法恢复成历史事项。
 
 ## 对接平台与 Agent 底座
 
@@ -141,6 +188,8 @@ feishu:
   bot_id_ref: "${FEISHU_BOT_ID}"
   owner_id_ref: "${FEISHU_OWNER_ID}"
 orchestration:
+  reply_badge_enabled: true
+  reply_badge_text: "[AI分身代回]"
   silence_window_sec: 30
   max_batch_wait_sec: 120
   work_hours:
@@ -230,16 +279,20 @@ curl -fsS "$base/api/audit"
 
 | 接口 | 用途 |
 | --- | --- |
+| `GET/PUT /api/orchestration/reply-badge` | 查看标签与预览，或同时提交 `reply_badge_enabled` 和 `reply_badge_text`。保存后广播 `reply_badge_updated` |
+| `GET /api/context/workbench` | 返回习惯、协作、项目、台账，以及 `owner_resolution`、`style_profile` 和 `ledger_meta` |
 | `GET /api/agents`、`GET /api/agents/{id}`、`POST /api/agents/probe` | 查询全部或单个底座、重新探测。最近调用见 `GET /api/health` 中的 `active_agent.last_models_used` |
 | `GET /api/agents/{id}/models?refresh=true` | 强制重新获取模型、来源、状态与推荐值。省略参数时可使用有效内存缓存 |
 | `PATCH /api/agents/{id}/models` | 设置 `reply_model` 或 `graph_model`，可同时修改。传空串重置，省略的槽位保持不变 |
 | `GET/POST /api/knowledge/live-spaces`、`PUT/PATCH/DELETE /api/knowledge/live-spaces/{space_id}` | 查询、新增、替换、局部更新或删除空间配置 |
 | `POST /api/knowledge/live-spaces/search` | 提交 `query` 试搜，可指定 `space_ids`、`dws_profile`、`zone`、`bypass_trigger` 与 `read_body`。敏感人事拦截始终生效 |
-| `GET/PUT /api/knowledge/enterprise-context`、`GET /api/knowledge/enterprise-context/status` | 获取和替换 EC 策略或读取本机授权状态 |
+| `GET/PUT /api/knowledge/enterprise-context`、`GET /api/knowledge/enterprise-context/status` | 读取和增量更新 EC 配置，或查看授权状态与上次检测。省略字段时保留原值，`clear_api_key: true` 清除密钥，`headers: []` 清除请求头 |
+| `POST /api/knowledge/enterprise-context/parse-json`、`POST /api/knowledge/enterprise-context/import-json` | 传 `raw_json` 字符串预览或导入。多个候选时需通过 `selected_server` 指定原服务名，未选择就保存返回 409 |
+| `POST /api/knowledge/enterprise-context/test` | 传 `{}` 检测已保存配置，或传表单字段检测草稿 |
 | `POST /api/knowledge/recall` | 传 `{"query":"试点","zone":"owner_self","limit":5}`，返回回答、引用、片段与模型诊断 |
 | `GET /api/connectors/cli/status` | 查询两种 CLI 的状态，`refresh=true` 重新探测 |
 | `POST /api/connectors/{platform}/cli/{action}` | 平台使用 `dingtalk` 或 `feishu`，操作使用 `install`、`connect`、`disconnect`。连接时可传 `profile` 或 `identity` |
-| `GET/PUT /api/graph/config`、`GET /api/graph/browse` | 查询或切换本机目录及自动梳理开关，浏览接口支持 `path` 和 `show_hidden` |
+| `GET/PUT /api/graph/config`、`GET /api/graph/browse` | 查询目录、自动梳理、`graph_context` 及文件状态。传 `{"graph_mode":"qwenwork_ec"}` 或 `{"graph_mode":"local"}` 切换模式。更新时将要修改的来源字段直接放在请求体顶层，空串清除路径。浏览接口支持 `path` 和 `show_hidden` |
 | `POST /api/graph/curate/auto` | 触发写入并重建，默认等待结果。传 `{"wait":false}` 后立即返回 202 |
 | `POST /api/context/curate`、`POST /api/graph/curate` | 传 `{"source_text":"项目已进入试点","focus":"entities_and_relations"}`，返回摘要、提案与模型诊断 |
 | `POST /api/agents/{id}/verify`、`POST/PUT/DELETE /api/agents/{id}/link` | 预检、链接、编辑和解除链接。解除已有绑定需确认 `?force=true` |

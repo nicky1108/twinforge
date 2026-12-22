@@ -177,10 +177,13 @@ def _render(raw, uid, item, edges, resolve):
 
 
 class GraphVaultWriter:
-    def __init__(self, vault_path: Path, predicates: set[str], settings_home: Path):
+    def __init__(
+        self, vault_path: Path, predicates: set[str], settings_home: Path, *, readonly_files=()
+    ):
         self.home = settings_home
         self.root = validate_vault_path(vault_path, settings_home=settings_home, must_exist=True)
         self.predicates = predicates
+        self.readonly = {p.expanduser().resolve() for p in readonly_files if p}
 
     def _read(self, rel):
         target = _target(self.root, rel)
@@ -188,6 +191,8 @@ class GraphVaultWriter:
 
     def _save(self, rel, content, original):
         target = _target(self.root, rel)
+        if target in self.readonly:
+            raise ValueError("只读来源不可写入")
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self._read(rel) != original:
             raise ValueError("写入期间文件被修改")
@@ -277,6 +282,9 @@ class GraphVaultWriter:
 
         for uid, item in updates.items():
             rel = paths[uid]
+            if _target(self.root, rel) in self.readonly:
+                status.warnings.append("已跳过配置的只读来源")
+                continue
             raw = self._read(rel)
             exists = raw is not None
             if exists != (uid in indexed):

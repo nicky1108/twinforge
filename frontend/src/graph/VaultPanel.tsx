@@ -14,11 +14,14 @@ import {
   api,
   type BrowseResponse,
   type GraphConfig,
+  type GraphContextConfig,
   Modal,
   notify,
   query,
+  type ReadonlyFile,
   Tag,
 } from "../ui";
+import type { Workbench } from "./model";
 
 const labels = {
   idle: ["未运行", ""],
@@ -187,13 +190,125 @@ function VaultBrowserModal({
   );
 }
 
+const sources: [ReadonlyFile, string, string][] = [
+  ["readonly_habits_file", "外部习惯文件", "habits.json"],
+  ["readonly_style_file", "外部风格偏好文件", "memory.json"],
+  ["readonly_ledger_file", "外部台账文件", "ledger.json"],
+];
+const methods: Record<string, string> = {
+  config: "手动指定", index_md: "index.md", format_md: "FORMAT.md",
+  people_owner: "people/owner", alias: "本人标记或别名",
+};
+const defaults: GraphContextConfig = {
+  mode: "local",
+  owner_entity_id: "",
+  readonly_habits_file: null,
+  readonly_style_file: null,
+  readonly_ledger_file: null,
+  extract_ledger_from_messages: true,
+  ledger_max_items_per_bucket: 50,
+};
+
+type VaultProps = {
+  config: GraphConfig;
+  owner?: Workbench["owner_resolution"];
+  refresh: () => void;
+};
+
+function SourceSettings({ config, owner, refresh, disabled }: VaultProps & { disabled: boolean }) {
+  const saved = config.graph_context ?? defaults;
+  const [draft, edit] = useState<Partial<GraphContextConfig>>({});
+  const [busy, saving] = useState(false);
+  const fields = { ...saved, ...draft };
+  const changes = Object.fromEntries(Object.entries(draft).filter(([key, value]) =>
+    value !== (saved[key as keyof GraphContextConfig] ?? "")
+  ));
+  const dirty = !!Object.keys(changes).length;
+  const extract = fields.extract_ledger_from_messages;
+  async function save() {
+    saving(true);
+    try {
+      await api("graph/config", "PUT", changes);
+      edit({});
+      refresh();
+      notify("图谱来源设置已保存");
+    } catch (e) {
+      notify(e);
+    } finally {
+      saving(false);
+    }
+  }
+  return (
+    <details className="source-settings">
+      <summary>
+        中心人物与外部只读数据源（高级）
+        <small>{owner?.owner_id
+          ? owner.owner_name + "（" + methods[owner.method] + "）"
+          : "未识别中心人物"}</small>
+        <ChevronDown size={15} />
+      </summary>
+      <p>外部文件仅本机只读，绝不写回。填写绝对路径或以 ~/ 开头的路径，清空后保存即可解除关联。支持 JSON、Markdown 与 TXT，每个文件不超过 2 MiB。</p>
+      <div className="source-fields">
+        <label>
+          <span>指定中心人物（可选）</span>
+          <input
+            value={fields.owner_entity_id}
+            maxLength={256}
+            placeholder="实体 ID、图谱相对路径或唯一别名"
+            disabled={busy}
+            onChange={(e) => edit({ ...draft, owner_entity_id: e.target.value })}
+          />
+          <small>{owner?.hint || (owner?.method === "config" ? "清空后恢复自动识别" : "留空时自动识别")}</small>
+        </label>
+        {sources.map(([key, title, example]) => {
+          const source = config.external_sources_status?.[key];
+          const state = source?.status;
+          return (
+            <label key={key}>
+              <span className="row wrap">
+                {title}
+                <Tag color={state === "ok" ? "green" : state === "unavailable" ? "amber" : ""}>
+                  {key in changes ? "待保存" : state === "ok" ? "可读取" : state === "unavailable" ? "不可用" : "未配置"}
+                </Tag>
+              </span>
+              <input
+                aria-label={title}
+                value={fields[key] ?? ""}
+                placeholder={"只读文件路径，如 " + example}
+                autoComplete="off"
+                spellCheck={false}
+                disabled={busy}
+                onChange={(e) => edit({ ...draft, [key]: e.target.value })}
+              />
+              {source?.warning && <small>{source.warning}</small>}
+            </label>
+          );
+        })}
+      </div>
+      <div className="row wrap">
+        <button
+          role="switch"
+          className="toggle"
+          aria-label="从 TwinForge 近期消息按规则提炼事项"
+          aria-checked={extract}
+          disabled={busy}
+          onClick={() => edit({ ...draft, extract_ledger_from_messages: !extract })}
+        />
+        从 TwinForge 近期消息按规则提炼事项
+        <button className="primary" disabled={busy || disabled || !dirty} onClick={save}>
+          {busy ? "正在保存…" : "保存来源设置"}
+        </button>
+      </div>
+      <small>仅在本机保留脱敏摘要，每类最多 60 条，展示近 30 天的事项。关闭后停止提炼并隐藏近期消息来源。</small>
+    </details>
+  );
+}
+
 export default function VaultPanel({
   config,
+  owner,
   refresh,
-}: {
-  config: GraphConfig;
-  refresh: () => void;
-}) {
+}: VaultProps) {
   const [path, edit] = useState(config.vault_path);
   const [create, allow] = useState(false);
   const [show, browse] = useState(false);
@@ -384,6 +499,7 @@ export default function VaultPanel({
           </div>
         </details>
       )}
+      <SourceSettings config={config} refresh={refresh} owner={owner} disabled={busy || running || pending} />
       {show && (
         <VaultBrowserModal
           onClose={() => browse(false)}

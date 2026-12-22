@@ -188,13 +188,15 @@ class Simulator(IMConnector):
         )
 
     async def send_reply(self, message):
+        msg_id = f"sim-out-{message.idempotency_key[:12]}"
         self.history.append(
             {
                 "role": "assistant",
+                "message_id": msg_id,
                 "text": message.text,
                 "conversation_id": message.event.conversation_id,
                 "time": now_ms(),
                 "trace_id": message.event.trace_id,
             }
         )
-        return DeliveryReceipt(status="SENT")
+        return DeliveryReceipt(status="SENT", remote_message_id=msg_id)

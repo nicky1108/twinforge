@@ -388,6 +388,7 @@ def test_status_projection_and_no_plaintext(tmp_path, caplog, monkeypatch):
     assert probe()["status"] == "disabled"
     ws.enterprise_context = ec()
     assert probe()["status"] == "not_configured"
+    assert probe()["mcp_config_found"] is probe()["server_registered_in_agy"] is False
     private = secrets.token_urlsafe()
     config = root / "config/mcp_config.json"
     write_json(
@@ -423,6 +424,8 @@ def test_status_projection_and_no_plaintext(tmp_path, caplog, monkeypatch):
     assert expired["resolved_server_url"] == URL and expired["server_registered_in_agy"]
     assert expired["denied_servers_present_locally"] == ["contextui"]
     assert len(expired["warnings"]) >= 2 and "重新" in expired["reauth_hint"]
+    assert expired["mcp_config_found"] is True and expired["configured_server_url"] == ""
+    assert expired["connection_state"] == "needs_reauth"
     assert expired["token_stores"][2]["has_refresh_token"] is True
     assert not expired["token_stores"][1]["file_exists"]
     current = root / "antigravity-cli/mcp_oauth_tokens.json"
@@ -451,17 +454,23 @@ def test_status_projection_and_no_plaintext(tmp_path, caplog, monkeypatch):
                     "url": URL,
                     "headers": {"Authorization": private},
                     "env": {"example": private},
-                }
+                    "access_token": private,
+                },
+                "contextui": {"url": private, "headers": {private: private}},
+                "other": {"serverUrl": private, "env": {private: private}},
             }
         },
     )
+    files = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in (config, current, legacy)}
     monkeypatch.setattr(module.json, "loads", check_decode)
     ready = probe()
     assert ready["status"] == "ready" and ready["token_status"] == "valid"
+    assert ready["connection_state"] == "connected"
     assert ready["token_stores"][0]["has_refresh_token"] is False
     assert ready["token_stores"][0]["has_access_token"] is True
     assert private not in str([expired, ready]) + caplog.text
     assert before == legacy.read_bytes() and not (root / "antigravity-acp").exists()
+    assert all((p.read_bytes(), p.stat().st_mtime_ns) == snapshot for p, snapshot in files.items())
 
 
 def test_status_api_only_matches_target_and_handles_bad_files(client, tmp_path, caplog, monkeypatch):
@@ -490,12 +499,67 @@ def test_status_api_only_matches_target_and_handles_bad_files(client, tmp_path, 
     )
     response = client.get(path)
     assert response.json()["status"] == "ready"
-    assert private not in response.text + caplog.text
+    assert private not in response.text + caplog.text and URL not in response.text
     for invalid in ("{", "{}", '"bad"', " " * (2 * 1024 * 1024 + 1)):
         store.write_text(invalid)
         assert client.get(path).json()["status"] == "needs_reauth"
     config.write_text("not json")
     assert client.get(path).json()["status"] == "not_configured"
+    assert client.get(path).json()["server_registered_in_agy"] is False
+
+
+@pytest.mark.parametrize("url_field", ["url", "serverUrl"])
+def test_local_oauth_status_and_probe_are_private(client, tmp_path, monkeypatch, url_field):
+    runtime = client.app.state.runtimes["default"]
+    monkeypatch.setattr(
+        runtime.hosting_store, "running", lambda: {"agent_id": "agy", "protocol": "cli"}
+    )
+    assert client.put(API, json={"enabled": True}).is_success
+    root = tmp_path / ".gemini"
+    config = root / "config/mcp_config.json"
+    store = root / "antigravity-cli/mcp_oauth_tokens.json"
+    write_json(config, {"mcpServers": {"ec-oauth": {url_field: URL + "/"}, "contextui": {}}})
+    for year, token, state, status in [
+        (2020, "expired", "needs_reauth", "needs_reauth"),
+        (2100, "valid", "connected", "ready"),
+    ]:
+        write_json(store, {"servers": {URL: {"expiresAt": f"{year}-01-01T00:00:00Z"}}})
+        response = client.get(API + "/status")
+        data = response.json()
+        assert data["status"] == status and data["connection_state"] == state
+        assert data["token_status"] == token
+        assert data["token_expires_at"] == f"{year}-01-01T08:00:00+08:00"
+        assert bool(data["reauth_hint"]) == (token == "expired")
+        assert data["server_registered_in_agy"] is data["mcp_config_found"] is True
+        assert data["denied_servers_present_locally"] == ["contextui"]
+        assert not data["server_url_configured"] and data["resolved_server_configured"]
+        probe = client.post(API + "/test", json={})
+        assert probe.json()["ec_status"]["status"] == status
+        assert probe.json()["probe_status"] == (
+            "oauth_managed_by_agy" if token == "valid" else "needs_reauth"
+        )
+        assert not probe.json()["reachable"] and not probe.json()["tools"]
+        assert "mcp.example.org" not in response.text + probe.text + client.get(API).text
+        assert Settings().load().enterprise_context.server_url == ""
+
+
+@pytest.mark.parametrize("target", [URL, URL + "/", "https://local.example.org/mcp/", "ec-oauth"])
+def test_oauth_lookup_tries_workspace_local_and_name(client, tmp_path, target):
+    root = tmp_path / ".gemini"
+    local = "https://local.example.org/mcp"
+    write_json(root / "config/mcp_config.json", {"mcpServers": {"ec-oauth": {"url": local}}})
+    write_json(
+        root / "antigravity-acp/mcp_oauth_tokens.json",
+        {"tokens": {target: {"expires_at": "2100-01-01"}}},
+    )
+    assert client.put(API, json={"enabled": True, "server_url": URL}).is_success
+    internal = probe_enterprise_context_status(Settings().load(), ACTIVE, home=tmp_path)
+    assert internal["configured_server_url"] == internal["resolved_server_url"] == URL
+    assert internal["status"] == "ready" and "不同" in str(internal["warnings"])
+    response = client.get(API + "/status")
+    assert response.json()["server_url_configured"] and response.json()["resolved_server_configured"]
+    assert response.json()["connection_state"] == "connected"
+    assert "mcp.example.org" not in response.text and "local.example.org" not in response.text
 
 
 @pytest.mark.parametrize("link", [ACP, STREAM])

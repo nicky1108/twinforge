@@ -137,6 +137,7 @@ class FeishuConnector(IMConnector):
             conversation_type="group" if group else "dm",
             message_id=m["message_id"],
             sender_id=sid,
+            sender_display_name=sender.get("name") or sender.get("sender_name") or "",
             is_from_owner=sid == self.config.get("owner_id"),
             is_bot=sender.get("sender_type") in ("app", "bot"),
             is_mention_owner=at,
@@ -179,6 +180,7 @@ class FeishuConnector(IMConnector):
             conversation_id=data["chat_id"],
             conversation_type="group" if group else "dm",
             sender_id=sid,
+            sender_display_name=data.get("sender_name") or sender.get("name") or "",
             event_kind="message_recalled" if data.get("deleted") else "message_received",
             is_from_owner=sid == owner,
             is_bot=(data.get("sender_type") or sender.get("sender_type")) in ("app", "bot"),
@@ -278,6 +280,13 @@ class FeishuConnector(IMConnector):
                     message_id=item["message_id"],
                     event_id=item["message_id"],
                     is_from_owner=item["sender"]["id"] == owner,
+                    is_bot=item["sender"].get("sender_type") in ("app", "bot"),
+                    blocks=feishu_blocks(
+                        (item.get("body") or {}).get("content") or item.get("content") or "",
+                        item.get("msg_type") or "text",
+                        item["message_id"],
+                        False,
+                    ),
                     event_kind="message_recalled" if item.get("deleted") else "message_received",
                     occurred_at_ms=timestamp(item["create_time"]),
                 )
@@ -473,12 +482,13 @@ class FeishuConnector(IMConnector):
                 data = result.get("data") or {}
                 if result.get("error") or result.get("success") is False or code not in (0, "0", None):
                     return DeliveryReceipt(status="FAILED")
-                if (
-                    code in (0, "0")
-                    or result.get("message_id")
-                    or (isinstance(data, dict) and data.get("message_id"))
-                ):
-                    return DeliveryReceipt(status="SENT")
+                remote_id = result.get("message_id") or (
+                    data.get("message_id") if isinstance(data, dict) else None
+                )
+                if code in (0, "0") or remote_id:
+                    return DeliveryReceipt(
+                        status="SENT", remote_message_id=str(remote_id or "") or None
+                    )
             return DeliveryReceipt(status="DELIVERY_UNKNOWN")
 
         async with httpx.AsyncClient(timeout=10) as client:
@@ -491,5 +501,10 @@ class FeishuConnector(IMConnector):
                     "uuid": message.idempotency_key[:48],
                 },
             )
-            sent = res.is_success and res.json().get("code") == 0
-            return DeliveryReceipt(status="SENT" if sent else "DELIVERY_UNKNOWN")
+            payload = res.json() if res.is_success else {}
+            data = payload.get("data") or {}
+            remote_id = data.get("message_id") if isinstance(data, dict) else None
+            return DeliveryReceipt(
+                status="SENT" if payload.get("code") == 0 else "DELIVERY_UNKNOWN",
+                remote_message_id=str(remote_id or "") or None,
+            )

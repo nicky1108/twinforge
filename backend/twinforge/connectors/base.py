@@ -11,10 +11,34 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field, computed_field
 
-from twinforge.config import Policy, digest
+from twinforge.config import DEFAULT_BADGE, Policy, digest
 from twinforge.storage import now_ms
 
-BADGE = "[AI分身代回]"
+BADGE = DEFAULT_BADGE
+
+
+def normalize_reply_text(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _badge_prefix(text: str, badge: str) -> bool:
+    if not badge or not text.startswith(badge):
+        return False
+    return (
+        len(text) == len(badge)
+        or text[len(badge)].isspace()
+        or text[len(badge)] in "：:，,。！？!?;；·-|/、."
+        or badge[0] + badge[-1] in ("[]", "【】", "()", "（）", "<>")
+    )
+
+
+def format_reply_text(reply_text: str, *, enabled: bool, badge_text: str) -> str:
+    body, badge = reply_text.strip(), badge_text.strip()
+    if not body or not enabled or not badge:
+        return body
+    while _badge_prefix(body, badge):
+        body = body[len(badge) :].lstrip().lstrip("：:").lstrip()
+    return f"{badge} {body}" if body else badge
 
 
 class TrustZone(StrEnum):
@@ -120,6 +144,10 @@ class EventEnvelope(BaseModel):
         return "\n".join(block.text for block in self.blocks if block.text).strip()
 
     @property
+    def primary_text(self):
+        return "\n".join(b.text for b in self.blocks if b.kind == "text").strip()
+
+    @property
     def image_blocks(self):
         return [b for b in self.blocks if b.kind == "image"]
 
@@ -163,6 +191,7 @@ class OutboundMessage(BaseModel):
 
 class DeliveryReceipt(BaseModel):
     status: Literal["SENT", "FAILED", "DELIVERY_UNKNOWN"]
+    remote_message_id: str | None = Field(None, exclude=True, repr=False)
 
 
 def _epoch_ms(value) -> int | None:
@@ -200,8 +229,18 @@ def fresh(value):
     return ms is not None and abs(now_ms() - ms) < 300_000
 
 
-def filter_reason(e: EventEnvelope, policy: Policy, hash_id):
-    if BADGE in e.text:
+def matches_known_badge(e: EventEnvelope, policy: Policy) -> bool:
+    primary = e.primary_text
+    if not primary and not any(b.kind in ("quote", "forward") for b in e.blocks):
+        primary = e.text
+    return BADGE in primary or any(
+        _badge_prefix(primary, badge)
+        for badge in (policy.reply_badge_text, *policy.legacy_reply_badges)
+    )
+
+
+def filter_reason(e: EventEnvelope, policy: Policy, hash_id, is_self_reply=None):
+    if matches_known_badge(e, policy) or (is_self_reply and is_self_reply(e)):
         return "SELF_LOOP"
     if e.is_bot or any(re.search(r, e.sender_display_name) for r in policy.official_account_regex):
         return "OFFICIAL_ACCOUNT"
@@ -235,6 +274,15 @@ class IMConnector(ABC):
         self.signals = deque(maxlen=1024)
         self.tasks = set()
         self.connected = False
+        self._self_reply_checker = None
+
+    def bind_self_reply_checker(self, fn):
+        self._self_reply_checker = fn
+
+    def is_self_reply(self, item):
+        if self._self_reply_checker:
+            return self._self_reply_checker(item)
+        return BADGE in item.text
 
     def init(self, config, secrets=None):
         self.config = config
@@ -282,8 +330,19 @@ class IMConnector(ABC):
         ids = {e.message_id for e in events}
         first = min(e.occurred_at_ms for e in events)
         history = await self.history_for(events)
+        # History may be newest first. Let earlier echoes claim their IDs before a
+        # later human reply with the same text, even if the echo predates this batch.
+        self_replies = {
+            item.message_id
+            for item in sorted(history, key=lambda item: item.occurred_at_ms)
+            if (item.is_from_owner or item.is_bot) and self.is_self_reply(item)
+        }
         for item in history:
-            if item.is_from_owner and item.occurred_at_ms >= first and BADGE not in item.text:
+            if (
+                item.is_from_owner
+                and item.occurred_at_ms >= first
+                and item.message_id not in self_replies
+            ):
                 return "OWNER_REPLIED"
             if item.message_id in ids:
                 if item.is_read:

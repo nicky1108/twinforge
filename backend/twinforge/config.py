@@ -292,7 +292,45 @@ class WorkHours(Config):
         return not self.windows
 
 
-class Policy(Config):
+DEFAULT_BADGE = "[AI分身代回]"
+
+
+def validate_reply_badge_text(value: str, *, enabled=True) -> str:
+    if re.search(
+        r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]|</?untrusted_im_payload",
+        value,
+        re.IGNORECASE,
+    ):
+        raise ValueError("回复标签文案不能包含换行、控制字符或消息边界")
+    cleaned = " ".join(value.split())
+    if enabled and not cleaned:
+        raise ValueError("开启回复标签时，标签文案不能为空")
+    if len(cleaned) > 32:
+        raise ValueError("回复标签文案最多 32 个字符")
+    if re.search(
+        r"(?i)(?<![a-z0-9])(?:sk-|xox[bp]-|gh[pousr]_|github_pat_|(?:token|password|api[_-]?key|secret|cookie|authorization|密码|密钥)\s*[:=：])",
+        cleaned,
+    ):
+        raise ValueError("回复标签文案不能包含凭据")
+    return _reject_secret(cleaned, "回复标签文案")
+
+
+class ReplyBadgeUpdate(Config):
+    reply_badge_enabled: bool
+    reply_badge_text: str
+
+    @model_validator(mode="after")
+    def clean_badge(self):
+        self.reply_badge_text = validate_reply_badge_text(
+            self.reply_badge_text, enabled=self.reply_badge_enabled
+        )
+        return self
+
+
+class Policy(ReplyBadgeUpdate):
+    reply_badge_enabled: bool = True
+    reply_badge_text: str = DEFAULT_BADGE
+    legacy_reply_badges: list[str] = Field(default_factory=list)
     silence_window_sec: float = Field(30, gt=0, le=600)
     max_batch_wait_sec: float = Field(120, gt=0, le=1800)
     cooldown_after_reply_sec: float = Field(20, ge=0)
@@ -303,6 +341,35 @@ class Policy(Config):
     allowed_sender_hashes: list[str] = []
     blocked_conversation_hashes: list[str] = []
     allowed_conversation_hashes: list[str] = []
+
+    @model_validator(mode="before")
+    @classmethod
+    def migrate_disclosure(cls, data):
+        if isinstance(data, dict) and "ai_disclosure_badge" in data:
+            data = data.copy()
+            old = data.pop("ai_disclosure_badge")
+            if "reply_badge_text" not in data and isinstance(old, str):
+                if old.strip():
+                    data["reply_badge_text"] = old
+                else:
+                    data.setdefault("reply_badge_enabled", False)
+        return data
+
+    @field_validator("legacy_reply_badges", mode="before")
+    @classmethod
+    def clean_legacy_badges(cls, values):
+        result = []
+        for value in values if isinstance(values, list) else []:
+            if not isinstance(value, str):
+                continue
+            try:
+                badge = validate_reply_badge_text(value)
+            except ValueError:
+                continue
+            if badge in result:
+                result.remove(badge)
+            result.append(badge)
+        return result[-10:]
 
     @field_validator("official_account_regex")
     @classmethod
@@ -342,6 +409,9 @@ DwsProfileId = Annotated[
 
 McpServerName = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")]
 McpToolName = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$")]
+GraphMode = Literal["local", "qwenwork_ec"]
+McpTransport = Literal["streamable_http", "sse"]
+McpAuthType = Literal["oauth", "api_key"]
 DisclosureScope = Literal["owner_only", "workspace_internal", "external_safe"]
 
 
@@ -380,6 +450,8 @@ def normalize_live_workspace_ref(value: str) -> str:
 
 
 def normalize_mcp_server_url(value: str) -> str:
+    if re.search(r"[\x00-\x1f\x7f]", value):
+        raise ValueError("MCP 服务地址包含控制字符")
     raw = value.strip()
     if not raw:
         return ""
@@ -400,6 +472,8 @@ def validate_mcp_endpoint(raw: str) -> str:
         or (parsed.scheme != "https" and not (local and parsed.scheme == "http"))
         or parsed.username is not None
         or parsed.password is not None
+        or "%" in parsed.netloc
+        or re.search(r"[\x00-\x1f\x7f\\]", unquote(raw))
         or re.search(r"[?#\s\\\x00-\x1f\ud800-\udfff]", raw)
         or redact(unquote(raw)) != unquote(raw)
     ):
@@ -453,8 +527,60 @@ class LiveKnowledgeSpace(Config):
         return out
 
 
+def _header_name(name: str) -> str:
+    if name.lower() in {
+        "host",
+        "connection",
+        "content-length",
+        "transfer-encoding",
+        "upgrade",
+        "trailer",
+        "te",
+        "accept",
+        "accept-encoding",
+        "content-type",
+        "content-encoding",
+        "expect",
+        "forwarded",
+        "origin",
+        "referer",
+        "via",
+        "x-http-method-override",
+        "x-method-override",
+        "x-http-method",
+        "x-original-url",
+        "x-rewrite-url",
+    } or name.lower().startswith(("proxy-", "mcp-", "x-forwarded-", "sec-")):
+        raise ValueError("不能覆盖 HTTP 或 MCP 传输头")
+    return _reject_secret(name, "请求头名称")
+
+
+McpHeaderName = Annotated[
+    str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9-]{0,63}$"), AfterValidator(_header_name)
+]
+
+
+class McpHeaderMeta(Config):
+    # Even an innocuously named extension header can contain a credential.
+    name: McpHeaderName
+    configured: Literal[True] = True
+    sensitive: Literal[True] = True
+    masked_value: Literal["已设置"] = "已设置"
+
+
 class EnterpriseContextConfig(Config):
     enabled: bool = False
+    display_name: str = Field("", max_length=120)
+    description: str = Field("", max_length=500)
+    transport: McpTransport = "streamable_http"
+    auth_type: McpAuthType = "oauth"
+    api_key_header: McpHeaderName = "Authorization"
+    api_key_configured: bool = False
+    headers: list[McpHeaderMeta] = Field(default_factory=list, max_length=20)
+    allowed_tools: list[McpToolName] = Field(default_factory=list, max_length=64)
+    denied_tools: list[McpToolName] = Field(
+        default_factory=lambda: ["personal_context_search"], max_length=64
+    )
     server_name: McpServerName = "ec-oauth"
     server_url: str = Field("", max_length=512)
     allowed_mcp_servers: list[McpServerName] = Field(default_factory=lambda: ["ec-oauth"])
@@ -475,12 +601,14 @@ class EnterpriseContextConfig(Config):
     def valid_server_url(cls, value: str) -> str:
         return normalize_mcp_server_url(value)
 
-    @field_validator("custom_guidance")
+    @field_validator("custom_guidance", "display_name", "description")
     @classmethod
-    def valid_guidance(cls, value: str) -> str:
-        return _reject_secret(value.strip(), "自定义引导")
+    def valid_guidance(cls, value: str, info) -> str:
+        if info.field_name == "display_name" and re.search(r"[\r\n]", value):
+            raise ValueError("名称不能包含换行")
+        return _reject_secret(value.strip(), "名称、描述或引导")
 
-    @field_validator("allowed_mcp_servers", "denied_mcp_servers")
+    @field_validator("allowed_mcp_servers", "denied_mcp_servers", "allowed_tools", "denied_tools")
     @classmethod
     def dedup_servers(cls, items: list[str]) -> list[str]:
         for item in items:
@@ -495,6 +623,17 @@ class EnterpriseContextConfig(Config):
             raise ValueError("主 EC 服务不能出现在黑名单中")
         if self.enabled and self.server_name not in self.allowed_mcp_servers:
             raise ValueError("启用 EC 时主服务名必须包含在允许列表中")
+        if set(self.allowed_tools) & set(self.denied_tools):
+            raise ValueError("工具白名单与黑名单不能重叠")
+        if self.preferred_tool in self.denied_tools:
+            raise ValueError("首选工具不能在黑名单中")
+        if self.enabled and self.allowed_tools and self.preferred_tool not in self.allowed_tools:
+            raise ValueError("启用 EC 时首选工具须在工具白名单中")
+        names = {item.name.lower() for item in self.headers}
+        if len(names) != len(self.headers):
+            raise ValueError("请求头名称不能重复")
+        if self.api_key_configured and self.api_key_header.lower() in names:
+            raise ValueError("密钥请求头与自定义请求头不能重复")
         return self
 
 
@@ -543,6 +682,35 @@ class MediaConfig(Config):
         return self
 
 
+class GraphContextConfig(Config):
+    mode: GraphMode = "local"
+    owner_entity_id: str = Field("", max_length=256)
+    readonly_habits_file: Path | None = None
+    readonly_style_file: Path | None = None
+    readonly_ledger_file: Path | None = None
+    extract_ledger_from_messages: bool = True
+    ledger_max_items_per_bucket: int = Field(50, ge=10, le=200)
+
+    @field_validator(
+        "owner_entity_id",
+        "readonly_habits_file",
+        "readonly_style_file",
+        "readonly_ledger_file",
+        mode="before",
+    )
+    @classmethod
+    def safe_reference(cls, value, info):
+        if value is not None:
+            raw = _reject_secret(str(value), "图谱来源")
+            if re.search(r"[\r\n]", raw):
+                raise ValueError("图谱来源不能包含换行")
+            if info.field_name == "owner_entity_id":
+                return raw.strip()
+            if not raw.strip():
+                return None
+        return value
+
+
 class Workspace(Config):
     media: MediaConfig = MediaConfig()
     workspace_id: Slug = "default"
@@ -550,6 +718,7 @@ class Workspace(Config):
     vault_path: Path = Field(default_factory=sample_graph)
     auto_curate_on_agent_start: bool = True
     orchestration: Policy = Policy()
+    graph_context: GraphContextConfig = Field(default_factory=GraphContextConfig)
     agents: Routing = Routing()
     dingtalk: DingConfig = DingConfig()
     feishu: FeishuConfig = FeishuConfig()

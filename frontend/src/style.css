@@ -2390,3 +2390,57 @@ label.quick-owner {
 .media-summary {
   margin-top: 4px;
 }
+
+.reply-badge .form {
+  gap: 13px;
+  font-size: 13px;
+}
+.reply-badge label small, .source-settings .primary {
+  margin-left: auto;
+}
+.reply-badge .muted-input {
+  background: var(--back);
+  color: var(--gray);
+}
+.reply-badge [role="alert"] {
+  color: #b42d4c;
+}
+.badge-preview {
+  background: var(--back);
+  border-radius: 10px;
+  padding: 10px 14px;
+  overflow-wrap: anywhere;
+  line-height: 1.65;
+}
+.badge-preview small {
+  margin-bottom: 3px;
+}
+.reply-badge + .card {
+  grid-column: 1 / -1;
+}
+.source-settings {
+  font-size: 13px;
+}
+.source-settings .row {
+  row-gap: 6px;
+}
+.source-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr));
+  margin-block: 12px;
+  gap: 14px;
+}
+.source-fields label > span {
+  min-height: 24px;
+}
+.source-settings > small {
+  margin-top: 6px;
+}
+.source-detail {
+  overflow-wrap: anywhere;
+}
+.source-detail p {
+  white-space: pre-line;
+  color: var(--ink);
+  font-size: 14px;
+}

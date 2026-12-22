@@ -1192,3 +1192,14 @@ async def test_download_route_revocation(runtime):
     assert "UNBOUND_CONNECTOR" in reasons(r)
     r.router.generate.assert_not_awaited()
     assert not list((r.folder / ".media-scratch").iterdir())
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_badge_on_partial_image(runtime, enabled):
+    runtime.scheduler.policy.reply_badge_enabled = enabled
+    runtime.scheduler.policy.reply_badge_text = "【演示】"
+    runtime.router.generate = AsyncMock(return_value=AgentResponse(reply_text="先看第一张"))
+    await runtime.scheduler.inbound(event(runtime, 1, None), 0.01)
+    await settle(runtime)
+    prefix = "【演示】 " if enabled else ""
+    assert runtime.simulator.history[-1]["text"] == prefix + "先看第一张 " + IMAGE_PARTIAL

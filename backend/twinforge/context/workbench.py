@@ -1,51 +1,21 @@
 """Read-only projections of the current workspace's Markdown index."""
 
-import re
 from collections import Counter, defaultdict
+from pathlib import Path
 
 from twinforge.config import digest
 from twinforge.privacy import redact
 
-HABITS = (
-    ("expression", "表达风格", "style"),
-    ("pace", "工作节奏", "habits"),
-    ("decision", "决策偏好", "boundaries"),
-    ("focus", "关注焦点", "ledger"),
-)
+from .ledger_extractor import TAGS, normalize_title
+from .sections import BRANCHES, brief, first, sections, work_items
+from .style import habit_views
+
 ROLES = {
     "上级": ("superior", "#E8B84A"),
     "下级": ("subordinate", "#8B6CF7"),
     "客户": ("customer", "#4C8DFF"),
     "协同方": ("peer", "#2FBE8F"),
-}
-BRANCHES = {
-    "里程碑": "milestones",
-    "决策": "decisions",
-    "风险": "risks",
-    "事项": "tasks",
-}
-SECTIONS = {
-    "待办": "事项",
-    "待办事项": "事项",
-    "我要处理的": "事项",
-    "需要关注的": "风险",
-    "风险与阻塞": "风险",
-    "我已完成的": "已完成",
-    "完成事项": "已完成",
-    "关键决策": "决策",
-    "近期事件": "动态",
-}
-BUCKETS = {"事项": "todo", "已完成": "done", "风险": "watch", "动态": "watch", "里程碑": "watch"}
-LABELS = {
-    *BRANCHES,
-    *SECTIONS,
-    *BUCKETS,
-    "职责",
-    "职位",
-    "状态",
-    "摘要",
-    "要点",
-    *(h[1] for h in HABITS),
+    "同事": ("peer", "#2FBE8F"),
 }
 PARTICIPANT = ("id", "name", "initial", "title", "role_label", "role_group", "color")
 KINDS = {"people": "person", "projects": "project", "orgs": "org", "organization": "org"}
@@ -58,84 +28,64 @@ STATUS = {
 }
 
 
-def sections(text):
-    """Accept ATX headings, labelled lines and ordinary Markdown list items."""
-    result = defaultdict(list)
-    heading = ""
-    fence = None
-    for line in text.splitlines():
-        line = line.strip()
-        if line.startswith(("~~~", "```")):
-            if fence is None or line.startswith(fence):
-                fence = None if fence else line[:3]
-            continue
-        if not line or fence:
-            continue
-        if match := re.match(r"^#{1,6}\s+(.+)", line):
-            heading = match[1].strip(" #*：:")
-            continue
-        line = re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", line).replace("**", "").strip()
-        key = heading
-        if match := re.match(r"^([^：:]{1,10})[：:]\s*(.*)", line):
-            label = match[1].strip()
-            if label in LABELS:
-                key, line = label, match[2]
-        if line:
-            result[SECTIONS.get(key, key)].append(line)
-    return result
-
-
-def first(parts, *labels):
-    return next((parts[key][0] for key in labels if parts.get(key)), "")
-
-
-def display_text(text):
-    # Resolve the visible label before reading the title | summary separator.
-    return re.sub(r"\[\[([^\]]+)\]\]", lambda m: m[1].split("|")[-1], text)
-
-
-def brief(text, length=100):
-    text = display_text(text)
-    return text if len(text) <= length else text[: length - 1] + "…"
-
-
-def habits(profile, owner_parts):
-    notes = {k: sections(v) for k, v in profile.items()}
-    cards = []
-    for key, title, source in HABITS:
-        text = next(
-            (group[title][0] for group in [*notes.values(), owner_parts] if group.get(title)),
-            first(notes.get(source, {}), ""),
-        )
-        cards.append({"key": key, "title": title, "text": brief(text, 42) or f"尚未记录{title}"})
-    return cards
-
-
 def kind(page):
     return KINDS.get(page["type"], page["type"])
 
 
-def owner_id(people):
-    for page in people:
-        if page["id"] == "people/owner" or page["rel_path"] == "people/owner.md":
-            return page["id"]
-    for page in people:
-        if page["type"] == "owner" or {"我", "主人", "owner"} & {page["name"], *page["aliases"]}:
-            return page["id"]
-    return ""
+def resolve_owner(people, meta, configured=""):
+    def found(page, method):
+        return {"owner_id": page["id"], "owner_name": page["name"], "method": method, "hint": ""}
+
+    for method, ref in (
+        ("config", configured),
+        ("index_md", meta.get("index_owner_ref")),
+        ("format_md", meta.get("format_owner_ref")),
+        ("people_owner", "people/owner"),
+    ):
+        if not ref:
+            continue
+        matches = [p for p in people if ref in (p["id"], p["rel_path"], p["rel_path"][:-3])]
+        if not matches and method != "people_owner":
+            matches = [
+                p
+                for p in people
+                if ref.casefold()
+                in {s.casefold() for s in (p["name"], Path(p["rel_path"]).stem, *p["aliases"])}
+            ]
+        if len(matches) == 1:
+            return found(matches[0], method)
+    marked = [
+        p
+        for p in people
+        if p["type"] == "owner"
+        or meta.get("owner_marker:" + p["id"])
+        or {"我", "主人", "owner", "me", "self"} & {s.casefold() for s in (p["name"], *p["aliases"])}
+    ]
+    if len(marked) == 1:
+        return found(marked[0], "alias")
+    return {
+        "owner_id": "",
+        "owner_name": "",
+        "method": "unmatched",
+        "hint": "请在来源设置中指定中心人物，或在 index.md 标注中心人物链接。",
+    }
+
+
+def relation_label(edges, owner):
+    for edge in edges:
+        label = edge["predicate"]
+        if label not in ROLES or owner not in (edge["subject_id"], edge["object_id"]):
+            continue
+        # "A 上级 B" means B is A's superior.
+        if edge["object_id"] == owner:
+            return {"上级": "下级", "下级": "上级"}.get(label, label)
+        return label
+    return "协同方"
 
 
 def person(page, owner, parts):
     uid = page["id"]
-    label = "协同方"
-    for edge in page["relations"]:
-        if edge["id"] != owner or edge["predicate"] not in ("上级", "下级", "客户"):
-            continue
-        # "A 上级 B" means B is A's superior. Reverse the role for an incoming link to owner.
-        label = edge["predicate"]
-        if edge["object_id"] == owner:
-            label = {"上级": "下级", "下级": "上级"}.get(label, label)
-        break
+    label = relation_label(page["relations"], owner)
     role, color = ROLES[label]
     if uid == owner:
         label, role, color = "我", "owner", "#354156"
@@ -147,41 +97,6 @@ def person(page, owner, parts):
         "color": color,
         "title": first(parts, "职位", "职责") or label,
     }
-
-
-def work_items(parts, page):
-    """Checkboxes take precedence over section defaults. A planned milestone isn't completed."""
-    for section, lines in parts.items():
-        for index, line in enumerate(lines):
-            check = re.match(r"^\[([ xX])\]\s*", line)
-            if check:
-                line = line[check.end() :]
-            elif section not in BRANCHES and section not in BUCKETS:
-                continue
-            branch = BRANCHES.get(section, "tasks")
-            if check:
-                bucket = "done" if check[1].lower() == "x" else "todo"
-            else:
-                bucket = BUCKETS.get(section)
-            date = page["updated_date"]
-            if match := re.match(r"^(\d{4}-\d{2}-\d{2})\s+", line):
-                date, line = match[1], line[match.end() :]
-            title, _, summary = display_text(line).replace("｜", "|", 1).partition("|")
-            if not title.strip():
-                continue
-            yield (
-                branch,
-                bucket,
-                {
-                    "id": digest(page["id"], section, str(index), title)[:16],
-                    "title": title.strip(),
-                    "summary": summary.strip() or page["summary"],
-                    "tag": section if section in BRANCHES else "事项" if check else section,
-                    "entity_id": page["id"],
-                    "entity_name": page["name"],
-                    "updated_at": date,
-                },
-            )
 
 
 def project(page, status, notes, branches, persons):
@@ -196,10 +111,83 @@ def project(page, status, notes, branches, persons):
     }
 
 
-def build_workbench(entities, edges, profile):
+def merge_ledger(vault, knowledge, recent, external, limit):
+    ledger = {}
+    sources = []
+    total = 0
+    data = {
+        "vault": [*vault, *knowledge],
+        "recent_messages": recent,
+        "external_ledger": external.entries,
+    }
+    document_ids = {row["id"] for row in knowledge}
+    for key, label in (
+        ("vault", "图谱页面"),
+        ("recent_messages", "近期消息"),
+        ("external_ledger", "外部台账"),
+    ):
+        rows = data[key]
+        info = {"source": key, "label": label, "status": "ok" if rows else "empty", "warning": ""}
+        if key == "external_ledger":
+            info.update(external.info())
+        info["count"] = len(rows)
+        info["updated_at"] = max([row["updated_at"] for row in rows] + [info.get("updated_at", "")])
+        sources.append(info)
+
+    for bucket in TAGS:
+
+        def newest(rows, bucket=bucket):
+            return sorted(
+                (row for row in rows if row["bucket"] == bucket),
+                key=lambda row: (row["updated_at"], row.get("updated_at_ms", 0)),
+                reverse=True,
+            )
+
+        unique = {}
+        for key, rows in data.items():
+            for row in newest(rows):
+                title = normalize_title(row["title"]) or row["title"]
+                if title in unique:
+                    continue
+                if key == "vault":
+                    unique[title] = {k: v for k, v in row.items() if k != "bucket"}
+                else:
+                    unique[title] = {
+                        **{
+                            k: row[k] for k in ("title", "summary", "tag", "updated_at", "source_label")
+                        },
+                        "id": digest(key, bucket, title)[:16],
+                        "source": key,
+                        "entity_id": "",
+                        "entity_name": row["source_label"],
+                        "clickable": False,
+                    }
+        total += len(unique)
+        # Apply both caps after deduplication so repeated minutes cannot crowd out distinct tasks.
+        ordered = sorted(unique.values(), key=lambda row: row["updated_at"], reverse=True)
+        ledger[bucket] = []
+        document_count = 0
+        for item in ordered:
+            if item["id"] in document_ids:
+                document_count += 1
+                if document_count > 40:
+                    continue
+            ledger[bucket].append(item)
+            if len(ledger[bucket]) == limit:
+                break
+    kept = sum(map(len, ledger.values()))
+    ledger["updated_at"] = max(
+        [rows[0]["updated_at"] for rows in ledger.values() if rows] + [external.updated_at]
+    )
+    return ledger, {"sources": sources, "total_before_limit": total, "truncated": kept < total}
+
+
+def build_workbench(entities, edges, profile, meta, config, external, recent):
     pages = {e["id"]: e for e in entities}
     people = [e for e in entities if kind(e) in ("person", "owner")]
-    owner = owner_id(people)
+    resolution = resolve_owner(people, meta, config.owner_entity_id)
+    owner = resolution["owner_id"]
+    habits, style_profile = habit_views(profile, pages.get(owner), entities, external)
     links = defaultdict(list)
     for edge in edges:
         a, b = edge["subject_id"], edge["object_id"]
@@ -240,12 +228,16 @@ def build_workbench(entities, edges, profile):
         "title": "Owner",
         "summary": "",
         "rel_path": "",
+        "updated_date": "",
         "aliases": [],
         "body": "",
         "relations": [],
     }
     projects = {"owner": center, "items": [], "customers": []}
-    ledger = {"todo": [], "watch": [], "done": []}
+    vault, knowledge = [], []
+    if not owner and profile.get("ledger"):
+        for _, bucket, entry in work_items(sections(profile["ledger"]), center):
+            vault.append({**entry, "bucket": bucket})
     for uid, page in details.items():
         category = kind(page)
         if uid != owner and category in ("person", "owner"):
@@ -263,21 +255,40 @@ def build_workbench(entities, edges, profile):
         branches = {key: [] for key in BRANCHES.values()}
         for branch, bucket, entry in entries:
             if bucket:
-                ledger[bucket].append(entry)
+                vault.append({**entry, "bucket": bucket})
             branches[branch].append(entry)
         if category in ("project", "org", "customer"):
             group = "items" if category == "project" else "customers"
             projects[group].append(project(page, pages[uid]["status"], notes, branches, persons))
 
-    for entries in ledger.values():
-        entries.sort(key=lambda entry: entry["updated_at"], reverse=True)
-    ledger["updated_at"] = max(
-        (entries[0]["updated_at"] for entries in ledger.values() if entries), default=""
+    targets = {p["id"]: p for p in [*projects["items"], *projects["customers"]]}
+    for page in sorted(entities, key=lambda p: p["updated_date"], reverse=True):
+        if page["id"] in details or not (
+            page["type"] in ("knowledge", "meeting", "document")
+            or page["rel_path"].startswith("knowledge/")
+        ):
+            continue
+        for branch, bucket, entry in work_items(
+            sections(page["body"]), {**page, "summary": ""}, knowledge=True
+        ):
+            knowledge.append({**entry, "bucket": bucket})
+            for edge in links[page["id"]]:
+                if target := targets.get(edge["id"]):
+                    rows = target[branch]
+                    if len(rows) < 30 and not any(
+                        normalize_title(r["title"]) == normalize_title(entry["title"]) for r in rows
+                    ):
+                        rows.append(entry)
+    ledger, ledger_meta = merge_ledger(
+        vault, knowledge, recent, external["ledger"], config.ledger_max_items_per_bucket
     )
     nodes = [p for uid, p in persons.items() if uid != owner]
     other_ids = persons.keys() - {owner}
     return {
-        "habits": habits(profile, parts.get(owner, {})),
+        "habits": habits,
+        "owner_resolution": resolution,
+        "style_profile": style_profile,
+        "ledger_meta": ledger_meta,
         "people": {
             "owner": center,
             "nodes": nodes,
