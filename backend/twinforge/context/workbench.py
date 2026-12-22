@@ -111,10 +111,11 @@ def project(page, status, notes, branches, persons):
     }
 
 
-def merge_ledger(vault, knowledge, recent, external, limit):
+def merge_ledger(vault, knowledge, recent, external, limit: int | None):
     ledger = {}
     sources = []
     total = 0
+    bucket_totals = {}
     data = {
         "vault": [*vault, *knowledge],
         "recent_messages": recent,
@@ -163,6 +164,7 @@ def merge_ledger(vault, knowledge, recent, external, limit):
                         "clickable": False,
                     }
         total += len(unique)
+        bucket_totals[bucket] = len(unique)
         # Apply both caps after deduplication so repeated minutes cannot crowd out distinct tasks.
         ordered = sorted(unique.values(), key=lambda row: row["updated_at"], reverse=True)
         ledger[bucket] = []
@@ -170,19 +172,24 @@ def merge_ledger(vault, knowledge, recent, external, limit):
         for item in ordered:
             if item["id"] in document_ids:
                 document_count += 1
-                if document_count > 40:
+                if limit is not None and document_count > 40:
                     continue
             ledger[bucket].append(item)
-            if len(ledger[bucket]) == limit:
+            if len(ledger[bucket]) >= (limit or 1000):
                 break
     kept = sum(map(len, ledger.values()))
     ledger["updated_at"] = max(
         [rows[0]["updated_at"] for rows in ledger.values() if rows] + [external.updated_at]
     )
-    return ledger, {"sources": sources, "total_before_limit": total, "truncated": kept < total}
+    return ledger, {
+        "bucket_totals": bucket_totals,
+        "sources": sources,
+        "total_before_limit": total,
+        "truncated": kept < total,
+    }
 
 
-def build_workbench(entities, edges, profile, meta, config, external, recent):
+def build_workbench(entities, edges, profile, meta, config, external, recent, *, full_ledger=False):
     pages = {e["id"]: e for e in entities}
     people = [e for e in entities if kind(e) in ("person", "owner")]
     resolution = resolve_owner(people, meta, config.owner_entity_id)
@@ -280,7 +287,11 @@ def build_workbench(entities, edges, profile, meta, config, external, recent):
                     ):
                         rows.append(entry)
     ledger, ledger_meta = merge_ledger(
-        vault, knowledge, recent, external["ledger"], config.ledger_max_items_per_bucket
+        vault,
+        knowledge,
+        recent,
+        external["ledger"],
+        None if full_ledger else config.ledger_max_items_per_bucket,
     )
     nodes = [p for uid, p in persons.items() if uid != owner]
     other_ids = persons.keys() - {owner}

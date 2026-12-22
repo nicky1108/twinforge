@@ -29,6 +29,8 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
     for name in (
         "TWINFORGE_CODEX_MODELS_CACHE",
+        "TWINFORGE_CHATGPT_CODEX_PATH",
+        "TWINFORGE_OPENBOT_RUNTIMES_DIR",
         "TWINFORGE_MODEL_DISCOVERY_TIMEOUT",
         "TWINFORGE_CLI_MODEL_DISCOVERY_TIMEOUT",
         "TWINFORGE_ACP_MODEL_DISCOVERY_TIMEOUT",

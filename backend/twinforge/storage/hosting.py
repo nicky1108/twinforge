@@ -82,6 +82,8 @@ def _config_schema(version, table="agent_configs"):
             AND ma_remote_agent_id != '' AND ma_token_env_var != ''
         )
     )"""
+    if version >= 4:
+        protocols += ", 'app_server'"
     model_columns = ""
     if version >= 3:
         model_columns = "".join(
@@ -192,12 +194,12 @@ def _execute(db, schema):
             db.execute(statement)
 
 
-def _migrate_v2(db):
-    db.execute(_config_schema(2, "agent_configs_v2"))
+def _rebuild_configs(db, version):
+    db.execute(_config_schema(version, "agent_configs_new"))
     columns = ",".join(row[1] for row in db.execute("PRAGMA table_info(agent_configs)"))
-    db.execute(f"INSERT INTO agent_configs_v2 ({columns}) SELECT {columns} FROM agent_configs")
+    db.execute(f"INSERT INTO agent_configs_new ({columns}) SELECT {columns} FROM agent_configs")
     db.execute("DROP TABLE agent_configs")
-    db.execute("ALTER TABLE agent_configs_v2 RENAME TO agent_configs")
+    db.execute("ALTER TABLE agent_configs_new RENAME TO agent_configs")
     _execute(db, _META + _AUXILIARY)
 
 
@@ -211,10 +213,27 @@ def _migrate_v3(db):
     db.execute("UPDATE agent_configs SET reply_model=model WHERE reply_model='' AND model!=''")
 
 
+def _migrate_v4(db):
+    _rebuild_configs(db, 4)
+    existing = {row[1] for row in db.execute("PRAGMA table_info(agent_probe_snapshots)")}
+    for column, default in {
+        "probe_source": "none",
+        "auth_status": "unknown",
+        "auth_detail": "",
+        "checked_locations_json": "[]",
+        "app_server_command_json": "[]",
+    }.items():
+        if column not in existing:
+            db.execute(
+                f"ALTER TABLE agent_probe_snapshots ADD COLUMN {column} TEXT NOT NULL DEFAULT '{default}'"
+            )
+
+
 MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     1: lambda db: _execute(db, SCHEMA_V1),
-    2: _migrate_v2,
+    2: lambda db: _rebuild_configs(db, 2),
     3: _migrate_v3,
+    4: _migrate_v4,
 }
 
 
@@ -338,7 +357,8 @@ class HostingStore(Database):
                     (twin_id,agent_id,binary,display_name,installed,binary_path,version,
                     supported_protocols_json,supported_cli_modes_json,recommended_protocol,
                     recommended_cli_mode,acp_command_json,acp_info_json,supports_json,supports_sandbox,
-                    reason,probed_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    reason,probed_at_ms,probe_source,auth_status,auth_detail,checked_locations_json,
+                    app_server_command_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         self.twin_id,
                         item.id,
@@ -357,6 +377,11 @@ class HostingStore(Database):
                         item.supports_sandbox,
                         item.reason,
                         item.probed_at_ms,
+                        item.probe_source,
+                        item.auth_status,
+                        item.auth_detail,
+                        json.dumps(item.checked_locations),
+                        json.dumps(item.app_server_command),
                     ),
                 )
                 db.execute(

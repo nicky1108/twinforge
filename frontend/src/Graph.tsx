@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   CheckCircle2,
   ChevronRight,
@@ -25,6 +32,7 @@ import {
   Tag,
   useData,
 } from "./ui";
+import Pagination, { PageData } from "./Pagination";
 import { EntityDialog, ProjectDialog } from "./graph/Details";
 import VaultPanel from "./graph/VaultPanel";
 import EnterpriseGraphPanel from "./graph/EnterpriseGraphPanel";
@@ -294,15 +302,26 @@ export function HabitsPanel({
 }) {
   const [show, expand] = useState(false);
   const expression = habits.find((card) => card.key === "expression");
-  const labels = [...new Set(habits.filter((c) => !c.is_empty && c.source_label).map((c) => c.source_label))];
+  const labels = [
+    ...new Set(
+      habits
+        .filter((c) => !c.is_empty && c.source_label)
+        .map((c) => c.source_label),
+    ),
+  ];
   const warnings = style?.sources.filter((s) => s.warning) ?? [];
   return (
     <>
       <section className="graph-panel habit-panel" aria-label="我的工作习惯">
         <header>
-          <h2><Fingerprint />我的工作习惯</h2>
+          <h2>
+            <Fingerprint />
+            我的工作习惯
+          </h2>
           {warnings.length ? (
-            <Tag color="amber">{warnings.map((s) => s.label).join("、")}不可用</Tag>
+            <Tag color="amber">
+              {warnings.map((s) => s.label).join("、")}不可用
+            </Tag>
           ) : (
             <small className="habit-sources" title={labels.join(" / ")}>
               {labels.length ? "来自" + labels.join(" / ") : "未配置风格来源"}
@@ -318,7 +337,13 @@ export function HabitsPanel({
                 <small>
                   {!card.is_empty && card.source_label}
                   {card.key === "expression" && !card.is_empty && (
-                    <button className="link" onClick={() => expand(true)} aria-label="查看完整沟通风格">全文</button>
+                    <button
+                      className="link"
+                      onClick={() => expand(true)}
+                      aria-label="查看完整沟通风格"
+                    >
+                      全文
+                    </button>
                   )}
                 </small>
               </div>
@@ -327,7 +352,10 @@ export function HabitsPanel({
           ))}
         </div>
         {expression?.is_empty && (
-          <p className="graph-hint">尚未读取到沟通风格。可新建 <code>profile/style.md</code>，在中心人物页添加「沟通风格」章节，或在上方指定只读风格或习惯文件。</p>
+          <p className="graph-hint">
+            尚未读取到沟通风格。可新建 <code>profile/style.md</code>
+            ，在中心人物页添加「沟通风格」章节，或在上方指定只读风格或习惯文件。
+          </p>
         )}
       </section>
       {show && expression && (
@@ -336,9 +364,14 @@ export function HabitsPanel({
             <b>{expression.source_label || expression.title}</b>
             <p>{expression.full_text || expression.text}</p>
             {style?.summary && style.summary !== expression.full_text && (
-              <><b>代回使用的风格</b><p>{style.summary}</p></>
+              <>
+                <b>代回使用的风格</b>
+                <p>{style.summary}</p>
+              </>
             )}
-            <small>代回先采用图谱档案，再补充只读风格偏好、中心人物页、图谱风格页和习惯文件中的规则。只使用当前会话可见的内容，保密与事实边界始终优先。</small>
+            <small>
+              代回先采用图谱档案，再补充只读风格偏好、中心人物页、图谱风格页和习惯文件中的规则。只使用当前会话可见的内容，保密与事实边界始终优先。
+            </small>
           </div>
         </Modal>
       )}
@@ -361,81 +394,154 @@ export function LedgerPanel({
   open: (id: string) => void;
 }) {
   const [bucket, change] = useState<Bucket>("todo");
+  const [page, setPage] = useState(1);
+  const [result, setResult] = useState<PageData<Entry>>();
+  const [loading, setLoading] = useState(false);
+  const limit = Math.min(20, ledger[bucket].length || 20);
+  const total =
+    result?.total ??
+    Math.min(meta?.bucket_totals?.[bucket] ?? ledger[bucket].length, 1000);
+  const items = result?.items ?? ledger[bucket].slice(0, limit);
+  const requestId = useRef(0);
+  function reset(key: Bucket) {
+    requestId.current++;
+    change(key);
+    setPage(1);
+    setResult(undefined);
+    setLoading(false);
+  }
+  async function jump(next: number) {
+    if (next === 1) {
+      reset(bucket);
+      return;
+    }
+    const id = ++requestId.current;
+    setLoading(true);
+    try {
+      const data = await api<PageData<Entry>>(
+        `context/ledger?bucket=${bucket}&page=${next}&page_size=${limit}`,
+      );
+      if (requestId.current === id) {
+        setResult(data);
+        setPage(next);
+      }
+    } catch (e) {
+      notify(e);
+    } finally {
+      if (requestId.current === id) setLoading(false);
+    }
+  }
   const [detail, view] = useState<Entry>();
-  const empty = !ledger.todo.length && !ledger.watch.length && !ledger.done.length;
+  const empty =
+    !ledger.todo.length && !ledger.watch.length && !ledger.done.length;
   const Icon = tabs[bucket].icon;
   return (
     <>
-    <section className="graph-panel ledger" aria-label="我的工作台账">
-      <header>
-        <h2>
-          <NotebookText />
-          我的工作台账
-        </h2>
-        <small>
-          <Clock3 size={13} />
-          {ledger.updated_at ? "更新于 " + ledger.updated_at : "暂无更新"}
-        </small>
-      </header>
-      {meta && (
-        <div className="row wrap ledger-sources">
-          {meta.sources.map((s) => s.warning
-            ? <Tag key={s.source} color="amber">{s.label}不可用</Tag>
-            : s.count ? <Tag key={s.source}>{s.label} {s.count}</Tag> : null)}
-          {meta.truncated && <small>共 {meta.total_before_limit} 项，仅显示最近记录</small>}
-        </div>
-      )}
-      <div className="graph-tabs" aria-label="台账分类">
-        {(Object.keys(tabs) as Bucket[]).map((key) => (
-          <button
-            key={key}
-            aria-pressed={bucket === key}
-            onClick={() => change(key)}
-          >
-            {tabs[key].title}
-            <span>{ledger[key].length}</span>
-          </button>
-        ))}
-      </div>
-      <div className={"ledger-list " + bucket} key={bucket}>
-        {ledger[bucket].map((row) => (
-          <button
-            key={row.id}
-            onClick={() => row.entity_id && row.clickable !== false ? open(row.entity_id) : view(row)}
-            title={row.summary}
-          >
-            <Icon />
-            <span className="ledger-copy">
-              <span>
-                <b>{row.title}</b>
-                <em>{row.entity_name || row.source_label}</em>
-              </span>
-              <small>{row.summary}</small>
-            </span>
-            <time dateTime={row.updated_at}>
-              {row.updated_at.slice(5, 10).replace("-", "/")}
-            </time>
-            <ChevronRight />
-          </button>
-        ))}
-        {empty ? (
-          <p className="graph-hint">暂无工作事项。可在图谱页面使用 <code>- [ ]</code> 复选框或「待办」「风险」章节，也可在上方开启近期消息提炼或配置只读台账文件。</p>
-        ) : !ledger[bucket].length && <Empty>暂无{tabs[bucket].title}事项</Empty>}
-      </div>
-    </section>
-    {detail && (
-      <Modal title="事项详情" onClose={() => view(undefined)}>
-        <div className="form source-detail">
-          <b>{detail.title}</b>
-          <p>{detail.summary || "暂无摘要"}</p>
-          <div className="row wrap">
-            <Tag>{tabs[bucket].title}</Tag>
-            <Tag>{detail.source_label || detail.entity_name}</Tag>
-            <small>{detail.updated_at ? "更新于 " + detail.updated_at : "暂无更新日期"}</small>
+      <section className="graph-panel ledger" aria-label="我的工作台账">
+        <header>
+          <h2>
+            <NotebookText />
+            我的工作台账
+          </h2>
+          <small>
+            <Clock3 size={13} />
+            {ledger.updated_at ? "更新于 " + ledger.updated_at : "暂无更新"}
+          </small>
+        </header>
+        {meta && (
+          <div className="row wrap ledger-sources">
+            {meta.sources.map((s) =>
+              s.warning ? (
+                <Tag key={s.source} color="amber">
+                  {s.label}不可用
+                </Tag>
+              ) : s.count ? (
+                <Tag key={s.source}>
+                  {s.label} {s.count}
+                </Tag>
+              ) : null,
+            )}
+            {meta.truncated && (
+              <small>共 {meta.total_before_limit} 项，按分类分页查看</small>
+            )}
           </div>
+        )}
+        <div className="graph-tabs" aria-label="台账分类">
+          {(Object.keys(tabs) as Bucket[]).map((key) => (
+            <button
+              key={key}
+              aria-pressed={bucket === key}
+              onClick={() => reset(key)}
+            >
+              {tabs[key].title}
+              <span>{meta?.bucket_totals?.[key] ?? ledger[key].length}</span>
+            </button>
+          ))}
         </div>
-      </Modal>
-    )}
+        <div className={"ledger-list " + bucket} key={bucket + page}>
+          {items.map((row) => (
+            <button
+              key={row.id}
+              onClick={() =>
+                row.entity_id && row.clickable !== false
+                  ? open(row.entity_id)
+                  : view(row)
+              }
+              title={row.summary}
+            >
+              <Icon />
+              <span className="ledger-copy">
+                <span>
+                  <b>{row.title}</b>
+                  <em>{row.entity_name || row.source_label}</em>
+                </span>
+                <small>{row.summary}</small>
+              </span>
+              <time dateTime={row.updated_at}>
+                {row.updated_at.slice(5, 10).replace("-", "/")}
+              </time>
+              <ChevronRight />
+            </button>
+          ))}
+          {empty ? (
+            <p className="graph-hint">
+              暂无工作事项。可在图谱页面使用 <code>- [ ]</code>{" "}
+              复选框或「待办」「风险」章节，也可在上方开启近期消息提炼或配置只读台账文件。
+            </p>
+          ) : (
+            !ledger[bucket].length && (
+              <Empty>暂无{tabs[bucket].title}事项</Empty>
+            )
+          )}
+        </div>
+        {total > limit && (
+          <Pagination
+            total={total}
+            page={page}
+            pageSize={limit}
+            totalPages={Math.ceil(total / limit)}
+            loading={loading}
+            onPageChange={jump}
+          />
+        )}
+      </section>
+      {detail && (
+        <Modal title="事项详情" onClose={() => view(undefined)}>
+          <div className="form source-detail">
+            <b>{detail.title}</b>
+            <p>{detail.summary || "暂无摘要"}</p>
+            <div className="row wrap">
+              <Tag>{tabs[bucket].title}</Tag>
+              <Tag>{detail.source_label || detail.entity_name}</Tag>
+              <small>
+                {detail.updated_at
+                  ? "更新于 " + detail.updated_at
+                  : "暂无更新日期"}
+              </small>
+            </div>
+          </div>
+        </Modal>
+      )}
     </>
   );
 }
@@ -443,20 +549,25 @@ export function LedgerPanel({
 export function GraphHeading({
   mode,
   reload,
+  saved = false,
   children,
 }: {
+  saved?: boolean;
   mode: GraphMode;
   reload: () => void;
   children?: ReactNode;
 }) {
   const [saving, setSaving] = useState(false);
+  const [error, fail] = useState("");
   async function choose(next: GraphMode) {
+    fail("");
     if (next === mode) return;
     setSaving(true);
     try {
       await api("graph/config", "PUT", { graph_mode: next });
       reload();
     } catch (e) {
+      fail(e instanceof Error ? e.message : "保存失败");
       notify(e);
     } finally {
       setSaving(false);
@@ -467,8 +578,9 @@ export function GraphHeading({
       <div>
         <div className="row wrap">
           <h1>个人图谱</h1>
+          <span className="mode-prefix">图谱模式</span>
           <div
-            className="graph-tabs graph-modes"
+            className="graph-tabs graph-modes graph-mode-switch"
             role="group"
             aria-label="图谱模式"
           >
@@ -487,6 +599,21 @@ export function GraphHeading({
               千问办公 EC 模式
             </button>
           </div>
+          <span
+            className={
+              "mode-save-badge " + (error ? "failure" : saved ? "saved" : "")
+            }
+            role="status"
+            aria-live="polite"
+          >
+            {saving
+              ? "保存中…"
+              : error
+                ? "保存失败 · " + error
+                : saved
+                  ? "已保存"
+                  : "切换即保存"}
+          </span>
         </div>
         <p>
           {mode === "local"
@@ -501,24 +628,49 @@ export function GraphHeading({
 
 export default function Graph({ rev }: RevProps) {
   const [config, reloadConfig] = useData<GraphConfig>("graph/config", rev);
+  const [stamp, savedAt] = useState(0);
+  useEffect(() => {
+    if (!stamp) return;
+    const timer = window.setTimeout(() => savedAt(0), 2400);
+    return () => clearTimeout(timer);
+  }, [stamp]);
+  const modeSaved = () => {
+    savedAt(Date.now());
+    reloadConfig();
+  };
   if (!config) return <Loading />;
   if (config.graph_mode === "qwenwork_ec")
     return (
       <>
-        <GraphHeading mode="qwenwork_ec" reload={reloadConfig}>
+        <GraphHeading mode="qwenwork_ec" saved={!!stamp} reload={modeSaved}>
           <ECPortal />
         </GraphHeading>
         <EnterpriseGraphPanel rev={rev} />
       </>
     );
-  return <LocalGraph rev={rev} config={config} reloadConfig={reloadConfig} />;
+  return (
+    <LocalGraph
+      saved={!!stamp}
+      modeSaved={modeSaved}
+      rev={rev}
+      config={config}
+      reloadConfig={reloadConfig}
+    />
+  );
 }
 
 function LocalGraph({
+  saved,
+  modeSaved,
   rev,
   config,
   reloadConfig,
-}: RevProps & { config: GraphConfig; reloadConfig: () => void }) {
+}: RevProps & {
+  saved: boolean;
+  modeSaved: () => void;
+  config: GraphConfig;
+  reloadConfig: () => void;
+}) {
   const [board, reload] = useData<Workbench>("context/workbench", rev);
   const [health, refresh] = useData<Health>("health", rev);
   const [trail, navigate] = useState<string[]>([]);
@@ -567,7 +719,7 @@ function LocalGraph({
   };
   return (
     <>
-      <GraphHeading mode="local" reload={reloadConfig}>
+      <GraphHeading mode="local" saved={saved} reload={modeSaved}>
         <EntitySearch key={index} open={open} total={total} />
         <button className="primary rebuild" disabled={busy} onClick={rebuild}>
           <RefreshCw className={busy ? "spin" : ""} />

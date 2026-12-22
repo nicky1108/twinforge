@@ -6,6 +6,7 @@ import {
   type FormEvent,
 } from "react";
 import { RefreshCw } from "lucide-react";
+import { AgentIcon } from "./AgentIcon";
 import {
   AgentItem,
   Modal,
@@ -276,6 +277,7 @@ export function DualModelModal({
   return (
     <Modal
       title={"配置双模型 · " + agent.display_name}
+      icon={<AgentIcon agentId={agent.id} />}
       onClose={() => {
         if (!busy) onClose();
       }}
@@ -298,7 +300,7 @@ export function DualModelModal({
               {error}
             </div>
           )}
-          <div className="row wrap host-actions">
+          <div className="row wrap host-actions modal-sticky-actions">
             <button type="button" onClick={onClose}>
               取消
             </button>

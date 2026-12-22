@@ -6,6 +6,12 @@
 
 ---
 
+## v1.7 补充说明
+
+下文保留 v1.2 的协议和数据库设计供迁移对照。当前版本使用 `runtime.db` v4，保留双模型与独占绑定约束。升级时重建 `agent_configs` 以支持 `app_server`，在探测快照中记录来源、登录状态、脱敏提示、已检查位置和启动命令，并执行外键检查。
+
+Codex 优先使用可用的 App Server，保留 CLI 单次执行。验证链接只执行初始化握手。实际生成时启动独立的临时只读会话，拒绝反向工具请求，结束后回收进程组。已链接底座支持 `POST /api/agents/{id}/test`。[连接和测试步骤](../README.md#连接本机-codex)包括探测顺序和登录方式。
+
 ## 目录
 
 1. [架构总览与模块划分](#1-架构总览与模块划分)
@@ -411,7 +417,7 @@ CREATE INDEX IF NOT EXISTS idx_connector_bindings_twin_agent
      - 启动候选命令子进程（`stdin=PIPE, stdout=PIPE, stderr=PIPE, start_new_session=True`）。
      - 写入单行 NDJSON 并 `flush`：
        ```json
-       {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"twinforge","version":"0.1.0"}}}
+       {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"twinforge","version":"1.7.0"}}}
        ```
      - 异步逐行读取 `stdout`（单行上限 `1 MiB`，跳过最多 64 行非 JSON 启动横幅），匹配 `jsonrpc == "2.0"` 且 `id == 1`（或单响应帧含 `result`/`error`）：
        - 命中且存在 `result` 对象、无 `error` 字段、且包含 `protocolVersion` 或 `agentCapabilities` 或 `agentInfo`：判定 **ACP 可用**，将 `"acp"` 置于 `supported_protocols` 首位，并记录 `acp_command`、`acp_info`（`protocol_version`、`agent_info`、`agent_capabilities`、`auth_methods`、`latency_ms`）。

@@ -68,6 +68,10 @@ CREATE TABLE IF NOT EXISTS feedback (
  id INTEGER PRIMARY KEY, outbound_id INTEGER NOT NULL UNIQUE REFERENCES outbound(id),
  trace_id TEXT NOT NULL REFERENCES events(trace_id), rating TEXT, created_at_ms INTEGER
 );
+CREATE INDEX IF NOT EXISTS outbound_trace ON outbound(trace_id, id DESC);
+CREATE INDEX IF NOT EXISTS outbound_batch ON outbound(batch_id);
+CREATE INDEX IF NOT EXISTS feedback_trace ON feedback(trace_id, id DESC);
+CREATE INDEX IF NOT EXISTS decisions_batch ON decisions(batch_id, id ASC);
 CREATE TABLE IF NOT EXISTS outbound_fingerprints (
  id INTEGER PRIMARY KEY, idempotency_key TEXT UNIQUE NOT NULL, connector_id TEXT NOT NULL,
  conv_hash TEXT NOT NULL, remote_msg_hash TEXT, text_fp TEXT NOT NULL,
@@ -78,6 +82,36 @@ CREATE INDEX IF NOT EXISTS outbound_fp_conv
 CREATE INDEX IF NOT EXISTS outbound_fp_msg ON outbound_fingerprints(connector_id,remote_msg_hash);
 CREATE INDEX IF NOT EXISTS outbound_fp_expiry ON outbound_fingerprints(expires_at_ms);
 """
+
+
+AUDIT_TABLES = ("events", "decisions", "outbound", "feedback")
+_PAGE_QUERIES = {
+    "events": """SELECT e.*, d.outcome latest_outcome, d.stage latest_stage,
+        d.reason_code latest_reason_code, d.batch_id latest_batch_id
+        FROM events e LEFT JOIN decisions d ON d.id = (
+          SELECT id FROM decisions WHERE trace_id=e.trace_id ORDER BY id DESC LIMIT 1
+        ) ORDER BY e.id DESC""",
+    "decisions": """SELECT d.*, e.connector_id, e.conv_type, e.event_kind, e.media_meta_json
+        FROM decisions d LEFT JOIN events e USING(trace_id) ORDER BY d.id DESC""",
+    "outbound": """SELECT o.*, e.connector_id, e.conv_type, e.event_kind
+        FROM outbound o LEFT JOIN events e USING(trace_id) ORDER BY o.id DESC""",
+    "feedback": """SELECT f.*, e.connector_id, e.conv_type, o.agent_profile,
+        o.model_used, o.delivery_status, o.batch_id
+        FROM feedback f LEFT JOIN events e USING(trace_id)
+        LEFT JOIN outbound o ON o.id=f.outbound_id ORDER BY f.id DESC""",
+}
+
+
+def pagination_meta(total: int, *, page: int, page_size: int, offset: int) -> dict:
+    return {
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "limit": page_size,
+        "offset": offset,
+        "total_pages": (total + page_size - 1) // page_size,
+        "has_more": offset + page_size < total,
+    }
 
 
 class Audit(Database):
@@ -279,10 +313,79 @@ class Audit(Database):
         return self.rows("""SELECT
           (SELECT count(*) FROM events) events,
           (SELECT count(*) FROM decisions) decisions,
+          (SELECT count(*) FROM outbound) outbound,
           (SELECT count(*) FROM outbound WHERE delivery_status='SENT') sent,
           (SELECT count(*) FROM decisions WHERE outcome LIKE 'ABORTED%') aborted,
           (SELECT count(*) FROM decisions WHERE outcome='SKIPPED') skipped,
           (SELECT count(*) FROM feedback) feedback""")[0]
+
+    def query_page(self, table, *, limit, offset):
+        if table not in AUDIT_TABLES:
+            raise ValueError("未知审计表")
+        with self.connect() as db:
+            db.execute("BEGIN")
+            total = db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            rows = db.execute(_PAGE_QUERIES[table] + " LIMIT ? OFFSET ?", (limit, min(offset, total)))
+            return [dict(row) for row in rows], total
+
+    def trace(self, trace_id: str) -> dict | None:
+        # Keep one read snapshot across the event, its merged batch and the rating.
+        with self.connect() as db:
+            db.execute("BEGIN")
+
+            def rows(query, *params):
+                return [dict(row) for row in db.execute(query + " ORDER BY id", params)]
+
+            batches = [
+                row[0]
+                for row in db.execute(
+                    """
+                SELECT batch_id FROM decisions WHERE trace_id=? AND batch_id <> ''
+                UNION SELECT batch_id FROM outbound WHERE trace_id=? AND batch_id <> ''
+                ORDER BY batch_id""",
+                    (trace_id, trace_id),
+                )
+            ]
+            related = " WHERE trace_id=? OR batch_id IN (SELECT value FROM json_each(?))"
+            params = (trace_id, json.dumps(batches))
+            decisions = rows("SELECT * FROM decisions" + related, *params)
+            outbound = rows("SELECT * FROM outbound" + related, *params)
+            traces = json.dumps(sorted({trace_id, *(r["trace_id"] for r in decisions + outbound)}))
+            by_trace = " WHERE trace_id IN (SELECT value FROM json_each(?))"
+            events = rows("SELECT * FROM events" + by_trace, traces)
+            feedback = rows(
+                "SELECT * FROM feedback"
+                + by_trace
+                + " OR outbound_id IN (SELECT value FROM json_each(?))",
+                traces,
+                json.dumps([r["id"] for r in outbound]),
+            )
+
+        if not (events or decisions or outbound or feedback):
+            return None
+        event = next((r for r in events if r["trace_id"] == trace_id), None)
+        source = event or (events[0] if events else {})
+        ratable = next((r["id"] for r in reversed(outbound) if r["delivery_status"] == "SENT"), None)
+        return {
+            "trace_id": trace_id,
+            "batch_ids": batches,
+            "event": event,
+            "events": events,
+            "decisions": decisions,
+            "outbound": outbound,
+            "feedback": feedback,
+            "summary": {
+                **{key: source.get(key) for key in ("connector_id", "conv_type", "event_kind")},
+                "latest_status": (decisions and decisions[-1]["outcome"])
+                or (outbound and outbound[-1]["delivery_status"])
+                or source.get("event_kind"),
+                "ratable_outbound_id": ratable,
+                "can_rate": ratable is not None,
+                "current_rating": next(
+                    (f["rating"] for f in feedback if f["outbound_id"] == ratable), None
+                ),
+            },
+        }
 
     def recent(self, limit=100):
         return {

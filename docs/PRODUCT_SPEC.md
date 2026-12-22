@@ -715,7 +715,7 @@ context:
 knowledge_sources:
   - id: "local-notes"
     type: "local_fs"
-    path: "/Users/owner/Documents/WorkDocs"
+    path: "~/Documents/WorkDocs"
     include: ["**/*.md", "**/*.pdf", "**/*.docx"]
     disclosure_scope: "workspace_internal"
   - id: "dingtalk-product-kb"

@@ -1,13 +1,19 @@
 import asyncio
+import json
 import os
+import platform
 import re
-import shutil
+import sys
+from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, Field
 
 from twinforge.config import MA_TOKEN_ENV, AgentLifecycleStatus, CLIMode, ProtocolType
+from twinforge.privacy import redact
 from twinforge.storage import now_ms
 
 from .acp import drain, probe_acp_initialize, sanitize, spawn, stop_process
@@ -71,7 +77,11 @@ def environment(folder, passthrough=()):
 def executable(path):
     if path:
         candidate = Path(path).expanduser().absolute()
-        if candidate.is_file() and os.access(candidate, os.X_OK):
+        if (
+            candidate.is_file()
+            and os.access(candidate, os.X_OK)
+            and redact(str(candidate)) == str(candidate)
+        ):
             return str(candidate)
 
 
@@ -102,11 +112,125 @@ async def inspect_command(argv, cwd, env, timeout=4.0, factory=None, *, stdout_o
         await stop_process(proc)
 
 
+ProbeSource = Literal[
+    "configured", "path", "openbot_runtime", "chatgpt_app", "common_dir", "builtin", "cloud", "none"
+]
+AgentAuthStatus = Literal["uninstalled", "broken", "unauthenticated", "available", "unknown"]
+
+
+@dataclass(frozen=True)
+class CandidateBinary:
+    path: str
+    probe_source: ProbeSource
+
+
+def parse_semver(version):
+    match = re.fullmatch(
+        r"v?(\d{1,9})\.(\d{1,9})(?:\.(\d{1,9}))?(?:-([\w.-]+))?(?:\+[\w.-]+)?", version
+    )
+    if not match:
+        return ()
+    major, minor, patch, preview = match.groups()
+    # Prefer a stable release to any preview. Compare numeric prerelease parts numerically.
+    parts = tuple(
+        (0, int(v)) if v.isascii() and v.isdigit() else (1, v) for v in (preview or "").split(".")
+    )
+    return (not preview, int(major), int(minor), int(patch or 0), parts)
+
+
+def _openbot_binaries(home):
+    override = os.getenv("TWINFORGE_OPENBOT_RUNTIMES_DIR")
+    if override:
+        root = Path(override).expanduser()
+        bases = [root / "codex" if (root / "codex").is_dir() else root]
+    else:
+        xdg = Path(os.getenv("XDG_DATA_HOME") or home / ".local/share")
+        bases = [
+            root / "OpenBot/provider-runtimes/codex"
+            for root in (home / "Library/Application Support", xdg)
+        ]
+        if sys.platform != "darwin":
+            bases.reverse()
+    arch = platform.machine().lower()
+    arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64"}.get(arch, arch)
+    current = f"{sys.platform}-{arch}"
+    for base in bases:
+        for target in sorted(base.glob("*/"), key=lambda p: (p.name != current, p.name)):
+            for version in sorted(target.glob("*/"), key=lambda p: parse_semver(p.name), reverse=True):
+                if not parse_semver(version.name):
+                    continue
+                with suppress(OSError, ValueError, TypeError, AttributeError, RuntimeError):
+                    if not version.resolve().is_relative_to(base.resolve()):
+                        continue
+                    manifest = version / "codex-package.json"
+                    entry = "bin/codex"
+                    if manifest.exists():
+                        if manifest.is_symlink() or manifest.stat().st_size > 262144:
+                            continue
+                        entry = json.loads(manifest.read_text()).get("entrypoint", entry)
+                    binary = version / entry
+                    if binary.resolve().is_relative_to(version.resolve()):
+                        yield binary
+
+
+def discover_candidates(name: str, binary: str, configured_path: str | None = None):
+    from twinforge.connectors.cli_manager import SYSTEM_CLI_BIN_DIRS, candidate_bin_dirs, real_user_home
+
+    home = real_user_home()
+    paths = [Path(p) for p in os.getenv("PATH", "").split(os.pathsep) if p]
+    system = (
+        bool({Path("/bin"), Path("/usr/bin")}.intersection(paths))
+        and os.getenv("TWINFORGE_AGENT_DISABLE_SYSTEM_DIRS") != "1"
+    )
+    candidates, checked, seen = [], [], set()
+
+    def add(path, source):
+        with suppress(OSError, ValueError, RuntimeError):
+            exe = executable(path)
+            if (
+                exe
+                and (resolved := Path(exe).resolve()) not in seen
+                and redact(str(resolved)) == str(resolved)
+            ):
+                seen.add(resolved)
+                candidates.append(CandidateBinary(exe, source))
+
+    if configured_path:
+        checked.append("手动路径")
+        add(configured_path, "configured")
+    checked.append("PATH")
+    for folder in paths:
+        if system or folder not in SYSTEM_CLI_BIN_DIRS:
+            add(folder / binary, "path")
+    if name == "codex":
+        checked.append("OpenBot 运行时")
+        for path in _openbot_binaries(home):
+            add(path, "openbot_runtime")
+        checked.append("ChatGPT.app")
+        if override := os.getenv("TWINFORGE_CHATGPT_CODEX_PATH"):
+            add(override, "chatgpt_app")
+        else:
+            relative = "Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+            if system:
+                add(Path("/") / relative, "chatgpt_app")
+            add(home / relative, "chatgpt_app")
+    checked.append("常见目录")
+    for folder in [*candidate_bin_dirs(home), home / ".bun/bin"]:
+        if system or folder not in SYSTEM_CLI_BIN_DIRS:
+            add(folder / binary, "common_dir")
+    return candidates, checked
+
+
 class Capability(BaseModel):
     id: str
     binary: str
     display_name: str = ""
     path: str | None = None
+    probe_source: ProbeSource = "none"
+    auth_status: AgentAuthStatus = "unknown"
+    auth_detail: str = ""
+    checked_locations: list[str] = []
+    app_server_command: list[str] = []
     installed: bool = False
     available: bool = False
     linked: bool = False
@@ -134,7 +258,7 @@ class Capability(BaseModel):
         self.recommended_cli_mode = next(iter(self.supported_cli_modes), None)
         if self.recommended_protocol == "mock":
             self.protocol = "in_process"
-        elif self.recommended_protocol in ("acp", "ma_openapi"):
+        elif self.recommended_protocol in ("acp", "app_server", "ma_openapi"):
             self.protocol = self.recommended_protocol
         else:
             self.protocol = self.recommended_cli_mode or "oneshot_exec"
@@ -160,6 +284,7 @@ class CapabilityProbe:
             return Capability(
                 id=name,
                 binary="云端 OpenAPI",
+                probe_source="cloud",
                 display_name=NAMES[name],
                 installed=True,
                 supports_json=True,
@@ -170,6 +295,7 @@ class CapabilityProbe:
             binary=BINARIES.get(name, "内置"),
             display_name=NAMES[name],
             path=path,
+            probe_source="builtin" if name == "mock" else "none",
             installed=bool(path) or name == "mock",
             template="command" in template,
             env_passthrough_defaults=template.get("env_passthrough_defaults", []),
@@ -177,30 +303,43 @@ class CapabilityProbe:
 
     async def inspect(self, item, cwd, env):
         exe = item.path
-        version, help_result = await asyncio.gather(
-            *(
-                inspect_command([exe, flag], cwd, env, factory=self.factory)
-                for flag in ("--version", "--help")
-            )
-        )
+        version = await inspect_command([exe, "--version"], cwd, env, factory=self.factory)
         match = re.search(r"\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?", version[1])
         item.version = match.group() if match else ""
-        help_text = help_result[1]
-        if not version[0] and not match:
+        if (
+            not version[0]
+            or not match
+            or re.search(
+                "Missing optional dependency|Cannot find module|ERR_MODULE_NOT_FOUND",
+                version[1],
+                re.IGNORECASE,
+            )
+        ):
             item.reason = "版本探测失败"
-        else:
-            item.supports_json = "json" in help_text.lower()
-            item.supports_sandbox = "--sandbox" in help_text or "--tools" in help_text
-            if (
-                "stream_json_daemon" in TEMPLATES[item.id]["cli_modes"]
-                and "stream-json" in help_text
-                and "--input-format" in help_text
-                and (item.id != "claude-code" or "--output-format" in help_text)
+            return False, "", version[2]
+        ok, help_text, stderr = await inspect_command([exe, "--help"], cwd, env, factory=self.factory)
+        item.supports_json = "json" in help_text.lower()
+        item.supports_sandbox = "--sandbox" in help_text or "--tools" in help_text
+        if (
+            "stream_json_daemon" in TEMPLATES[item.id]["cli_modes"]
+            and "stream-json" in help_text
+            and "--input-format" in help_text
+            and (item.id != "claude-code" or "--output-format" in help_text)
+        ):
+            item.supported_cli_modes.append("stream_json_daemon")
+        item.supported_cli_modes.append("oneshot_exec")
+        item.supported_protocols.append("cli")
+        if item.id == "codex" and re.search(r"(?m)^\s*app-server(?:\s|$)", help_text):
+            server_ok, options, _ = await inspect_command(
+                [exe, "app-server", "--help"], cwd, env, 3, self.factory
+            )
+            if server_ok and not re.search(
+                "unknown (?:command|subcommand)|unrecognized subcommand", options, re.IGNORECASE
             ):
-                item.supported_cli_modes.append("stream_json_daemon")
-            item.supported_cli_modes.append("oneshot_exec")
-            item.supported_protocols.append("cli")
-        return version[0] and help_result[0], help_text, version[2] or help_result[2]
+                item.supported_protocols.insert(0, "app_server")
+                item.app_server_command = [exe, *TEMPLATES["codex"]["app_server_command"]]
+                item.supports_sandbox = True
+        return ok, help_text, version[2] or stderr
 
     async def discover_acp(self, item, help_text, cwd, env):
         sub, flag = TEMPLATES[item.id]["acp_candidates"]
@@ -218,16 +357,42 @@ class CapabilityProbe:
         elif re.search(r"(?:^|\s)--acp(?:\s|,|=|$)", help_text):
             item.acp_command = [item.path, *flag]
 
-    async def probe(self, name, binary, path=None):
-        item = self.item(name, executable(path) or executable(shutil.which(binary)))
-        if not item.path:
-            item.reason = "未安装"
-            return item
-        try:
-            directory = self.folder / name / "probe"
-            env = environment(directory)
-            _, help_text, _ = await self.inspect(item, directory, env)
-            if not item.reason:
+    async def login_status(self, item, cwd, passthrough=()):
+        if item.id != "codex":
+            return
+        ok, text, _ = await inspect_command(
+            [item.path, *TEMPLATES["codex"]["login_status_command"]],
+            cwd,
+            discovery_environment(passthrough),
+            factory=self.factory,
+        )
+        if re.search(
+            r"\b(?:not\s+logged\s+in|logged\s+out|unauthenticated|login\s+required|no\s+credentials)\b|未登录",
+            text,
+            re.IGNORECASE,
+        ):
+            item.auth_status = "unauthenticated"
+            item.auth_detail = "未登录，请在终端执行 codex login"
+        elif ok and re.search(
+            r"\b(?:logged\s+in|authenticated|signed\s+in)\b|已登录", text, re.IGNORECASE
+        ):
+            item.auth_status = "available"
+            # Never retain a partial key or an account identifier printed by the CLI.
+            item.auth_detail = "Logged in using ChatGPT" if "chatgpt" in text.lower() else "已登录"
+
+    async def probe(self, name, binary, path=None, passthrough=()):
+        candidates, checked = discover_candidates(name, binary, path)
+        directory = self.folder / name / "probe"
+        for candidate in candidates:
+            item = self.item(name, candidate.path)
+            item.probe_source = candidate.probe_source
+            item.checked_locations = checked
+            try:
+                env = environment(directory)
+                _, help_text, _ = await self.inspect(item, directory, env)
+                if item.reason:
+                    continue
+                await self.login_status(item, directory, passthrough)
                 await self.discover_acp(item, help_text, directory, env)
                 if item.acp_command:
                     handshake = await probe_acp_initialize(
@@ -235,15 +400,31 @@ class CapabilityProbe:
                     )
                     item.acp_info = handshake.info()
                     if handshake.ok:
-                        item.supported_protocols.insert(0, "acp")
-        except (TimeoutError, OSError):
-            item.reason = "探测超时或执行失败"
+                        item.supported_protocols.insert(0 if not item.app_server_command else 2, "acp")
+                return item.recommend()
+            except (TimeoutError, OSError):
+                continue
+        item = self.item(name)
+        item.checked_locations = checked
+        item.auth_status = "broken" if candidates else "uninstalled"
+        item.reason = "未安装"
+        if candidates:
+            item.auth_detail = "检测到损坏的可执行文件（可能缺少平台依赖）"
+            item.reason = f"检测到损坏的 {item.display_name} 安装，请修复或指定可用路径"
         return item.recommend()
 
     async def run(self):
         configs = self.store.configs() if self.store else {}
         items = await asyncio.gather(
-            *(self.probe(k, v, configs.get(k, {}).get("binary_path")) for k, v in BINARIES.items())
+            *(
+                self.probe(
+                    k,
+                    v,
+                    configs.get(k, {}).get("binary_path"),
+                    configs.get(k, {}).get("env_passthrough", ()),
+                )
+                for k, v in BINARIES.items()
+            )
         )
         mock = self.item("mock")
         mock.version = "1.0"

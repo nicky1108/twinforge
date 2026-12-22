@@ -7,13 +7,24 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import (
+    Depends,
+    FastAPI,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    WebSocket,
+    WebSocketDisconnect,
+)
+from fastapi import Path as PathParam
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field, ValidationError, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from twinforge import __version__
 from twinforge.config import (
     AgentLinkInput,
     AgentModelsUpdateInput,
@@ -40,7 +51,30 @@ from twinforge.knowledge.ec_oauth import CALLBACK, redirect_origin
 from twinforge.knowledge.ec_secrets import ECTestInput, EnterpriseContextUpdate, public_config
 from twinforge.registry import Entry, ProjectionCompiler, Scope
 from twinforge.runtime import Runtime
-from twinforge.storage import HostingError, now_ms
+from twinforge.storage import AUDIT_TABLES, HostingError, now_ms, pagination_meta
+
+
+def resolve_pagination(
+    page: int | None = Query(None, ge=1),
+    page_size: int | None = Query(None, ge=1, le=200),
+    limit: int | None = Query(None, ge=1, le=500),
+    offset: int | None = Query(None, ge=0),
+):
+    if page is not None and offset is not None:
+        raise HTTPException(422, "不能同时指定 page 与 offset")
+    if page_size and limit and page_size != limit:
+        raise HTTPException(422, "page_size 与 limit 不能冲突")
+    size = page_size or limit or (20 if page else 100)
+    start = offset if offset is not None else ((page or 1) - 1) * size
+    return {"page": start // size + 1, "page_size": size, "offset": start}
+
+
+Paging = Annotated[dict, Depends(resolve_pagination)]
+
+
+def audit_page(audit, table, paging):
+    items, total = audit.query_page(table, limit=paging["page_size"], offset=paging["offset"])
+    return items, pagination_meta(total, **paging)
 
 
 class WorkspaceInput(Config):
@@ -224,7 +258,9 @@ def create_app(home: Path | None = None):
         finally:
             await asyncio.gather(*(r.stop() for r in runtimes.values()))
 
-    app = FastAPI(title="TwinForge", version="0.1.0", lifespan=lifespan, docs_url=None, redoc_url=None)
+    app = FastAPI(
+        title="TwinForge", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None
+    )
     app.state.runtimes = runtimes
     app.add_middleware(
         TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver", "[::1]"]
@@ -345,12 +381,35 @@ def create_app(home: Path | None = None):
         return r.health()
 
     @app.get("/api/audit")
-    async def audit(r: Local, limit: int = Query(100, ge=1, le=500)):
-        return r.audit.recent(limit)
+    def audit(
+        r: Local,
+        paging: Paging,
+        tab: Literal["events", "decisions", "outbound", "feedback"] | None = None,
+    ):
+        if tab:
+            items, meta = audit_page(r.audit, tab, paging)
+            return {"tab": tab, "items": items, tab: items, **meta}
+        result, pagination = {}, {}
+        for table in AUDIT_TABLES:
+            result[table], pagination[table] = audit_page(r.audit, table, paging)
+        return {**result, "pagination": pagination, **pagination["events"]}
 
     @app.get("/api/events")
-    async def events(r: Local, limit: int = Query(100, ge=1, le=500)):
-        return r.audit.recent(limit)["events"]
+    def events(r: Local, paging: Paging, request: Request, response: Response, envelope: bool = False):
+        items, meta = audit_page(r.audit, "events", paging)
+        if envelope or {"offset", "page", "page_size"}.intersection(request.query_params):
+            return {"items": items, **meta}
+        for key in ("total", "page", "page_size", "total_pages", "has_more"):
+            header = "Total-Count" if key == "total" else key.replace("_", "-").title()
+            response.headers[f"X-{header}"] = str(meta[key]).lower()
+        return items
+
+    @app.get("/api/traces/{trace_id}")
+    def trace(r: Local, trace_id: str = PathParam(pattern=r"^[a-zA-Z0-9_-]{1,128}$")):
+        detail = r.audit.trace(trace_id)
+        if not detail:
+            raise HostingError(404, "TRACE_NOT_FOUND", "未找到该追踪记录", trace_id=trace_id)
+        return {"twin_id": r.ws.workspace_id, **detail}
 
     @app.post("/api/feedback")
     async def feedback(r: Local, body: Rating):
@@ -487,11 +546,14 @@ def create_app(home: Path | None = None):
                 r.simulator.release_media([e])
 
     @app.get("/api/simulator/history")
-    async def history(r: Local, conversation_id: str = "demo-dm"):
+    async def history(
+        r: Local,
+        conversation_id: str = "demo-dm",
+        limit: int | None = Query(None, ge=1, le=500),
+        before_seq: int | None = Query(None, ge=1),
+    ):
         return {
-            "items": [
-                item for item in r.simulator.history if item["conversation_id"] == conversation_id
-            ],
+            **r.simulator.history_page(conversation_id, limit, before_seq),
             "pending": r.scheduler.state(conversation_id),
             "now_ms": now_ms(),
         }
@@ -528,6 +590,10 @@ def create_app(home: Path | None = None):
     @app.patch("/api/agents/{agent_id}/models")
     async def update_models(agent_id: str, body: AgentModelsUpdateInput, r: Local):
         return await r.hosting.update_models(agent_id, **body.model_dump(exclude_unset=True))
+
+    @app.post("/api/agents/{agent_id}/test")
+    async def smoke_test(r: Local, agent_id: str):
+        return await r.hosting.smoke_test(agent_id)
 
     @app.post("/api/agents/{agent_id}/verify")
     async def verify(agent_id: str, body: AgentLinkInput, r: Local):
@@ -632,6 +698,15 @@ def create_app(home: Path | None = None):
     @app.get("/api/context/workbench")
     def workbench(r: Local):
         return r.workbench()
+
+    @app.get("/api/context/ledger")
+    def ledger(
+        r: Local,
+        bucket: Literal["todo", "watch", "done"],
+        page: int = Query(1, ge=1),
+        page_size: int = Query(20, ge=1, le=200),
+    ):
+        return r.graph.ledger_page(bucket, page=page, page_size=page_size, audit=r.audit)
 
     @app.post("/api/context/rebuild")
     async def rebuild(r: Local):

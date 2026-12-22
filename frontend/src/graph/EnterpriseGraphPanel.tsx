@@ -31,10 +31,20 @@ const sources = {
   none: "未获取目录",
 };
 
+function needsAuth(status: EnterpriseContextStatus) {
+  return (
+    status.oauth?.state === "unauthorized" || status.oauth?.state === "expired"
+  );
+}
+
 function Connection(props: React.ComponentProps<typeof ECHealth>) {
   const { status, dirty } = props;
   return (
-    <section className="card kb-card ec-status">
+    <section
+      className={
+        "card kb-card ec-status" + (needsAuth(status) ? " needs-auth" : "")
+      }
+    >
       <header>
         <h2>
           <ShieldCheck />
@@ -336,7 +346,7 @@ export function ECEditor({ config, status, refresh, reloadConfig }: Props) {
             <Cable />
             EC 连接器
           </h2>
-          <div role="tablist" className="graph-tabs" aria-label="添加连接器">
+          <div role="tablist" className="view-tabs" aria-label="添加连接器">
             <button
               role="tab"
               aria-selected={tab === "form"}
@@ -359,6 +369,7 @@ export function ECEditor({ config, status, refresh, reloadConfig }: Props) {
         <div role="tabpanel" className="form">
           {tab === "json" ? (
             <ECJsonForm
+              secondary={needsAuth(status)}
               onDraftChange={setJsonDirty}
               fill={(fields, note) => {
                 change(fields);
@@ -381,7 +392,10 @@ export function ECEditor({ config, status, refresh, reloadConfig }: Props) {
                   <Plug />
                   连接器检测
                 </button>
-                <button className="primary" onClick={() => connect()}>
+                <button
+                  className={needsAuth(status) ? undefined : "primary"}
+                  onClick={() => connect()}
+                >
                   保存/连接
                 </button>
               </div>

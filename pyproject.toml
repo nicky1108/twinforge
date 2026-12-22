@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "twinforge"
-version = "0.1.0"
+version = "1.7.0"
 description = "Local-first IM reply daemon and personal context console"
 readme = "README.md"
 requires-python = ">=3.12"

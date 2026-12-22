@@ -130,7 +130,7 @@ function SpaceEditor({
             </label>
           ))}
         </div>
-        <div className="row wrap kb-between">
+        <div className="row wrap kb-between modal-sticky-actions">
           <label className="kb-check">
             <input
               type="checkbox"
@@ -259,7 +259,7 @@ function LiveSearch({ spaces }: { spaces: LiveKnowledgeSpace[] }) {
             onChange={setZone}
           />
         </label>
-        <button disabled={busy || !spaces.length} className="primary">
+        <button disabled={busy || !spaces.length}>
           <Search />
           {busy ? "检索中…" : "试搜"}
         </button>

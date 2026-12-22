@@ -20,7 +20,7 @@ python3 -m venv .venv
 | --- | --- |
 | `twinforge serve --host 127.0.0.1 --port 18787` | 在其他本地端口运行，同一数据目录只允许一个守护进程 |
 | `twinforge status` | 读取运行中服务的健康信息，停机时显示离线数据库摘要 |
-| `twinforge probe` | 探测 8 类本地 Agent 的 ACP / CLI 能力，列出内置 Mock 与千问办公 MA。探测 MA 时仅检查凭据是否已配置 |
+| `twinforge probe` | 探测 8 类本地 Agent 的 App Server / ACP / CLI 能力，列出内置 Mock 与千问办公 MA。探测 MA 时仅检查凭据是否已配置 |
 | `twinforge index` | 从 Markdown 重建图谱，并增量同步已挂载的本地源 |
 
 表中命令假设已 `source .venv/bin/activate`。后三个命令支持 `--workspace <id>`。
@@ -28,8 +28,8 @@ python3 -m venv .venv
 ### 试一次代回
 
 1. 在「运行总览」点击「发送测试消息」。默认等待 5 秒，观察「实时事件」「决策记录」「外发记录」。点开已代回的记录可提交反馈。
-2. 在「IM 连接器」切到「群聊 @」，将静默窗口设为 2～10 秒。连续点两条预设问题，观察合并条数和倒计时重置。等到期后只生成一条带 `[AI分身代回]` 的回复。
-3. 再发一条，在到期前点击「真人手回」或「本人已读」，对应批次立即取消。「撤回」只移除目标消息。单聊和群聊各有独立历史，进程内最多保留 300 项模拟记录。
+2. 从总览点「打开模拟器」，切到「群聊 @」，将静默窗口设为 2～10 秒。连续点两条预设问题，观察合并条数和倒计时重置。等到期后只生成一条带 `[AI分身代回]` 的回复。
+3. 再发一条，在到期前点击「真人手回」或「本人已读」，对应批次立即取消。「撤回」只移除目标消息。单聊和群聊各有独立历史，进程内最多保留 500 项模拟记录。聊天区首批显示 40 条，向上滚动可加载更早的消息。
 4. 在「个人图谱」搜索“小林”，查看协作关系的证据。打开“星桥计划”，点「查看原文与上下文」和「试算上下文组装」查看各层内容与 Token 估算。可在「知识源」挂载 `examples/sample-graph` 的绝对路径，切到外部会话验证披露范围。在「MCP 与技能」新增声明、启停并切换投影目标。
 
 ### 调整代回标签
@@ -46,7 +46,7 @@ python3 -m venv .venv
 backend/twinforge/
   cli.py  config.py  runtime.py     启动、配置及工作区生命周期
   connectors/  silence.py          平台协议、过滤、批次、三段复检与投递
-  agents/                          探针、ACP / CLI 进程、MA 客户端和托管器
+  agents/                          探针、App Server / ACP / CLI 进程、MA 客户端和托管器
   context/  knowledge/             Markdown 图谱和本地文档检索
   registry/                        MCP、Skill 注册及配置投影
   storage/  api/                   SQLite WAL、审计、REST 与 WebSocket
@@ -103,9 +103,9 @@ $TWINFORGE_HOME/
 
 新工作区没有实时空间，企业上下文默认停用。两项配置分别保存在工作区的 `live_knowledge_spaces` 和 `enterprise_context` 字段。只在部署环境填写空间、账号和服务信息，凭据由本机工具管理。
 
-1. 在「钉钉知识库」添加已授权的空间 ID 或 HTTPS 地址。**新空间默认允许对外引用**，内部资料请在保存前收紧披露级别。账号依次采用试搜请求、空间、工作区配置的 Profile，均留空时使用 dws 当前账号。
+1. 在「实时知识库」添加已授权的空间 ID 或 HTTPS 地址。**新空间默认允许对外引用**，内部资料请在保存前收紧披露级别。账号依次采用试搜请求、空间、工作区配置的 Profile，均留空时使用 dws 当前账号。
 2. 用「询时试搜」核对改写词、命中文档和链接。勾选「验证业务触发判定」可复现代回的触发条件。静默期并行检索本地和实时资料，最多合并 10 条、读取 4 篇文字文档。实时摘要只供本次请求使用，TwinForge 不将它写入本地索引或审计。
-3. 在「Enterprise Context」配置主服务和白黑名单。代回优先依据本地图谱处理人物关系，优先用实时文档回答业务问题。仅在需要补充企业知识时使用 EC。敏感人事问题不触发实时检索或 EC 授权，分身婉拒代答。
+3. 在「企业上下文」查看授权状态、快速编辑代回策略。点「前往个人图谱配置完整 EC 连接器」进入图谱页，选择「千问办公 EC 模式」配置主服务和白黑名单。代回优先依据本地图谱处理人物关系，优先用实时文档回答业务问题。仅在需要补充企业知识时使用 EC。敏感人事问题不触发实时检索或 EC 授权，分身婉拒代答。
 4. TwinForge 直接检索企业上下文，逐次校验服务、工具和调用上限。底座只接收本轮脱敏摘录。兼容字段 `pass_server_in_acp_session` 不再控制会话，EC 地址和凭据不会下发给底座。
 5. 「刷新状态」显示本工作区的授权状态、北京时间过期时间、授权域名和权限范围。设置连接和启用代回相互独立。
 
@@ -213,8 +213,14 @@ orchestration:
   - 支持图片的 ACP 底座会收到图片内容。agy 和 Codex CLI 通过本轮工作目录的临时副本读图。Mock 仅演示数量和类型。图片可能随底座请求发送给模型提供方，请只使用获准处理的图片。临时文件用后即删，审计只保存图片元信息。
   - PNG、JPEG、GIF、WebP 的校验使用标准库。已安装 Pillow 时可处理 BMP 和缩放大图。HEIC 在 macOS 上尝试用系统自带的 sips 转为 JPEG。可给 `media.image_to_text` 配置受信任的本地摘要程序绝对路径，在底座无法原生看图时补充文字摘要。
 - **语音**。给 `media.voice_to_text` 配置受信任本机转写程序的绝对路径。转写、摘要程序接收一个已暂存的文件路径，向标准输出写 UTF-8 文字，默认超时 20 秒。语音未配置转写时保守跳过。
-- **本地 Agent**。在「Agent 底座」选择 ACP 或 CLI。常规能力探针使用隔离的 `HOME`，依据版本、帮助输出与 ACP `initialize` 握手识别能力。CLI 的常驻模式需要支持双向 `stream-json`。托管进程默认在工作区的独立目录运行，复用运行 TwinForge 的系统账号的登录配置。额外环境变量按 Agent 配置的白名单透传。仅配置受信任的可执行文件与工作目录。
+- **本地 Agent**。在「Agent 底座」选择 App Server、ACP 或 CLI。常规能力探针使用隔离的 `HOME`，依据版本、帮助输出与 ACP `initialize` 握手识别能力。CLI 的常驻模式需要支持双向 `stream-json`。托管进程默认在工作区的独立目录运行，复用运行 TwinForge 的系统账号的登录配置。额外环境变量按 Agent 配置的白名单透传。仅配置受信任的可执行文件与工作目录。
 - **模板与扩展**。`opencode/hermes/dsh/codebuddy/qoder` 使用[声明式模板](backend/twinforge/agents/templates.yaml)，需针对本机版本验证参数与权限。注册表支持全局和工作区声明，同名工作区声明优先。`env_refs` 格式如 `{"API_KEY":"${MY_API_KEY}"}`。控制台生成配置与技能文件预览，保留凭据引用，不执行 MCP 服务、不修改宿主 CLI 全局配置。钉钉文档支持按需检索，其余在线适配器为预留接口。
+
+### 连接本机 Codex
+
+1. 用运行 TwinForge 的系统账号执行 `codex login`，在「Agent 底座」点击「重新探测」。控制台按手动路径、PATH、OpenBot 运行时、ChatGPT.app、常见安装目录的顺序检查，跳过版本检查失败的安装。可通过 `TWINFORGE_OPENBOT_RUNTIMES_DIR` 或 `TWINFORGE_CHATGPT_CODEX_PATH` 指定搜索位置。登录状态来自 `codex login status`。
+2. 点「配置链接」。支持 App Server 时优先使用此协议，留空路径可在重新探测时跟随运行时升级。每轮生成独立启动临时只读会话，禁用全局 MCP、命令执行和联网工具。旧版仍可选择 CLI 单次模式运行 `codex exec`。
+3. 「测试连接」验证协议握手。「冒烟测试」会用固定测试内容调用模型，可能产生模型费用，可在启动前使用。测试不切换运行实例、不发送 IM 消息，也不写入外发记录。
 
 ### 托管与连接器归属
 
@@ -279,6 +285,12 @@ curl -fsS "$base/api/audit"
 
 | 接口 | 用途 |
 | --- | --- |
+| `GET /api/events` | 仅传 `limit` 或不传参时返回数组及分页响应头。传 `page`、`page_size`、`offset` 或 `envelope=true` 时返回含 `items` 的分页对象 |
+| `GET /api/audit` | 按 `tab=events`、`decisions`、`outbound` 或 `feedback` 分页。省略 `tab` 同时返回四张表及各自的分页信息。支持 `page` 和 `page_size`，也可用 `limit` 和 `offset` |
+| `GET /api/traces/{trace_id}` | 查看完整的事件、决策、同批次外发、反馈及可评价状态 |
+| `GET /api/simulator/history` | 可使用 `conversation_id`、`limit` 和上一批的 `next_before_seq` 作为 `before_seq` 向前翻页 |
+| `GET /api/context/ledger` | 用 `bucket=todo`、`watch` 或 `done` 选择分类，按 `page` 和 `page_size` 分页 |
+| `POST /api/agents/{id}/test` | 对已链接底座执行一次只读冒烟测试，返回模型、耗时和脱敏结果 |
 | `GET/PUT /api/orchestration/reply-badge` | 查看标签与预览，或同时提交 `reply_badge_enabled` 和 `reply_badge_text`。保存后广播 `reply_badge_updated` |
 | `GET /api/context/workbench` | 返回习惯、协作、项目、台账，以及 `owner_resolution`、`style_profile` 和 `ledger_meta` |
 | `GET /api/agents`、`GET /api/agents/{id}`、`POST /api/agents/probe` | 查询全部或单个底座、重新探测。最近调用见 `GET /api/health` 中的 `active_agent.last_models_used` |

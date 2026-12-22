@@ -13,11 +13,16 @@ import { Empty } from "../ui";
 
 type SelectEntity = { open: (id: string) => void };
 const roles = {
-  superior: { label: "上级", color: "#E8B84A" },
-  subordinate: { label: "下级", color: "#8B6CF7" },
-  customer: { label: "客户", color: "#4C8DFF" },
-  peer: { label: "协同方 / 同事", color: "#2FBE8F" },
+  superior: { label: "上级", color: "var(--status-orange-fg)" },
+  subordinate: { label: "下级", color: "var(--status-purple-fg)" },
+  customer: { label: "客户", color: "var(--status-blue-fg)" },
+  peer: { label: "协同方 / 同事", color: "var(--status-green-fg)" },
 };
+export function roleColor(person: Pick<Person, "role_group" | "color">) {
+  return person.role_group === "owner"
+    ? person.color
+    : roles[person.role_group].color;
+}
 const origin = { x: 0, y: 0 };
 export const short = (s: string, n: number) =>
   s.length <= n ? s : s.slice(0, n - 1) + "…";
@@ -118,7 +123,7 @@ function PeopleGraph({
             key={person.id}
             x2={x}
             y2={y}
-            stroke={person.color}
+            stroke={roleColor(person)}
             strokeWidth={active === person.id ? 2.6 : 1.45}
             opacity={!active ? 0.48 : active === person.id ? 1 : 0.17}
           />
@@ -134,10 +139,15 @@ function PeopleGraph({
         >
           <circle
             r={22}
-            fill={person.color}
+            fill={roleColor(person)}
             fillOpacity={active === person.id ? 0.3 : 0.12}
           />
-          <circle r={18.5} fill={person.color} stroke="white" strokeWidth={2} />
+          <circle
+            r={18.5}
+            fill={roleColor(person)}
+            stroke="white"
+            strokeWidth={2}
+          />
           <text y={5.5} fontSize={16} fill="white">
             {person.initial}
           </text>
@@ -225,15 +235,15 @@ function ProjectCard({
 }: { page: Project; at: Point } & SelectEntity) {
   const customer = page.kind === "customer";
   const Icon = customer ? Building2 : Folder;
-  const tone = customer ? "#3777e8" : "#6259e9";
+  const tone = customer ? "var(--status-blue-fg)" : "var(--primary)";
   const badge = Math.min(page.status.length, 4) * 11 + 12;
   const [surface, ink] = customer
-    ? ["#deebff", tone]
+    ? ["var(--status-blue-bg)", tone]
     : /设计|计划|准备/.test(page.status)
-      ? ["#f1edff", "#7956cb"]
+      ? ["var(--status-purple-bg)", "var(--status-purple-fg)"]
       : /验证|试运行|暂停/.test(page.status)
-        ? ["#fff3df", "#ad6615"]
-        : ["#e5f7f1", "#198268"];
+        ? ["var(--status-orange-bg)", "var(--status-orange-fg)"]
+        : ["var(--status-green-bg)", "var(--status-green-fg)"];
   return (
     <MapNode
       at={at}
@@ -254,7 +264,7 @@ function ProjectCard({
         width={136}
         height={58}
         rx={10}
-        stroke={customer ? "#4C8DFF" : "#dce2ed"}
+        stroke={customer ? "var(--status-blue-fg)" : "#dce2ed"}
         fill={customer ? "#f3f7ff" : "white"}
         strokeWidth={1.25}
       />
@@ -276,11 +286,11 @@ function ProjectCard({
         {short(page.name, 7)}
       </text>
       <rect x={-56} y={2} width={badge} height={18} rx={5} fill={surface} />
-      <text x={-56 + badge / 2} y={15} fontSize={10.8} fill={ink}>
+      <text x={-56 + badge / 2} y={15} fontSize={12} fill={ink}>
         {short(page.status, 4)}
       </text>
       <UsersRound size={12.5} x={9} y={4.5} stroke="#8794a9" />
-      <text textAnchor="end" x={54} y={15} fontSize={11.5} fill="#68758d">
+      <text textAnchor="end" x={54} y={15} fontSize={12} fill="var(--gray)">
         {page.participants.length} 人
       </text>
     </MapNode>

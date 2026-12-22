@@ -191,7 +191,53 @@ export function ECHealth({
   );
 }
 
+export function EnterpriseContextSummary({
+  status,
+  refresh,
+  dirty,
+}: HealthProps) {
+  return (
+    <section className="card kb-card ec-summary">
+      <header>
+        <div className="row wrap">
+          <h2>
+            <ShieldCheck />
+            企业上下文
+          </h2>
+          <Tag color={status.enabled ? "green" : ""}>
+            {status.enabled ? "已启用" : "已停用"}
+          </Tag>
+          <ConnectionBadge status={status} />
+        </div>
+        <ECPortal />
+      </header>
+      <div className="form">
+        <div>
+          <a className="link" href="#context">
+            前往个人图谱配置完整 EC 连接器 →
+          </a>
+          <small>
+            如处于本地模式，请在个人图谱顶部选择「千问办公 EC 模式」。
+          </small>
+        </div>
+        <ECHealth
+          status={status}
+          refresh={refresh}
+          dirty={dirty}
+          onAuthorized={() =>
+            api("knowledge/enterprise-context/test", "POST", {})
+              .then(refresh)
+              .catch(notify)
+          }
+        />
+      </div>
+    </section>
+  );
+}
+
 export default function EnterpriseContextCard({
+  policyOnly = false,
+  onDirty,
   config,
   status,
   refresh,
@@ -200,6 +246,8 @@ export default function EnterpriseContextCard({
   config: EnterpriseContextConfig;
   status: EnterpriseContextStatus;
   refresh: () => void;
+  policyOnly?: boolean;
+  onDirty?: (dirty: boolean) => void;
   onSave: () => void;
 }) {
   const [busy, setBusy] = useState(false);
@@ -240,6 +288,7 @@ export default function EnterpriseContextCard({
     try {
       await api("knowledge/enterprise-context", "PUT", values);
       setDirty(false);
+      onDirty?.(false);
       notify("企业上下文配置已保存");
       onSave();
       refresh();
@@ -251,39 +300,46 @@ export default function EnterpriseContextCard({
   }
   return (
     <section className="card kb-card">
-      <header>
-        <div className="row wrap">
-          <h2>
-            <ShieldCheck />
-            Enterprise Context · EC MCP
-          </h2>
-          <Tag color={color}>{label}</Tag>
-        </div>
-        <ECPortal />
-      </header>
-      <div className="form ec-grid">
-        <div className="stack">
+      {!policyOnly && (
+        <header>
           <div className="row wrap">
-            <b>{status.oauth ? "OAuth 2.0 授权" : "API-Key 连接"}</b>
-            <ConnectionBadge status={status} />
+            <h2>
+              <ShieldCheck />
+              Enterprise Context · EC MCP
+            </h2>
+            <Tag color={color}>{label}</Tag>
           </div>
-          <ECHealth
-            status={status}
-            refresh={refresh}
-            dirty={dirty}
-            busy={busy}
-            onAuthorized={() =>
-              api("knowledge/enterprise-context/test", "POST", {})
-                .then(refresh)
-                .catch(notify)
-            }
-          />
-        </div>
+          <ECPortal />
+        </header>
+      )}
+      <div className={policyOnly ? "form" : "form ec-grid"}>
+        {!policyOnly && (
+          <div className="stack">
+            <div className="row wrap">
+              <b>{status.oauth ? "OAuth 2.0 授权" : "API-Key 连接"}</b>
+              <ConnectionBadge status={status} />
+            </div>
+            <ECHealth
+              status={status}
+              refresh={refresh}
+              dirty={dirty}
+              busy={busy}
+              onAuthorized={() =>
+                api("knowledge/enterprise-context/test", "POST", {})
+                  .then(refresh)
+                  .catch(notify)
+              }
+            />
+          </div>
+        )}
         <form
           key={JSON.stringify(config)}
           className="stack ec-form"
           onSubmit={submit}
-          onChange={() => setDirty(true)}
+          onChange={() => {
+            setDirty(true);
+            onDirty?.(true);
+          }}
         >
           <div>
             <label className="kb-check">
@@ -385,7 +441,10 @@ export default function EnterpriseContextCard({
               placeholder="补充查询要求，请勿填写凭据"
             />
           </label>
-          <button className="primary" disabled={busy}>
+          <button
+            className={policyOnly ? undefined : "primary"}
+            disabled={busy}
+          >
             {busy ? "保存中…" : "保存配置"}
           </button>
         </form>

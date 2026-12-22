@@ -1,8 +1,6 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
-  ArrowRight,
   Bot,
-  Cable,
   ChevronRight,
   Clock3,
   Copy,
@@ -14,14 +12,12 @@ import {
   Radio,
   Send,
   Server,
-  ShieldCheck,
   ThumbsDown,
   ThumbsUp,
   Timer,
   UserRoundCheck,
 } from "lucide-react";
 import {
-  ProtocolTag,
   RunningAgent,
   protocolLabel,
   api,
@@ -41,7 +37,13 @@ import {
 
 import { MediaSummary } from "./ImageAttachments";
 
+import Pagination, { PageData } from "./Pagination";
 type Row = {
+  latest_outcome: string;
+  latest_reason_code: string;
+  model_used: string;
+  latency_ms: number;
+  reply_preview: string;
   media_meta_json?: string | null;
   id: number;
   trace_id: string;
@@ -56,12 +58,6 @@ type Row = {
   delivery_status: string;
   agent_profile: string;
   rating: string;
-};
-type Audit = {
-  events: Row[];
-  decisions: Row[];
-  outbound: Row[];
-  feedback: Row[];
 };
 const statuses: Record<string, string> = {
   QUEUED: "静默中",
@@ -128,198 +124,435 @@ const stages: Record<string, string> = {
   pre_send: "发送终检",
   generate: "生成回复",
 };
-function AuditLog({ data, refresh }: { data: Audit; refresh: () => void }) {
-  const tabs = {
-    events: "实时事件",
-    decisions: "决策记录",
-    outbound: "外发记录",
-    feedback: "反馈",
+const tabs = {
+  events: "实时事件",
+  decisions: "决策记录",
+  outbound: "外发记录",
+  feedback: "反馈",
+};
+type Tab = keyof typeof tabs;
+type AuditPage = PageData<Row> & { tab: Tab };
+type TraceDetail = Record<Tab, Row[]> & {
+  event?: Row;
+  summary: {
+    connector_id: string;
+    conv_type: string;
+    latest_status: string;
+    ratable_outbound_id: number | null;
+    can_rate: boolean;
+    current_rating: string | null;
   };
-  const [tab, set] = useState<keyof Audit>("events");
-  const [row, view] = useState<Row>();
-  const rows = data[tab];
-  const send = async () => {
+};
+
+function Status({ value }: { value: string }) {
+  const color = /SENT|thumbs_up/.test(value)
+    ? "green"
+    : /FAIL|UNKNOWN/.test(value)
+      ? "red"
+      : /ABORT|SKIP|needs_improvement/.test(value)
+        ? "orange"
+        : "purple";
+  return <Tag color={color}>{statuses[value] || value || "已接收"}</Tag>;
+}
+
+function conversation(type: string) {
+  return type === "group" ? "群聊" : type === "dm" ? "单聊" : "—";
+}
+
+export function TraceModal({
+  traceId,
+  onClose,
+  onRated,
+}: {
+  traceId: string;
+  onClose: () => void;
+  onRated: () => void;
+}) {
+  const [trace, setTrace] = useState<TraceDetail>();
+  const [error, setError] = useState("");
+  const [tick, retry] = useState(0);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let live = true;
+    setError("");
+    setTrace(undefined);
+    api<TraceDetail>("traces/" + encodeURIComponent(traceId))
+      .then((data) => {
+        if (live) setTrace(data);
+      })
+      .catch((e) => {
+        if (live) setError(e.message);
+      });
+    return () => {
+      live = false;
+    };
+  }, [traceId, tick]);
+  async function rate(rating: string) {
+    if (!trace || busy) return;
+    setBusy(true);
+    try {
+      const saved = await api<Row>("feedback", "POST", {
+        outbound_id: trace.summary.ratable_outbound_id,
+        rating,
+      });
+      const feedback = [
+        ...trace.feedback.filter((row) => row.id !== saved.id),
+        saved,
+      ].sort((a, b) => a.id - b.id);
+      setTrace({
+        ...trace,
+        feedback,
+        summary: { ...trace.summary, current_rating: saved.rating },
+      });
+      notify("已记录反馈");
+      onRated();
+    } catch (e) {
+      notify(e);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Modal title="事件追踪" onClose={onClose}>
+      {error ? (
+        <div className="form">
+          <div className="host-note failure" role="alert">
+            {error}
+          </div>
+          <button onClick={() => retry((t) => t + 1)}>重试</button>
+        </div>
+      ) : !trace ? (
+        <Loading />
+      ) : (
+        <div className="form trace-detail">
+          <button
+            className="copy"
+            onClick={() =>
+              navigator.clipboard
+                .writeText(traceId)
+                .then(() => notify("已复制追踪 ID"))
+                .catch(notify)
+            }
+          >
+            <Copy size={15} />
+            {traceId}
+          </button>
+          <div className="row wrap">
+            <Tag>{names[trace.summary.connector_id] || "—"}</Tag>
+            <Tag>{conversation(trace.summary.conv_type)}</Tag>
+            <Status value={trace.summary.latest_status} />
+          </div>
+          {trace.events.map((e) => (
+            <MediaSummary key={e.id} json={e.media_meta_json} />
+          ))}
+          {trace.decisions.map((d) => (
+            <div className="row wrap" key={d.id}>
+              <Clock3 size={16} />
+              <time>{clock(d.created_at_ms)}</time>
+              <b>{stages[d.stage] || d.stage}</b>
+              <Status value={d.outcome} />
+              <span>{reasons[d.reason_code] || d.reason_code}</span>
+            </div>
+          ))}
+          {trace.outbound.map((o) => (
+            <div className="host-note" key={o.id}>
+              <div className="row wrap">
+                <b>{names[o.agent_profile] || o.agent_profile}</b>
+                {o.model_used}
+                <Status value={o.delivery_status} />
+              </div>
+              <small>
+                {o.latency_ms} ms · {o.reply_preview}
+              </small>
+            </div>
+          ))}
+          {trace.summary.can_rate && (
+            <div className="row wrap">
+              回复反馈
+              <button
+                aria-disabled={busy}
+                aria-pressed={trace.summary.current_rating === "thumbs_up"}
+                onClick={() => rate("thumbs_up")}
+              >
+                <ThumbsUp size={14} />
+                有帮助
+              </button>
+              <button
+                aria-disabled={busy}
+                aria-pressed={
+                  trace.summary.current_rating === "needs_improvement"
+                }
+                onClick={() => rate("needs_improvement")}
+              >
+                <ThumbsDown size={14} />
+                需改进
+              </button>
+            </div>
+          )}
+          <details>
+            <summary>查看脱敏原始记录</summary>
+            <pre>{JSON.stringify(trace, null, 2)}</pre>
+          </details>
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+function imageBadge(json?: string | null) {
+  if (!json) return null;
+  try {
+    const { items } = JSON.parse(json);
+    if (Array.isArray(items) && items.length)
+      return (
+        <Tag
+          color={
+            items.some((i) =>
+              ["failed", "unsupported", "skipped_limit"].includes(i.status),
+            )
+              ? "orange"
+              : "blue"
+          }
+        >
+          图片 ×{items.length}
+        </Tag>
+      );
+  } catch {
+    /* Older events may lack structured attachment metadata. */
+  }
+  return null;
+}
+
+export function AuditRows({
+  rows,
+  tab,
+  view,
+}: {
+  rows: Row[];
+  tab: Tab;
+  view: (traceId: string) => void;
+}) {
+  const items = rows.map((r) => {
+    const status =
+      r.latest_outcome ||
+      r.outcome ||
+      r.rating ||
+      r.delivery_status ||
+      "SIGNAL";
+    const reason = r.latest_reason_code || r.reason_code;
+    const label =
+      tab === "events"
+        ? statuses[r.event_kind] || r.event_kind
+        : tab === "decisions"
+          ? reasons[reason] || reason
+          : names[r.agent_profile] || r.agent_profile || "回复反馈";
+    return {
+      r,
+      status,
+      label,
+      reason: reasons[reason] || reason,
+      source: names[r.connector_id] || r.connector_id || "—",
+      type: conversation(r.conv_type),
+      badge: imageBadge(r.media_meta_json),
+    };
+  });
+  return (
+    <>
+      <div className="audit-table-wrap">
+        <table>
+          <thead>
+            <tr>
+              {["时间", "连接器", "会话", "事件与决策", "结果", ""].map((t) => (
+                <th key={t}>{t}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {items.map(({ r, status, label, source, type, badge }) => (
+              <tr
+                key={r.id}
+                tabIndex={0}
+                onClick={(e) => {
+                  e.currentTarget.focus({ preventScroll: true });
+                  view(r.trace_id);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    view(r.trace_id);
+                  }
+                }}
+              >
+                <td>
+                  <time>{clock(r.created_at_ms)}</time>
+                </td>
+                <td>{source}</td>
+                <td>{type}</td>
+                <td>
+                  <span className="audit-title">
+                    <span title={label}>{label}</span>
+                    {badge}
+                  </span>
+                </td>
+                <td>
+                  <Status value={status} />
+                </td>
+                <td>
+                  <button
+                    tabIndex={-1}
+                    aria-label="查看追踪"
+                    className="ghost icon"
+                  >
+                    <ChevronRight size={15} />
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <ul className="audit-cards">
+        {items.map(({ r, status, label, reason, source, type, badge }) => (
+          <li key={r.id}>
+            <button
+              type="button"
+              className="audit-card-row"
+              onClick={() => view(r.trace_id)}
+            >
+              <span className="audit-card-top">
+                <span className="audit-title">
+                  <span>{label}</span>
+                  {badge}
+                </span>
+                <Status value={status} />
+                <ChevronRight size={15} />
+              </span>
+              <span className="audit-card-meta">
+                <time>{clock(r.created_at_ms)}</time> · {source} · {type}
+                {/FAIL|SKIP|ABORT/.test(status) && <span>{reason}</span>}
+              </span>
+            </button>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+function AuditLog({ rev, counts }: { rev: number; counts: Health["counts"] }) {
+  const [tab, setTab] = useState<Tab>("events");
+  const [page, changePage] = useState(1);
+  const [pageSize, resize] = useState(() => {
+    const n =
+      typeof sessionStorage === "undefined"
+        ? 20
+        : Number(sessionStorage.getItem("tf.audit.pageSize"));
+    return [20, 50, 100].includes(n) ? n : 20;
+  });
+  const [trace, view] = useState("");
+  const panel = useRef<HTMLElement>(null);
+  const [result, reload, error] = useData<AuditPage>(
+    `audit?tab=${tab}&page=${page}&page_size=${pageSize}`,
+    page === 1 ? rev : 0,
+  );
+  const data =
+    result?.tab === tab && result.page === page && result.page_size === pageSize
+      ? result
+      : undefined;
+  const delta = page > 1 && data ? (counts[tab] || 0) - data.total : 0;
+  function jump(next: number) {
+    changePage(next);
+    if ((panel.current?.getBoundingClientRect().top || 0) < 0)
+      panel.current?.scrollIntoView({ block: "start" });
+  }
+  async function send() {
     try {
       const result = await api<{ message?: string }>(
         "simulator/inbound",
         "POST",
-        {
-          text: "星桥计划的原型评审有哪些结论？",
-        },
+        { text: "星桥计划的原型评审有哪些结论？" },
       );
       notify(result.message ? new Error(result.message) : "已发送到本地模拟器");
-      refresh();
-    } catch (e) {
-      notify(e);
-    }
-  };
-  const batch =
-    row?.batch_id ||
-    data.decisions.find((decision) => decision.trace_id === row?.trace_id)
-      ?.batch_id;
-  const linked = data.outbound.find(
-    (item) =>
-      (item.trace_id === row?.trace_id || (batch && item.batch_id === batch)) &&
-      item.delivery_status === "SENT",
-  );
-  async function rate(rating: string) {
-    try {
-      await api("feedback", "POST", { outbound_id: linked?.id, rating });
-      notify("已记录反馈");
-      refresh();
-      view(undefined);
+      if (page === 1) reload();
     } catch (e) {
       notify(e);
     }
   }
   return (
-    <section className="card audit">
+    <section className="card audit" ref={panel}>
       <header className="tabbar">
-        {Object.entries(tabs).map(([k, label]) => (
+        {(Object.keys(tabs) as Tab[]).map((k) => (
           <button
             key={k}
             className={tab === k ? "selected" : ""}
-            onClick={() => set(k as keyof Audit)}
+            aria-pressed={tab === k}
+            onClick={() => {
+              setTab(k);
+              changePage(1);
+            }}
           >
-            {label}
+            {tabs[k]}
           </button>
         ))}
-        <button className="link" onClick={send}>
-          <Send size={14} />
-          发送测试消息
+        <button
+          className="link"
+          onClick={send}
+          aria-label="发送测试消息"
+          title="发送测试消息"
+        >
+          <Send size={16} />
+          <span>发送测试消息</span>
         </button>
       </header>
-      {!rows.length ? (
+      {delta > 0 && (
+        <div className="new-records" role="status">
+          有 {delta} 条新记录
+          <button className="link" onClick={() => jump(1)}>
+            回到第 1 页
+          </button>
+        </div>
+      )}
+      {!data && error ? (
+        <Empty>
+          <span role="alert">{error}</span>
+          <button onClick={reload}>重试</button>
+        </Empty>
+      ) : !data ? (
+        <Loading />
+      ) : !data.items.length ? (
         <Empty>
           <span className="radar">
             <Radio />
           </span>
           <b>{tab === "events" ? "正在等待新事件" : "暂无" + tabs[tab]}</b>
-          <span>
-            {tab === "events"
-              ? "发送一条测试消息，查看完整代回过程"
-              : "收到相关记录后会在此显示"}
-          </span>
+          {tab === "events"
+            ? "发送一条测试消息，查看完整代回过程"
+            : "收到相关记录后会在此显示"}
         </Empty>
       ) : (
-        <div className="scroll">
-          <table>
-            <thead>
-              <tr>
-                {[
-                  "时间",
-                  "连接器",
-                  "会话",
-                  "事件与决策",
-                  "状态",
-                  "追踪 ID",
-                  "",
-                ].map((t) => (
-                  <th key={t}>{t}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((r) => {
-                const ev = data.events.find((e) => e.trace_id === r.trace_id);
-                const dec =
-                  tab === "events"
-                    ? data.decisions.find((d) => d.trace_id === r.trace_id)
-                    : r;
-                const status =
-                  dec?.outcome || r.delivery_status || r.rating || "RECEIVED";
-                return (
-                  <tr key={r.id} onClick={() => view(r)}>
-                    <td>{clock(r.created_at_ms)}</td>
-                    <td>{names[ev?.connector_id || ""] || "—"}</td>
-                    <td>
-                      {ev ? (ev.conv_type === "group" ? "群聊" : "单聊") : "—"}
-                    </td>
-                    <td>
-                      {tab === "events"
-                        ? statuses[r.event_kind]
-                        : tab === "decisions"
-                          ? reasons[r.reason_code] || r.reason_code
-                          : names[r.agent_profile] || "回复反馈"}
-                      {tab === "events" && <MediaSummary json={r.media_meta_json} />}
-                    </td>
-                    <td>
-                      <Tag
-                        color={
-                          status === "SENT"
-                            ? "green"
-                            : /FAIL|UNKNOWN/.test(status)
-                              ? "red"
-                              : /ABORT|SKIP/.test(status)
-                                ? "orange"
-                                : "purple"
-                        }
-                      >
-                        {statuses[status] || "已接收"}
-                      </Tag>
-                    </td>
-                    <td>
-                      <code>{r.trace_id.slice(0, 10)}</code>
-                    </td>
-                    <td>
-                      <button aria-label="查看追踪" className="ghost icon">
-                        <ChevronRight size={15} />
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+        <AuditRows rows={data.items} tab={tab} view={view} />
       )}
-      {row && (
-        <Modal title="事件追踪" onClose={() => view(undefined)}>
-          <div className="form">
-            <button
-              className="copy"
-              onClick={() =>
-                navigator.clipboard
-                  .writeText(row.trace_id)
-                  .then(() => notify("已复制追踪 ID"))
-                  .catch(notify)
-              }
-            >
-              <Copy size={15} />
-              {row.trace_id}
-            </button>
-            <MediaSummary json={data.events.find((e) => e.trace_id === row.trace_id)?.media_meta_json} />
-            {data.decisions
-              .filter(
-                (d) =>
-                  d.trace_id === row.trace_id ||
-                  (batch && d.batch_id === batch),
-              )
-              .reverse()
-              .map((d) => (
-                <div key={d.id} className="row wrap">
-                  <Clock3 size={16} />
-                  {clock(d.created_at_ms)}
-                  <b>{stages[d.stage]}</b>
-                  <Tag>{reasons[d.reason_code] || d.reason_code}</Tag>
-                </div>
-              ))}
-            {linked && (
-              <div className="row">
-                回复反馈
-                <button onClick={() => rate("thumbs_up")}>
-                  <ThumbsUp size={14} />
-                  有帮助
-                </button>
-                <button onClick={() => rate("needs_improvement")}>
-                  <ThumbsDown size={14} />
-                  需改进
-                </button>
-              </div>
-            )}
-            <pre>{JSON.stringify(row, null, 2)}</pre>
-          </div>
-        </Modal>
+      {data && (
+        <Pagination
+          total={data.total}
+          page={page}
+          pageSize={pageSize}
+          totalPages={data.total_pages}
+          onPageChange={jump}
+          onPageSizeChange={(size) => {
+            resize(size);
+            sessionStorage.setItem("tf.audit.pageSize", String(size));
+          }}
+        />
+      )}
+      {trace && (
+        <TraceModal
+          traceId={trace}
+          onClose={() => view("")}
+          onRated={() => {
+            if (page === 1) reload();
+          }}
+        />
       )}
     </section>
   );
@@ -335,91 +568,111 @@ function Pipeline({ health }: { health: Health }) {
   const generation = a
     ? a.display_name + " · " + protocolLabel(a.protocol, a.cli_mode)
     : "未启动 Agent";
+  const [expanded, setExpanded] = useState<boolean>();
+  const open = expanded ?? health.counts.events === 0;
   return (
-    <section className="card pipeline">
+    <section className="card pipeline pipeline-collapse">
       <header>
         <h2>自动代回流程</h2>
-        <a className="link" href="#connectors">
-          前往模拟器
-          <ArrowRight size={15} />
-        </a>
+        <small>
+          {health.pending ? health.pending + " 个会话等待中" : "空闲"} ·
+          当前底座 {a?.display_name || "未启动"}
+        </small>
+        <button
+          className="link"
+          aria-expanded={open}
+          onClick={() => setExpanded(!open)}
+        >
+          {open ? "收起流程图" : "展开流程图"}
+        </button>
       </header>
-      <div className="flow">
-        {steps.map(([Icon, title, desc, color], i) => (
-          <div
-            className={
-              "node " + color + (i === 1 && health.pending ? " working" : "")
-            }
-            key={title}
-          >
-            <div className="block">
-              <div />
-              <div />
-              <div />
-              <Icon size={33} strokeWidth={1.8} />
+      {open && (
+        <div className="flow">
+          {steps.map(([Icon, title, desc, color], i) => (
+            <div
+              className={
+                "node " + color + (i === 1 && health.pending ? " working" : "")
+              }
+              key={title}
+            >
+              <div className="block">
+                <div />
+                <div />
+                <div />
+                <Icon size={33} strokeWidth={1.8} />
+              </div>
+              {i !== 3 && (
+                <span className="circuit">
+                  <ChevronRight size={15} />
+                </span>
+              )}
+              <b>{title}</b>
+              <small title={i === 2 ? generation : undefined}>
+                {i === 1 && health.pending
+                  ? health.pending + " 个会话等待中"
+                  : i === 2
+                    ? generation
+                    : desc}
+              </small>
             </div>
-            {i !== 3 && (
-              <span className="circuit">
-                <ChevronRight size={15} />
-              </span>
-            )}
-            <b>{title}</b>
-            <small title={i === 2 ? generation : undefined}>
-              {i === 1 && health.pending
-                ? health.pending + " 个会话等待中"
-                : i === 2
-                  ? generation
-                  : desc}
-            </small>
-          </div>
-        ))}
-      </div>
+          ))}
+        </div>
+      )}
     </section>
   );
 }
 
 export default function Dashboard({ rev }: RevProps) {
   const [health] = useData<Health>("health", rev);
-  const [audit, reload] = useData<Audit>("audit", rev);
   const [connectors] = useData<Connector[]>("connectors", rev);
-  if (!health || !audit || !connectors) return <Loading />;
+  if (!health || !connectors) return <Loading />;
+  return <Overview health={health} connectors={connectors} rev={rev} />;
+}
+
+export function Overview({
+  health,
+  connectors,
+  rev,
+}: {
+  health: Health;
+  connectors: Connector[];
+  rev: number;
+}) {
   const stats = [
-    [Inbox, "接收事件", health.counts.events, "blue"],
-    [Timer, "静默等待", health.pending, "purple"],
-    [CornerUpRight, "自动代回", health.counts.sent, "green"],
-    [UserRoundCheck, "介入取消", health.counts.aborted, "orange"],
+    [Inbox, "累计接收", health.counts.events, "blue", "全部已记录事件"],
+    [Timer, "当前等待", health.pending, "purple", "实时等待会话数"],
+    [CornerUpRight, "累计代回", health.counts.sent, "green", "已成功发出回复"],
+    [
+      UserRoundCheck,
+      "累计取消",
+      health.counts.aborted,
+      "orange",
+      "含介入与撤回",
+    ],
   ] as const;
   const active = health.active_agent;
-  const services = [
-    [Server, "守护进程", "运行中", ""],
-    [
-      Cable,
-      "IM 连接器",
-      connectors.filter((c) => c.available).length +
-        " / " +
-        connectors.length +
-        " 已就绪",
-      "connectors",
-    ],
-    [Bot, "Agent 底座", active?.display_name || "未启动", "agents"],
-    [Network, "图谱索引", health.graph.entities + " 个实体", "context"],
-  ] as const;
+  const routes = health.managed_connectors;
+  const summary =
+    routes.filter((c) => c.routable).length + "/" + routes.length + " 可路由";
   return (
     <>
       <Heading
         title="运行总览"
         subtitle="实时查看消息流转、代回决策与服务状态。"
       >
-        <a className="button primary" href="#connectors">
+        <a className="button primary" href="#connectors?focus=simulator">
           <Play fill="currentColor" size={15} />
           打开模拟器
         </a>
       </Heading>
       <div className="stats">
-        {stats.map(([Icon, title, value, color]) => (
+        {stats.map(([Icon, title, value, color, detail]) => (
           <div className={"card stat " + color} key={title}>
             <div>
-              <span>{title}</span>
+              <span title={detail}>
+                {title}
+                <small>{detail}</small>
+              </span>
               <strong>{value.toLocaleString()}</strong>
             </div>
             <div className="tile">
@@ -428,77 +681,93 @@ export default function Dashboard({ rev }: RevProps) {
           </div>
         ))}
       </div>
-      <div className="dashgrid">
-        <Pipeline health={health} />
-        <section className="card services">
+      <div className="mobile-ops-summary card">
+        <span className={"dot" + (active ? "" : " off")} />
+        <b>{active?.display_name || "未启动 Agent"}</b> · {summary}
+        <a className="link" href="#agents">
+          管理
+          <ChevronRight size={14} />
+        </a>
+      </div>
+      <div className="overview-main">
+        <AuditLog counts={health.counts} rev={rev} />
+        <section className="card ops-rail">
           <header>
-            <h2>服务状态</h2>
-            <ShieldCheck size={19} />
-          </header>
-          {services.map(([Icon, title, value, link]) => (
-            <a
-              key={title}
-              href={link ? "#" + link : undefined}
-              className="service"
-            >
-              <Icon size={17} />
-              {title}
-              {link === "agents" ? (
-                active ? (
-                  <strong className="service-agent">
-                    {value} <ProtocolTag protocol={active.protocol} />
-                  </strong>
-                ) : (
-                  <Tag color="orange">未启动</Tag>
-                )
-              ) : link ? (
-                <strong>{value}</strong>
-              ) : (
-                <Tag color="green">
-                  <span className="dot" />
-                  {value}
-                </Tag>
-              )}
-              {link && <ChevronRight size={14} />}
+            <h2>
+              <Bot />
+              托管 Agent
+            </h2>
+            <a className="link" href="#agents">
+              {active ? "管理底座" : "前往启动"}
+              <ChevronRight size={14} />
             </a>
-          ))}
+          </header>
+          <div className="ops-agent">
+            {active ? (
+              <RunningAgent agent={active} />
+            ) : (
+              <Tag color="orange">未启动 Agent，代回已暂停</Tag>
+            )}
+          </div>
+          <header>
+            <a href="#connectors">
+              <h2>
+                连接器与路由归属
+                <ChevronRight size={15} />
+              </h2>
+            </a>
+            <small>{summary}</small>
+          </header>
+          {routes.map((c) => {
+            const channel = connectors.find(
+              (item) => item.id === c.connector_id,
+            );
+            const available = channel?.available ?? false;
+            const enabled =
+              channel?.config.enabled || c.connector_id === "simulator";
+            return (
+              <div key={c.connector_id} className="ops-route">
+                <div>
+                  <b>{names[c.connector_id]}</b>
+                  {c.agent_name && <small>{c.agent_name}</small>}
+                </div>
+                <Tag color={available ? "green" : enabled ? "orange" : ""}>
+                  {available ? "已就绪" : enabled ? "已断开" : "未配置"}
+                </Tag>
+                <Tag
+                  color={
+                    c.routable
+                      ? "green"
+                      : c.agent_id
+                        ? c.agent_status === "error"
+                          ? "red"
+                          : "orange"
+                        : ""
+                  }
+                >
+                  {c.routable
+                    ? "可路由"
+                    : c.agent_id
+                      ? c.agent_status === "error"
+                        ? "异常"
+                        : "未启动"
+                      : "未绑定"}
+                </Tag>
+              </div>
+            );
+          })}
+          <div className="service">
+            <Server size={17} />
+            守护进程<Tag color="green">运行中</Tag>
+          </div>
+          <a className="service" href="#context">
+            <Network size={17} />
+            图谱索引<strong>{health.graph.entities} 个实体</strong>
+            <ChevronRight size={14} />
+          </a>
         </section>
       </div>
-      <section className="card host-overview">
-        <div>
-          <a className="row" href="#agents">
-            <h2>托管 Agent</h2>
-            <ChevronRight size={16} />
-          </a>
-          {active ? (
-            <RunningAgent agent={active} />
-          ) : (
-            <p>
-              暂无运行中的 Agent，代回已暂停。{" "}
-              <a href="#agents" className="link">
-                前往启动
-              </a>
-            </p>
-          )}
-        </div>
-        <div>
-          <a className="row" href="#connectors">
-            <h2>连接器归属</h2>
-            <ChevronRight size={16} />
-          </a>
-          {health.managed_connectors.map((c) => (
-            <div key={c.connector_id} className="row owner-line">
-              {names[c.connector_id]}
-              <ArrowRight size={14} />
-              <b>{c.agent_name || "未绑定"}</b>
-              <Tag color={c.routable ? "green" : c.agent_id ? "orange" : ""}>
-                {c.routable ? "可路由" : c.agent_id ? "未启动" : "未绑定"}
-              </Tag>
-            </div>
-          ))}
-        </div>
-      </section>
-      <AuditLog data={audit} refresh={reload} />
+      <Pipeline health={health} />
     </>
   );
 }

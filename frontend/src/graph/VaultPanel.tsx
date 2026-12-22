@@ -172,7 +172,7 @@ function VaultBrowserModal({
               </small>
             )}
             {reason && <small>{reason}</small>}
-            <div className="row vault-end">
+            <div className="row vault-end modal-sticky-actions">
               <button type="button" onClick={onClose}>
                 取消
               </button>

@@ -148,10 +148,12 @@ export function ECJsonInput({
 }
 
 export function ECJsonForm({
+  secondary,
   fill,
   save,
   onDraftChange,
 }: {
+  secondary?: boolean;
   onDraftChange?: (received: boolean) => void;
   fill: (fields: Partial<Draft>, warning: string) => void;
   save: (
@@ -233,7 +235,11 @@ export function ECJsonForm({
       )}
       <div className="row wrap ec-actions">
         {raw && (
-          <button className="link" disabled={reading} onClick={() => replace("")}>
+          <button
+            className="link"
+            disabled={reading}
+            onClick={() => replace("")}
+          >
             清空
           </button>
         )}
@@ -242,7 +248,7 @@ export function ECJsonForm({
         </button>
         <button
           disabled={!raw || reading}
-          className="primary"
+          className={secondary ? undefined : "primary"}
           onClick={() => apply(true)}
         >
           导入并保存
@@ -479,7 +485,8 @@ export function ECConnectorForm({ draft: d, change }: EditorProps) {
           </div>
         ))}
         <small>
-          凭据仅保存在本机，供 TwinForge 检测连接和按需检索。更换地址后请重新填写请求头或密钥。
+          凭据仅保存在本机，供 TwinForge
+          检测连接和按需检索。更换地址后请重新填写请求头或密钥。
         </small>
       </div>
       <label className="kb-check">

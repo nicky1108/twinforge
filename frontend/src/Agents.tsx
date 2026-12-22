@@ -1,15 +1,13 @@
 import { useRef, useState, type FormEvent } from "react";
 import {
-  Bot,
   Cable,
-  Cloud,
   Play,
   RefreshCw,
   SlidersHorizontal,
   Square,
-  SquareTerminal,
   Unlink,
 } from "lucide-react";
+import { AgentIcon } from "./AgentIcon";
 import {
   AgentItem,
   AgentList,
@@ -83,11 +81,15 @@ function LinkAgentModal({
   onSaved: (next?: ModelEditor) => void;
 }) {
   const config = a.link_config;
+  const codex = a.id === "codex";
   const ma = a.id === "qwenwork-ma";
   const local = !ma && a.id !== "mock";
   const [protocol, choose] = useState<Protocol>(
-    config?.protocol || a.recommended_protocol || "cli",
+    config?.protocol ||
+      a.recommended_protocol ||
+      (codex ? "app_server" : "cli"),
   );
+  const firstServer = !config && protocol === "app_server";
   const [test, setTest] = useState<HandshakeResult>();
   const [failure, setFailure] = useState("");
   const [busy, setBusy] = useState(false);
@@ -97,7 +99,7 @@ function LinkAgentModal({
   );
   const catalog = useModelCatalog(a);
   const [models, setModels] = useState<ModelSlots>({
-    reply_model: a.reply_model,
+    reply_model: a.reply_model || (firstServer ? "gpt-6.3-astra" : ""),
     graph_model: a.graph_model,
   });
   const [configured, setConfigured] = useState<boolean | null>(
@@ -214,6 +216,7 @@ function LinkAgentModal({
   return (
     <Modal
       title={(config ? "编辑链接 · " : "配置链接 · ") + a.display_name}
+      icon={<AgentIcon agentId={a.id} />}
       onClose={() => {
         if (!busy) onClose();
       }}
@@ -231,7 +234,12 @@ function LinkAgentModal({
       >
         <fieldset disabled={busy}>
           <div className="protocol-choices">
-            {(local ? localProtocols : a.supported_protocols).map((p) => {
+            {(codex
+              ? (["app_server", "cli", "acp"] as Protocol[])
+              : local
+                ? localProtocols
+                : a.supported_protocols
+            ).map((p) => {
               const disabled =
                 p === "acp" &&
                 !a.supported_protocols.includes("acp") &&
@@ -247,6 +255,12 @@ function LinkAgentModal({
                     onChange={() => choose(p)}
                   />
                   <ProtocolTag protocol={p} />
+                  {p === "app_server" && (
+                    <small>
+                      {a.recommended_protocol === p ? "推荐" : "只读会话"}
+                    </small>
+                  )}
+                  {p === "cli" && codex && <small>兼容 codex exec</small>}
                   {p === "acp" && (
                     <small>
                       {disabled
@@ -266,12 +280,18 @@ function LinkAgentModal({
                 可执行文件路径
                 <input
                   name="path"
-                  defaultValue={config?.binary_path || a.path || ""}
+                  defaultValue={
+                    config?.binary_path || (codex ? "" : a.path) || ""
+                  }
                   required={!a.path}
                   onChange={(e) =>
                     setOtherPath(!!e.target.value && e.target.value !== a.path)
                   }
-                  placeholder="输入本机可执行文件路径"
+                  placeholder={
+                    codex && a.path
+                      ? "自动探测 · " + a.path
+                      : "输入本机可执行文件路径"
+                  }
                 />
               </label>
               {protocol === "cli" ? (
@@ -292,6 +312,11 @@ function LinkAgentModal({
                     ))}
                   </select>
                 </label>
+              ) : protocol === "app_server" ? (
+                <p>
+                  独立只读 JSON-RPC 会话，自动隔离全局 MCP
+                  与写工具。握手不生成回复。
+                </p>
               ) : (
                 <p>
                   标准 JSON-RPC 2.0
@@ -311,7 +336,10 @@ function LinkAgentModal({
                 <input
                   name="effort"
                   list="efforts"
-                  defaultValue={config?.reasoning_effort}
+                  key={protocol}
+                  defaultValue={
+                    config?.reasoning_effort ?? (firstServer ? "xhigh" : "")
+                  }
                   placeholder="默认档位"
                 />
               </label>
@@ -332,8 +360,10 @@ function LinkAgentModal({
                 透传环境变量名
                 <input
                   name="env"
+                  key={protocol}
                   defaultValue={(
-                    config?.env_passthrough ?? a.env_passthrough_defaults
+                    config?.env_passthrough ??
+                    (firstServer ? [] : a.env_passthrough_defaults)
                   ).join(", ")}
                   placeholder="多个名称用逗号分隔"
                 />
@@ -423,7 +453,8 @@ function LinkAgentModal({
                 required
                 min={1}
                 max={600}
-                defaultValue={config?.timeout_sec ?? 45}
+                key={protocol}
+                defaultValue={config?.timeout_sec ?? (firstServer ? 120 : 45)}
               />
             </label>
           </div>
@@ -492,7 +523,7 @@ function LinkAgentModal({
               )}
             </div>
           )}
-          <div className="row wrap host-actions">
+          <div className="row wrap host-actions modal-sticky-actions">
             <button ref={testButton} value="test">
               {ma ? "测试连接" : "测试握手"}
             </button>
@@ -524,7 +555,11 @@ function ManageConnectors({
   });
   if (editor.modal) return editor.modal;
   return (
-    <Modal title={"管理连接器 · " + agent.display_name} onClose={onClose}>
+    <Modal
+      title={"管理连接器 · " + agent.display_name}
+      icon={<AgentIcon agentId={agent.id} />}
+      onClose={onClose}
+    >
       <div className="form">
         <p>勾选即可绑定，取消勾选即可解绑。每个连接器只能归属一个 Agent。</p>
         {!connectors ? (
@@ -562,15 +597,131 @@ type Confirmation = {
   confirm: string;
   run: () => void;
 };
+const locations = {
+  configured: "手动路径",
+  path: "系统 PATH",
+  openbot_runtime: "OpenBot 运行时",
+  chatgpt_app: "ChatGPT 内置",
+  common_dir: "常见目录",
+  none: "",
+  builtin: "内置",
+  cloud: "云端",
+};
+function Detection({ agent: a }: { agent: AgentItem }) {
+  const path = a.path || a.link_config?.binary_path;
+  const broken = a.auth_status === "broken";
+  const login = a.auth_status === "available";
+  const logout = a.auth_status === "unauthenticated";
+  return (
+    <>
+      {path ? (
+        <div className="row agent-path">
+          <small title={path}>{path}</small>
+          {a.version && <small className="tabular">v{a.version}</small>}
+        </div>
+      ) : (
+        <small>已检查 {a.checked_locations.join("、")}</small>
+      )}
+      <div className="row wrap">
+        {locations[a.probe_source] && <Tag>{locations[a.probe_source]}</Tag>}
+        {(broken || (path && a.id === "codex")) && (
+          <span title={a.auth_detail}>
+            <Tag
+              color={broken ? "red" : login ? "green" : logout ? "amber" : ""}
+            >
+              {broken
+                ? "安装损坏"
+                : login
+                  ? "已登录"
+                  : logout
+                    ? "未登录"
+                    : "登录状态未知"}
+            </Tag>
+          </span>
+        )}
+        {a.id === "codex" &&
+          a.recommended_protocol === "app_server" &&
+          !a.linked && <small>推荐 App Server</small>}
+      </div>
+      {broken && <small>检测到损坏包，建议重新安装或手动指定可用路径。</small>}
+      {logout && (
+        <small>
+          请在终端执行 <code>codex login</code> 后重新探测。
+        </small>
+      )}
+    </>
+  );
+}
+type SmokeResult = {
+  ok: boolean;
+  model_used: string;
+  latency_ms: number;
+  reply_preview: string;
+  error: string;
+};
+
 export default function Agents({ rev }: RevProps) {
   const [data, load] = useData<AgentList>("agents", rev);
+  return data ? <AgentPanel data={data} load={load} rev={rev} /> : <Loading />;
+}
+export function AgentPanel({
+  data,
+  load,
+  rev,
+}: {
+  data: AgentList;
+  load: () => void;
+  rev: number;
+}) {
+  const [testing, test] = useState("");
+  const [reports, report] = useState<Record<string, SmokeResult>>({});
+  async function smoke(a: AgentItem) {
+    test(a.id);
+    try {
+      const result = await api<SmokeResult>("agents/" + a.id + "/test", "POST");
+      report((prev) => ({ ...prev, [a.id]: result }));
+    } catch (e) {
+      notify(e);
+    } finally {
+      test("");
+    }
+  }
+  function smokeButton(a: AgentItem) {
+    return (
+      <button
+        disabled={!!testing || busy}
+        title="仅向底座发出固定测试请求，不向 IM 发送消息"
+        onClick={() => smoke(a)}
+      >
+        {testing === a.id ? "测试中…" : "冒烟测试"}
+      </button>
+    );
+  }
+  function smokeReport(a: AgentItem) {
+    const result = reports[a.id];
+    return (
+      result && (
+        <div
+          role="status"
+          className={"host-note " + (result.ok ? "success" : "failure")}
+        >
+          {result.ok
+            ? result.model_used +
+              " · " +
+              result.latency_ms +
+              " ms · " +
+              result.reply_preview
+            : result.error}
+        </div>
+      )
+    );
+  }
   const [edit, setEdit] = useState<AgentItem>();
   const [modelEditor, setModelEditor] = useState<ModelEditor>();
   const [manage, setManage] = useState<string>();
   const [confirm, setConfirm] = useState<Confirmation>();
   const [pending, setPending] = useState("");
   const busy = !!pending;
-  if (!data) return <Loading />;
   const { items, active_agent: active } = data;
   const managed = items.find((a) => a.id === manage && a.linked);
   const runningItem = items.find((a) => a.id === active?.id);
@@ -650,72 +801,22 @@ export default function Agents({ rev }: RevProps) {
       setPending("");
     }
   }
-  return (
-    <>
-      <Heading
-        title="Agent 底座"
-        subtitle="统一托管本机 ACP、CLI 与千问办公 MA。每个分身同时只能运行一个 Agent。"
-      >
-        <button onClick={() => action("probe")} disabled={busy}>
-          <RefreshCw className={pending === "probe" ? "spin" : ""} />
-          重新探测
-        </button>
-      </Heading>
-      {active ? (
-        <section className="card host-banner">
-          <div className="host-running">
-            <small>当前运行</small>
-            <RunningAgent agent={active} />
-          </div>
-          <div className="host-managed">
-            <small>已管理连接器</small>
-            <div className="row wrap">
-              <Chips ids={active.bound_connectors} />
-            </div>
-          </div>
-          <div className="row wrap">
-            {runningItem && (
-              <button onClick={() => setModelEditor({ agent: runningItem })}>
-                <SlidersHorizontal />
-                配置双模型
-              </button>
-            )}
-            <button onClick={() => setManage(active.id)}>
-              <Cable />
-              管理连接器
-            </button>
-            <button
-              className="stop-agent"
-              disabled={busy}
-              onClick={() => action("stop", runningItem)}
-            >
-              <Square />
-              停止运行
-            </button>
-          </div>
-          {alert && (
-            <div role="alert" className="host-note">
-              {clock(alert.at_ms)} 触发人工确认，未外发。{alert.summary} ·
-              详见审计日志
-            </div>
-          )}
-        </section>
-      ) : (
-        <div className="host-note">
-          当前分身暂无运行中的
-          Agent，所有入站消息将暂停代回。请在下方启动已链接的 Agent。
-        </div>
-      )}
+  const other = items.filter(
+    (a) => a.id !== active?.id && a.status !== "running",
+  );
+  const uninstalled = other.filter(
+    (a) => a.status === "uninstalled" && a.auth_status !== "broken",
+  );
+  const ready = other.filter((a) => !uninstalled.includes(a));
+  function grid(agents: AgentItem[]) {
+    return (
       <div className="agent-grid">
-        {[...items]
+        {[...agents]
           .sort((a, b) => priority[a.status] - priority[b.status])
           .map((a) => {
             const ma = a.id === "qwenwork-ma";
             const config = a.link_config;
-            const running = a.status === "running";
-            const path = config?.binary_path || a.path || "";
             const remote = a.ma_info.remote_agent;
-            const Icon = ma ? Cloud : a.id === "mock" ? Bot : SquareTerminal;
             const protocols = Array.from(
               new Set([
                 ...a.supported_protocols,
@@ -725,14 +826,9 @@ export default function Agents({ rev }: RevProps) {
             return (
               <section className={"card agent-card " + a.status} key={a.id}>
                 <div className="row wrap agent-header">
-                  <span className={"agent-icon " + (ma ? "cloud" : "")}>
-                    <Icon size={19} />
-                  </span>
+                  <AgentIcon agentId={a.id} />
                   <h2>{a.display_name}</h2>
-                  <Tag color={colors[a.status]}>
-                    {running && <span className="dot" />}
-                    {statusLabels[a.status]}
-                  </Tag>
+                  <Tag color={colors[a.status]}>{statusLabels[a.status]}</Tag>
                 </div>
                 {ma ? (
                   <>
@@ -749,14 +845,10 @@ export default function Agents({ rev }: RevProps) {
                   </>
                 ) : a.id === "mock" ? (
                   <small>内置演示底座</small>
-                ) : path ? (
-                  <div className="row agent-path">
-                    <small title={path}>{path}</small>
-                    {a.version && <small>v{a.version}</small>}
-                  </div>
                 ) : (
-                  <small>未在本机 PATH 中识别</small>
+                  <Detection agent={a} />
                 )}
+                {smokeReport(a)}
                 {protocols.length > 0 && (
                   <div className="row wrap agent-protocols">
                     {protocols.map((p) => (
@@ -805,41 +897,21 @@ export default function Agents({ rev }: RevProps) {
                 <div className="row wrap agent-footer">
                   {a.linked ? (
                     <>
-                      {running ? (
-                        <>
-                          <button
-                            className="stop-agent"
-                            disabled={busy}
-                            onClick={() => action("stop", a)}
-                          >
-                            <Square />
-                            停止
-                          </button>
-                          <button onClick={() => setManage(a.id)}>
-                            管理连接器
-                          </button>
-                        </>
-                      ) : (
-                        <button
-                          className="primary"
-                          disabled={busy}
-                          onClick={() => action("start", a)}
-                        >
-                          <Play />
-                          {a.status === "error" ? "重新启动" : "启动"}
-                        </button>
-                      )}
                       <button
-                        disabled={running || busy}
-                        title={running ? "需先停止" : undefined}
-                        onClick={() => setEdit(a)}
+                        className="primary"
+                        disabled={busy}
+                        onClick={() => action("start", a)}
                       >
+                        <Play />
+                        {a.status === "error" ? "重新启动" : "启动"}
+                      </button>
+                      {smokeButton(a)}
+                      <button disabled={busy} onClick={() => setEdit(a)}>
                         编辑
                       </button>
                       <button
                         className="ghost"
-                        disabled={running || busy}
-                        title={running ? "需先停止" : undefined}
+                        disabled={busy}
                         onClick={() => action("unlink", a)}
                       >
                         <Unlink />
@@ -860,6 +932,97 @@ export default function Agents({ rev }: RevProps) {
             );
           })}
       </div>
+    );
+  }
+  return (
+    <>
+      <Heading
+        title="Agent 底座"
+        subtitle="统一托管本机 App Server、ACP、CLI 与千问办公 MA。每个分身同时只能运行一个 Agent。"
+      >
+        <button onClick={() => action("probe")} disabled={busy}>
+          <RefreshCw className={pending === "probe" ? "spin" : ""} />
+          重新探测
+        </button>
+      </Heading>
+      {active ? (
+        <section className="card host-banner">
+          <div className="host-running">
+            <small className="row">
+              <span className="dot" />
+              当前运行
+            </small>
+            <RunningAgent
+              agent={active}
+              icon={<AgentIcon agentId={active.id} />}
+            />
+            {runningItem?.id === "codex" && <Detection agent={runningItem} />}
+          </div>
+          <div className="host-managed">
+            <small>已绑定渠道</small>
+            <div className="row wrap">
+              <Chips ids={active.bound_connectors} />
+            </div>
+          </div>
+          <div className="row wrap">
+            {runningItem && (
+              <button onClick={() => setModelEditor({ agent: runningItem })}>
+                <SlidersHorizontal />
+                配置双模型
+              </button>
+            )}
+            <button onClick={() => setManage(active.id)}>
+              <Cable />
+              管理连接器
+            </button>
+            {runningItem && smokeButton(runningItem)}
+          </div>
+          <div className="host-danger">
+            <button
+              className="stop-agent"
+              disabled={busy}
+              onClick={() => action("stop", runningItem)}
+            >
+              <Square />
+              停止运行
+            </button>
+          </div>
+          {runningItem && smokeReport(runningItem)}
+          {runningItem?.link_config?.last_error && (
+            <div className="host-note failure">
+              {runningItem.link_config.last_error}
+            </div>
+          )}
+          {alert && (
+            <div role="alert" className="host-note">
+              {clock(alert.at_ms)} 触发人工确认，未外发。{alert.summary} ·
+              详见审计日志
+            </div>
+          )}
+        </section>
+      ) : (
+        <div className="host-note">
+          当前分身暂无运行中的
+          Agent，所有入站消息将暂停代回。请在下方启动已链接的 Agent。
+        </div>
+      )}
+      <h2>可用与已安装底座 ({ready.length})</h2>
+      {grid(ready)}
+      {!!uninstalled.length && (
+        <details className="agent-uninstalled-group">
+          <summary>
+            未安装底座 ({uninstalled.length}){" "}
+            <small>
+              {uninstalled
+                .slice(0, 3)
+                .map((a) => a.display_name)
+                .join("、")}
+              {uninstalled.length > 3 ? "…" : ""}
+            </small>
+          </summary>
+          {grid(uninstalled)}
+        </details>
+      )}
       {edit && (
         <LinkAgentModal
           agent={edit}

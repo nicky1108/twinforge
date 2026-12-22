@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Bot,
   CheckCheck,
@@ -33,10 +33,26 @@ import {
 
 import CLIConnectorCard from "./CLIConnectorCard";
 import ReplyBadgeCard from "./ReplyBadgeCard";
-import { Attachment, AttachmentBadges, ImageComposer, imageInput } from "./ImageAttachments";
+import {
+  Attachment,
+  AttachmentBadges,
+  ImageComposer,
+  imageInput,
+} from "./ImageAttachments";
 
 type History = {
-  items: { role: string; text: string; time: number; trace_id: string; attachments?: Attachment[] }[];
+  total: number;
+  has_more: boolean;
+  next_before_seq: number | null;
+  items: {
+    seq: number;
+    conversation_id: string;
+    role: string;
+    text: string;
+    time: number;
+    trace_id: string;
+    attachments?: Attachment[];
+  }[];
   pending: null | { count: number; deadline_ms: number; stage: string };
   now_ms: number;
 };
@@ -129,17 +145,20 @@ function OwnerRow({
   );
 }
 
-export default function Connectors({ rev }: RevProps) {
+export default function Connectors({ rev, params }: RevProps) {
   const [agents] = useData<AgentList>("agents", rev);
   const [connectors, refresh] = useData<Connector[]>("connectors", rev);
-  const [badge, refreshBadge] = useData<ReplyBadgeConfig>("orchestration/reply-badge", rev);
+  const [badge, refreshBadge] = useData<ReplyBadgeConfig>(
+    "orchestration/reply-badge",
+    rev,
+  );
   const editor = useBindingEditor(refresh);
   const binding = connectors?.find((c) => c.id === "simulator")?.binding;
   const [type, setType] = useState("单聊");
   const group = type === "群聊 @";
   const id = group ? "demo-group" : "demo-dm";
   const [history, reload] = useData<History>(
-    "simulator/history?conversation_id=" + id,
+    "simulator/history?limit=40&conversation_id=" + id,
     rev,
   );
   const pending = history?.pending;
@@ -147,9 +166,86 @@ export default function Connectors({ rev }: RevProps) {
   const [now, tick] = useState(Date.now());
   const [busy, setBusy] = useState(false);
   const box = useRef<HTMLDivElement>(null);
+  const panel = useRef<HTMLElement>(null);
+  const title = useRef<HTMLHeadingElement>(null);
+  const focus = params?.get("focus");
+  const handled = useRef(false);
+  const ready = Boolean(history && connectors && agents && binding);
   useEffect(() => {
-    if (box.current) box.current.scrollTop = box.current.scrollHeight;
-  }, [history]);
+    if (focus !== "simulator") {
+      handled.current = false;
+      return;
+    }
+    if (!ready || handled.current) return;
+    const frame = requestAnimationFrame(() => {
+      handled.current = true;
+      const node = panel.current;
+      node?.scrollIntoView({
+        block: "start",
+        behavior: matchMedia("(prefers-reduced-motion: reduce)").matches
+          ? "auto"
+          : "smooth",
+      });
+      title.current?.focus({ preventScroll: true });
+      node?.classList.add("focus-ring-pulse");
+      window.setTimeout(() => node?.classList.remove("focus-ring-pulse"), 1200);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [focus, ready]);
+
+  const [messages, setMessages] = useState<History["items"]>([]);
+  const [older, loadingOlder] = useState(false);
+  const anchor = useRef<number | null>(null);
+  const bottom = useRef(true);
+  const current = useRef(id);
+  useLayoutEffect(() => {
+    current.current = id;
+    setMessages([]);
+    bottom.current = true;
+  }, [id]);
+  useLayoutEffect(() => {
+    if (!history || history.items.some((item) => item.conversation_id !== id))
+      return;
+    const node = box.current;
+    bottom.current =
+      !node || node.scrollHeight - node.scrollTop - node.clientHeight < 50;
+    setMessages((previous) => {
+      const first = history.items[0]?.seq;
+      const retained = previous.filter((item) => item.seq < first);
+      return [...retained, ...history.items].slice(-history.total);
+    });
+  }, [id, history]);
+  useLayoutEffect(() => {
+    const node = box.current;
+    if (!node) return;
+    if (anchor.current != null)
+      node.scrollTop = node.scrollHeight - anchor.current;
+    else if (bottom.current) node.scrollTop = node.scrollHeight;
+    anchor.current = null;
+  }, [messages, ready]);
+  async function loadOlder() {
+    const before = messages[0]?.seq;
+    if (!before || older) return;
+    loadingOlder(true);
+    try {
+      const previous = await api<History>(
+        "simulator/history?conversation_id=" +
+          id +
+          "&limit=40&before_seq=" +
+          before,
+      );
+      if (current.current !== id || !box.current) return;
+      anchor.current = box.current.scrollHeight - box.current.scrollTop;
+      setMessages((items) => [
+        ...previous.items.filter((m) => m.seq < items[0]?.seq),
+        ...items,
+      ]);
+    } catch (e) {
+      notify(e);
+    } finally {
+      loadingOlder(false);
+    }
+  }
   useEffect(() => {
     if (!pending) return;
     const start = Date.now();
@@ -221,9 +317,9 @@ export default function Connectors({ rev }: RevProps) {
         </div>
       </section>
       <div className="split">
-        <section className="card chat">
+        <section className="card chat" ref={panel} id="simulator-panel">
           <header>
-            <h2>
+            <h2 ref={title} tabIndex={-1}>
               <MessagesSquare />
               本地模拟器
             </h2>
@@ -257,16 +353,26 @@ export default function Connectors({ rev }: RevProps) {
             )}
           </div>
           <div className="history" ref={box}>
-            {!history.items.length && (
+            {messages.length > 0 && messages.length < history.total && (
+              <button
+                type="button"
+                className="link"
+                disabled={older}
+                onClick={loadOlder}
+              >
+                加载更早消息（剩余 {history.total - messages.length} 条）
+              </button>
+            )}
+            {!messages.length && (
               <Empty>
                 <MessagesSquare size={34} />
                 <b>开始{group ? "群聊 @" : "单聊"}联调</b>
                 发出消息后，可继续追问或模拟真人介入。
               </Empty>
             )}
-            {history.items.map((m) =>
+            {messages.map((m) =>
               m.role === "read" || m.role === "recall" ? (
-                <p className="signal" key={m.trace_id}>
+                <p className="signal" key={m.seq}>
                   {m.role === "read" ? "本人已读" : "已撤回上一条消息"} ·{" "}
                   {clock(m.time)}
                 </p>
@@ -275,7 +381,7 @@ export default function Connectors({ rev }: RevProps) {
                   className={
                     "chatrow " + (m.role !== "inbound" ? "own " : "") + m.role
                   }
-                  key={m.trace_id + m.role}
+                  key={m.seq}
                 >
                   <div className="tile">
                     {m.role === "assistant" ? <Bot /> : <UserRound />}

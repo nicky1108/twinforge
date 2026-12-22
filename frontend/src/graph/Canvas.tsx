@@ -14,7 +14,7 @@ import {
   Scan,
   type LucideIcon,
 } from "lucide-react";
-import { Select } from "../ui";
+import { Select, trapFocus } from "../ui";
 
 export type Point = { x: number; y: number };
 export type Size = { width: number; height: number };
@@ -53,8 +53,10 @@ export function Overlay({
       ref={ref}
       className={"graph-overlay " + className}
       aria-label={label}
+      onKeyDown={(e) => trapFocus(e.currentTarget, e)}
       onCancel={(e) => {
         e.preventDefault();
+        e.stopPropagation();
         close();
       }}
       onClick={(e) => {

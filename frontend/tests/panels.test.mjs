@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { after, test } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -42,6 +43,15 @@ const { ECEditor } = await vite.ssrLoadModule(
 );
 const { ECJsonForm, ECJsonInput, ECConnectorForm, importedFields, initDraft, payload } =
   await vite.ssrLoadModule("/src/graph/ECConnectorForm.tsx");
+
+const { Pagination } = await vite.ssrLoadModule("/src/Pagination.tsx");
+const { Overview, AuditRows, TraceModal } =
+  await vite.ssrLoadModule("/src/Dashboard.tsx");
+const { AgentPanel } = await vite.ssrLoadModule("/src/Agents.tsx");
+const { AgentIcon } = await vite.ssrLoadModule("/src/AgentIcon.tsx");
+const { DualModelModal } = await vite.ssrLoadModule("/src/DualModels.tsx");
+const { KnowledgeTabs } = await vite.ssrLoadModule("/src/Knowledge.tsx");
+const { parseHash, protocolLabel } = await vite.ssrLoadModule("/src/ui.tsx");
 
 const ecConfig = {
   server_name: "ec-oauth",
@@ -656,4 +666,333 @@ test("EC 工具显示简介、策略判定和快捷操作，不为写工具提�
     /上次缓存.*query_docs.*允许只读.*检索文档.*加入白名单.*加入黑名单.*设为首选.*write_doc.*写操作或未确认只读/,
   );
   assert.doesNotMatch(html.split("write_doc")[1], /加入白名单|设为首选/);
+});
+
+test("分页汇总、边界、跳转、页码省略与条数切换", () => {
+  const pager = (page) =>
+    render(Pagination, {
+      total: 299,
+      page,
+      pageSize: 20,
+      totalPages: 15,
+      onPageSizeChange: () => {},
+    });
+  assert.match(pager(1), /disabled="">上一页/);
+  assert.match(pager(15), /disabled="">下一页/);
+  const html = pager(5);
+  assert.match(
+    html,
+    /aria-label="分页导航".*共 299 条.*第 81–100 条.*第 5 \/ 15 页/,
+  );
+  assert.match(html, /….*aria-current="page">5.*….*下一页/);
+  assert.match(html, /每页条数.*20 条\/页.*50 条\/页.*100 条\/页.*跳转页码/);
+  assert.doesNotMatch(
+    render(Pagination, { total: 0, page: 1, pageSize: 20, totalPages: 0 }),
+    /跳至/,
+  );
+});
+
+test("总览有累计和实时口径，日志先于运行信息，有历史时收起流程图", () => {
+  const health = {
+    counts: { events: 30, sent: 2, aborted: 1 },
+    pending: 1,
+    graph: { entities: 5 },
+    managed_connectors: [
+      { connector_id: "simulator", routable: true },
+      { connector_id: "feishu", routable: false },
+    ],
+  };
+  const props = {
+    health,
+    connectors: [
+      { id: "feishu", config: { enabled: false }, available: false },
+    ],
+    rev: 0,
+  };
+  const html = render(Overview, props);
+  assert.match(
+    html,
+    /累计接收.*当前等待.*累计代回.*累计取消.*1\/2 可路由.*实时事件.*托管 Agent.*未配置.*展开流程图/,
+  );
+  assert.equal(html.match(/href="#connectors\?focus=simulator"/g).length, 1);
+  assert.doesNotMatch(html, /class="flow"/);
+  health.counts.events = 0;
+  assert.match(render(Overview, props), /class="flow"/);
+});
+
+test("四个页签用跨页元信息渲染可聚焦的行与双行卡片，详情独立加载", () => {
+  const event = {
+    trace_id: "a-unique-trace",
+    id: 9,
+    connector_id: "simulator",
+    conv_type: "group",
+    event_kind: "message_received",
+    created_at_ms: 1,
+    latest_outcome: "FAILED",
+    latest_reason_code: "AGENT_FAILED",
+    media_meta_json: JSON.stringify({
+      items: [{ status: "failed", mime_type: "image/png" }],
+    }),
+  };
+  for (const [tab, row, label] of [
+    ["events", event, "处理失败"],
+    [
+      "decisions",
+      { ...event, latest_outcome: null, outcome: "SKIPPED" },
+      "已跳过",
+    ],
+    [
+      "outbound",
+      { ...event, latest_outcome: null, delivery_status: "SENT" },
+      "已代回",
+    ],
+    [
+      "feedback",
+      {
+        ...event,
+        latest_outcome: null,
+        rating: "thumbs_up",
+        delivery_status: "SENT",
+      },
+      "有帮助",
+    ],
+  ]) {
+    const html = render(AuditRows, { rows: [row], tab });
+    assert.match(
+      html,
+      /tabindex="0".*aria-label="查看追踪".*audit-card-row.*audit-card-top.*图片 ×1.*audit-card-meta.*本地模拟器 · 群聊/i,
+    );
+    assert.equal(html.split(label).length, 3);
+    assert.doesNotMatch(html, /image\/png|a-unique-trace/);
+  }
+  assert.match(
+    render(TraceModal, { traceId: event.trace_id }),
+    /<dialog.*事件追踪.*加载中/,
+  );
+});
+
+test("图谱工作台首屏复用台账结果，并按桶显示实际总数和分页", () => {
+  const entry = { id: "sample", title: "合成事项", updated_at: "2026-01-01" };
+  const ledger = {
+    todo: Array.from({ length: 10 }, (_, i) => ({ ...entry, id: String(i) })),
+    watch: [],
+    done: [],
+    updated_at: "",
+  };
+  const meta = {
+    sources: [],
+    truncated: true,
+    total_before_limit: 35,
+    bucket_totals: { todo: 35, watch: 0, done: 0 },
+  };
+  const html = render(LedgerPanel, { ledger, meta });
+  assert.match(
+    html,
+    /我要处理的.*<span>35<\/span>.*合成事项.*分页导航.*下一页/,
+  );
+});
+
+test("图谱模式提示即存，EC 编辑页签与授权操作保持独立", () => {
+  const html = render(GraphHeading, {
+    mode: "local",
+    children: createElement(ECPortal),
+  });
+  assert.match(html, /图谱模式.*切换即保存.*ec-portal-link/);
+  assert.doesNotMatch(html, /primary/);
+  const editor = render(ECEditor, {
+    config: ecConfig,
+    status: {
+      ...ecStatus,
+      server_url_configured: true,
+      oauth: { ...ecStatus.oauth, state: "expired" },
+    },
+  });
+  assert.match(
+    editor,
+    /needs-auth.*class="primary">重新授权.*class="view-tabs".*填写配置.*JSON 配置/,
+  );
+  assert.equal(editor.match(/class="primary"/g).length, 1);
+});
+
+test("知识源分区在本地源展示授权异常、启用数量和召回入口", () => {
+  const html = render(KnowledgeTabs, {
+    section: "local",
+    local: 3,
+    spaces: { items: [{ enabled: true }, { enabled: false }] },
+    status: {
+      ...ecStatus,
+      status: "needs_reauth",
+      oauth: { ...ecStatus.oauth, state: "expired" },
+    },
+  });
+  assert.match(
+    html,
+    /知识源分区.*aria-selected="true".*本地源.*3.*实时知识库.*1\/2.*企业上下文.*需重新授权.*召回测试.*授权已过期/,
+  );
+  for (const name of ["local", "live", "ec", "recall"])
+    assert.ok(html.includes("#knowledge?section=" + name));
+});
+
+const agentIds = [
+  "agy", "codex", "claude-code", "opencode", "hermes",
+  "dsh", "codebuddy", "qoder", "qwenwork-ma", "mock",
+];
+
+test("AgentIcon 为十种底座和兜底绘制不同的本地 SVG", () => {
+  const paths = new Set();
+  for (const agentId of [...agentIds, "custom"]) {
+    const html = render(AgentIcon, { agentId });
+    assert.match(html, /aria-hidden="true"/);
+    assert.match(html, /<svg [^>]*viewBox=/);
+    assert.doesNotMatch(html, /https?:|\/\/|<img|<image|(?:href|src)=|url\((?!#)/i);
+    // Compare geometry, ignoring badge colors, agent names and React IDs.
+    const shape = [...html.matchAll(/<path [^>]*\bd="([^"]+)"/g)]
+      .map(([, d]) => d)
+      .join(" ");
+    assert.ok(shape && !paths.has(shape), agentId);
+    paths.add(shape);
+  }
+  const fallback = render(AgentIcon, { agentId: "custom" });
+  for (const agentId of ["", "__proto__", "constructor", "other"])
+    assert.equal(render(AgentIcon, { agentId }), fallback);
+});
+
+test("两组卡片按底座 ID 配图，启动后该图标只出现在横幅", () => {
+  const items = agentIds.map((id) => ({
+    id,
+    display_name: "Agent " + id,
+    status: ["agy", "codex", "mock", "qwenwork-ma"].includes(id)
+      ? "detected"
+      : "uninstalled",
+    checked_locations: ["PATH"],
+    supported_protocols: [],
+    ma_info: {},
+  }));
+  const panel = (active_agent) =>
+    render(AgentPanel, { data: { items, active_agent }, rev: 0 });
+  const html = panel(null);
+  const [ready, missing] = html.split('<details class="agent-uninstalled-group">');
+  assert.ok(missing);
+  for (const item of items) {
+    const group = item.status === "uninstalled" ? missing : ready;
+    const card = group.split("<section ").find((part) =>
+      part.includes("<h2>" + item.display_name + "</h2>"),
+    );
+    assert.ok(card, item.id);
+    assert.match(card, /agent-header"><span class="agent-icon"[^>]*><svg /);
+    assert.doesNotMatch(card, /https?:\/\//i);
+    assert.deepEqual(
+      [...card.matchAll(/data-agent-icon="([^"]+)"/g)].map((m) => m[1]),
+      [item.id],
+    );
+  }
+  const running = panel({
+    ...items[0],
+    protocol: "acp",
+    started_at_ms: Date.now(),
+    bound_connectors: [],
+  });
+  assert.match(running, /host-banner.*data-agent-icon="agy".*停止运行/);
+  assert.equal(running.match(/data-agent-icon="agy"/g)?.length, 1);
+});
+
+test("双模型弹窗保留无障碍标题，和卡片共用品牌但各自引用本地渐变", () => {
+  const agent = { id: "agy", display_name: "agy" };
+  const html = renderToStaticMarkup(
+    createElement("div", null,
+      createElement(AgentIcon, { agentId: agent.id }),
+      createElement(DualModelModal, { agent }),
+    ),
+  );
+  assert.match(html, /aria-label="配置双模型 · agy".*modal-head.*data-agent-icon="agy"/);
+  const paints = [...html.matchAll(/<linearGradient id="([^"]+)"/g)]
+    .map((m) => m[1]);
+  assert.equal(new Set(paints).size, 2);
+  assert.deepEqual([...html.matchAll(/url\(#([^)]+)\)/g)].map((m) => m[1]), paints);
+});
+
+test("运行实例仅在横幅管理，Codex 可见路径、协议、来源和登录状态", () => {
+  const codex = {
+    id: "codex",
+    display_name: "Codex",
+    path: "/example/bin/codex",
+    version: "1.2.3",
+    auth_status: "available",
+    probe_source: "openbot_runtime",
+    supported_protocols: ["app_server", "cli"],
+    recommended_protocol: "app_server",
+    recommended_cli_mode: "oneshot_exec",
+    supported_cli_modes: ["oneshot_exec"],
+    status: "running",
+    protocol: "app_server",
+    linked: true,
+    ma_info: {},
+    bound_connectors: [],
+    started_at_ms: Date.now(),
+  };
+  const other = {
+    id: "agy",
+    display_name: "agy",
+    status: "uninstalled",
+    ma_info: {},
+    supported_protocols: [],
+    checked_locations: ["PATH"],
+  };
+  const html = render(AgentPanel, {
+    data: { items: [codex, other], active_agent: codex },
+    rev: 0,
+  });
+  for (const text of ["停止运行", "配置双模型", "管理连接器", "冒烟测试"])
+    assert.equal(html.split(text).length, 2);
+  assert.match(
+    html,
+    /App Server.*\/example\/bin\/codex.*v1.2.3.*OpenBot 运行时.*已登录/,
+  );
+  assert.match(
+    html,
+    /可用与已安装底座.*<details class="agent-uninstalled-group"><summary>未安装底座.*手动指定路径/,
+  );
+  assert.equal(protocolLabel("cli", "oneshot_exec"), "CLI · 单次");
+});
+
+test("哈希路由区分模拟器定位、知识源分区和默认页", () => {
+  const sim = parseHash("#connectors?focus=simulator");
+  assert.equal(sim.route, "connectors");
+  assert.equal(sim.params.get("focus"), "simulator");
+  assert.equal(parseHash("#knowledge?section=ec").params.get("section"), "ec");
+  for (const value of ["", "#", "#overview"])
+    assert.equal(parseHash(value).route, "overview");
+});
+
+test("视觉审计的八组正文和标签配色均满足 WCAG 4.5 比 1", () => {
+  const css = readFileSync(
+    new URL("../src/style.css", import.meta.url),
+    "utf-8",
+  );
+  const colors = Object.fromEntries(
+    [...css.matchAll(/--([\w-]+):\s*#([a-fA-F0-9]{6});/g)].map(
+      ([, name, value]) => [name, value],
+    ),
+  );
+  function luminance(hex) {
+    const [r, g, b] = hex.match(/../g).map((channel) => {
+      const n = parseInt(channel, 16) / 255;
+      return n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4;
+    });
+    return r * 0.2126 + g * 0.7152 + b * 0.0722;
+  }
+  for (const [fg, bg] of [
+    ["gray", "bg-canvas"],
+    ["gray", "bg-table-head"],
+    ["text-nav-group", "bg-surface"],
+    ["primary", "bg-surface"],
+    ...["green", "purple", "orange", "red"].map((name) => [
+      "status-" + name + "-fg",
+      "status-" + name + "-bg",
+    ]),
+  ]) {
+    const ratio =
+      (luminance(colors[bg]) + 0.05) / (luminance(colors[fg]) + 0.05);
+    assert.ok(ratio >= 4.5, fg + " / " + bg + " = " + ratio);
+  }
 });

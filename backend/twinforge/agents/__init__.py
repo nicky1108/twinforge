@@ -1,5 +1,6 @@
 from .acp import ACPClient, ACPHandshakeResult
 from .base import AgentBackend, AgentRequest, AgentResponse, MockBackend
+from .codex_app_server import CodexAppServerBackend
 from .host import AgentHostManager
 from .ma_openapi import MAOpenAPIClient, MAOpenAPIError, MAVerifyResult
 from .models import ModelCatalogResult, ModelOption, discover_models
@@ -16,6 +17,7 @@ __all__ = [
     "AgentRouter",
     "CLIBackend",
     "CapabilityProbe",
+    "CodexAppServerBackend",
     "MAOpenAPIClient",
     "MAOpenAPIError",
     "MAVerifyResult",

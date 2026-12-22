@@ -11,6 +11,11 @@ codex:
   models_parser: auto
   local_models_cache: models_cache.json
   display_name: Codex
+  app_server_command: [app-server, --listen, "stdio://"]
+  login_status_command: [login, status]
+  default_model: gpt-6.3-astra
+  default_effort: xhigh
+  default_timeout_sec: 120
   acp_candidates: [[acp, --stdio, --sandbox], [--acp]]
   cli_modes: [oneshot_exec]
   env_passthrough_defaults: [OPENAI_API_KEY, CODEX_API_KEY]

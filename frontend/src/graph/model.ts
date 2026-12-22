@@ -74,7 +74,7 @@ export interface Workbench {
   habits: HabitCard[];
   owner_resolution?: { owner_id: string; owner_name: string; method: string; hint: string };
   style_profile?: { summary: string; has_custom_style: boolean; sources: SourceStatus[]; updated_at: string };
-  ledger_meta?: { sources: SourceStatus[]; total_before_limit: number; truncated: boolean };
+  ledger_meta?: { bucket_totals?: Record<Bucket, number>; sources: SourceStatus[]; total_before_limit: number; truncated: boolean };
   people: { owner: Person; nodes: Person[]; edges: Edge[] };
   projects: { owner: Person; items: Project[]; customers: Project[] };
   ledger: { updated_at: string } & Record<Bucket, Entry[]>;

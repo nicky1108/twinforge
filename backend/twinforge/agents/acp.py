@@ -6,10 +6,12 @@ import json
 import os
 import re
 import signal
+import sys
 import time
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 
+from twinforge import __version__
 from twinforge.config import AgentSettings
 from twinforge.knowledge.enterprise_context import build_acp_mcp_servers, evaluate_acp_permission
 from twinforge.privacy import redact
@@ -59,6 +61,13 @@ async def finish(coro):
 
 async def spawn(argv, cwd, env, *, stdin=PIPE, stderr=PIPE, factory=None, private_files=False):
     create = factory or asyncio.create_subprocess_exec
+    options = {"umask": 0o077} if private_files else {}
+    if private_files and factory is None and type(asyncio.get_running_loop()).__module__ == "uvloop":
+        # uvloop rejects the subprocess umask option. Set it in an isolated
+        # child, then replace that process, preserving its PID and process group.
+        launcher = "import os, sys; os.umask(0o077); os.execvp(sys.argv[1], sys.argv[1:])"
+        argv = [sys.executable, "-I", "-S", "-c", launcher, *argv]
+        options = {}
     task = asyncio.create_task(
         create(
             *argv,
@@ -69,7 +78,7 @@ async def spawn(argv, cwd, env, *, stdin=PIPE, stderr=PIPE, factory=None, privat
             stderr=stderr,
             start_new_session=True,
             limit=2**20,
-            **({"umask": 0o077} if private_files else {}),
+            **options,
         )
     )
     try:
@@ -252,7 +261,7 @@ class ACPClient:
                     {
                         "protocolVersion": 1,
                         "clientCapabilities": {},
-                        "clientInfo": {"name": "twinforge", "version": "0.1.0"},
+                        "clientInfo": {"name": "twinforge", "version": __version__},
                     },
                 )
             if not any(k in data for k in ("protocolVersion", "agentCapabilities", "agentInfo")):

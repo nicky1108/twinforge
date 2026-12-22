@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type KeyboardEvent,
+} from "react";
 import { Check, ChevronDown, CircleAlert, LoaderCircle, X } from "lucide-react";
 
 export const workspace = () => localStorage.getItem("tf.workspace") || "";
@@ -33,24 +41,39 @@ export async function api<T = unknown>(
 }
 export function useData<T>(path: string, rev = 0) {
   const [data, setData] = useState<T>();
+  const [failure, setFailure] = useState<{ path: string; message: string }>();
   const [tick, refresh] = useState(0);
   const load = useCallback(() => refresh((x) => x + 1), []);
   useEffect(() => {
     let live = true;
+    setFailure(undefined);
     api<T>(path)
       .then((x) => {
         if (live) setData(x);
       })
-      .catch(notify);
+      .catch((error) => {
+        if (!live) return;
+        setFailure({ path, message: error.message || "加载失败" });
+        notify(error);
+      });
     return () => {
       live = false;
     };
   }, [path, rev, tick]);
-  return [data, load] as const;
+  return [
+    data,
+    load,
+    failure?.path === path ? failure.message : undefined,
+  ] as const;
 }
-export type RevProps = { rev: number };
+export function parseHash(hash = location.hash) {
+  const [route, query] = hash.replace(/^#/, "").split("?", 2);
+  return { route: route || "overview", params: new URLSearchParams(query) };
+}
+export type RevProps = { rev: number; params?: URLSearchParams };
 export type GraphMode = "local" | "qwenwork_ec";
 export type Health = {
+  version: string;
   graph_mode: GraphMode;
   twin_id: string;
   active_agent: ActiveAgentSummary | null;
@@ -106,7 +129,8 @@ export type SourceStatus = {
   updated_at?: string;
   count?: number;
 };
-export type ReadonlyFile = "readonly_habits_file" | "readonly_style_file" | "readonly_ledger_file";
+export type ReadonlyFile =
+  "readonly_habits_file" | "readonly_style_file" | "readonly_ledger_file";
 export type GraphContextConfig = Record<ReadonlyFile, string | null> & {
   mode: GraphMode;
   owner_entity_id: string;
@@ -308,40 +332,106 @@ export function Select({
     </div>
   );
 }
+const focusable =
+  'button, a[href], input:not([type="hidden"]), select, textarea, summary, [tabindex], [contenteditable="true"]';
+
+export function trapFocus(container: HTMLElement, event: KeyboardEvent) {
+  if (
+    event.key !== "Tab" ||
+    event.defaultPrevented ||
+    (event.target as Element).closest("dialog[open]") !==
+      (container.matches("dialog") ? container : null)
+  )
+    return;
+  const targets = [
+    ...container.querySelectorAll<HTMLElement>(focusable),
+  ].filter(
+    (el) =>
+      el.tabIndex >= 0 &&
+      !el.matches(":disabled") &&
+      !el.closest("[inert]") &&
+      el.getClientRects().length &&
+      getComputedStyle(el).visibility !== "hidden",
+  );
+  const i = targets.findIndex((el) => el === document.activeElement);
+  if (i < 0 || (event.shiftKey ? i === 0 : i === targets.length - 1)) {
+    event.preventDefault();
+    (event.shiftKey ? targets.at(-1) : targets[0])?.focus();
+  }
+}
+
 export function Modal({
   title,
+  icon,
   children,
   onClose,
+  footer,
 }: {
   title: string;
+  icon?: ReactNode;
   children: ReactNode;
   onClose: () => void;
+  footer?: ReactNode;
 }) {
-  useEffect(() => {
-    const fn = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+  const ref = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const opener = document.activeElement as HTMLElement | null;
+    const dialog = ref.current!;
+    if (!dialog.open) dialog.showModal();
+    const input = [
+      ...dialog.querySelectorAll<HTMLElement>(
+        '.modal-body :is(input:not([type="hidden"]),textarea,select):enabled',
+      ),
+    ].find((el) => el.getClientRects().length);
+    (input || dialog.querySelector<HTMLElement>(".modal-head button"))?.focus({
+      preventScroll: true,
+    });
+    return () => {
+      dialog.close();
+      requestAnimationFrame(() => {
+        if (
+          opener?.isConnected &&
+          (document.activeElement === document.body ||
+            document.activeElement === opener)
+        )
+          opener.focus({ preventScroll: true });
+      });
     };
-    window.addEventListener("keydown", fn);
-    return () => window.removeEventListener("keydown", fn);
-  }, [onClose]);
+  }, []);
   return (
-    <div className="overlay" onClick={onClose}>
-      <section
-        role="dialog"
-        aria-modal="true"
-        aria-label={title}
-        className="card modal"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <header>
-          <h2>{title}</h2>
-          <button aria-label="关闭" className="ghost icon" onClick={onClose}>
-            <X />
-          </button>
-        </header>
-        {children}
-      </section>
-    </div>
+    <dialog
+      className="tf-dialog card modal"
+      ref={ref}
+      aria-label={title}
+      aria-modal="true"
+      onKeyDown={(e) => trapFocus(e.currentTarget, e)}
+      onCancel={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <header className="modal-head">
+        <h2>
+          {icon}
+          {title}
+        </h2>
+        <button
+          aria-label="关闭"
+          className="ghost icon"
+          type="button"
+          onClick={onClose}
+        >
+          <X />
+        </button>
+      </header>
+      <div className="modal-body">{children}</div>
+      {footer && <div className="modal-foot">{footer}</div>}
+      <Toast />
+    </dialog>
   );
 }
 export function Empty({ children }: { children: ReactNode }) {
@@ -381,7 +471,7 @@ export function Tabs({
   );
 }
 
-export type Protocol = "mock" | "cli" | "acp" | "ma_openapi";
+export type Protocol = "app_server" | "mock" | "cli" | "acp" | "ma_openapi";
 export type CLIMode = "oneshot_exec" | "stream_json_daemon";
 export type ModelSlots = { reply_model: string; graph_model: string };
 export type ModelSource =
@@ -472,6 +562,20 @@ export type HandshakeResult = {
   };
 };
 export type AgentItem = ModelSlots & {
+  probe_source:
+    | "configured"
+    | "path"
+    | "openbot_runtime"
+    | "chatgpt_app"
+    | "common_dir"
+    | "builtin"
+    | "cloud"
+    | "none";
+  auth_status:
+    "available" | "unknown" | "unauthenticated" | "broken" | "uninstalled";
+  auth_detail: string;
+  app_server_command: string[];
+  checked_locations: string[];
   model_catalog: (CatalogInfo & { available_models_count: number }) | null;
   id: string;
   display_name: string;
@@ -530,9 +634,13 @@ export const statusLabels: Record<Lifecycle, string> = {
 export function protocolLabel(protocol: Protocol, mode?: CLIMode | null) {
   if (protocol === "cli" && mode)
     return mode === "oneshot_exec" ? "CLI · 单次" : "CLI · 常驻";
-  return { acp: "ACP", cli: "CLI", ma_openapi: "MA OpenAPI", mock: "Mock" }[
-    protocol
-  ];
+  return {
+    app_server: "App Server",
+    acp: "ACP",
+    cli: "CLI",
+    ma_openapi: "MA OpenAPI",
+    mock: "Mock",
+  }[protocol];
 }
 export function ProtocolTag({
   protocol,
@@ -546,7 +654,13 @@ export function ProtocolTag({
   return (
     <Tag
       color={
-        { acp: "purple", cli: "blue", ma_openapi: "teal", mock: "" }[protocol]
+        {
+          app_server: "purple",
+          acp: "purple",
+          cli: "blue",
+          ma_openapi: "teal",
+          mock: "",
+        }[protocol]
       }
     >
       {selected && <Check size={13} />}
@@ -576,7 +690,13 @@ export function ModelTags({ agent }: { agent: ModelSlots }) {
   );
 }
 
-export function RunningAgent({ agent }: { agent: ActiveAgentSummary }) {
+export function RunningAgent({
+  agent,
+  icon,
+}: {
+  agent: ActiveAgentSummary;
+  icon?: ReactNode;
+}) {
   const [now, tick] = useState(Date.now());
   useEffect(() => {
     const timer = window.setInterval(() => tick(Date.now()), 1000);
@@ -593,7 +713,7 @@ export function RunningAgent({ agent }: { agent: ActiveAgentSummary }) {
   return (
     <div className="host-summary">
       <div className="row wrap">
-        <span className="dot" />
+        {icon ?? <span className="dot" />}
         <b>{agent.display_name}</b>
         <ProtocolTag protocol={agent.protocol} mode={agent.cli_mode} />
         {agent.protocol === "ma_openapi" && (
@@ -809,11 +929,7 @@ export type ECParseJsonResult = {
   config?: ECImportCandidate;
 };
 export type ECOAuthState =
-  | "not_configured"
-  | "unauthorized"
-  | "authorizing"
-  | "authorized"
-  | "expired";
+  "not_configured" | "unauthorized" | "authorizing" | "authorized" | "expired";
 
 export type ECOAuthStatus = {
   managed_by: "twinforge";

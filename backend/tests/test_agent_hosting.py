@@ -111,6 +111,8 @@ elif "acp" in args or "--acp" in args:
             for text in scenario.get("chunks", ['{"action":"reply",','"reply_text":"verified"}']):
                 emit({"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":text}}}})
             result(i,{"stopReason":"end_turn"})
+elif args==["login","status"]:
+    print("unknown")
 elif MODE=="exit":
     sys.exit(1)
 else:
@@ -671,11 +673,11 @@ def test_migrate_v1_and_reject_downgrade(tmp_path):
     assert store.bindings()["dingtalk"]["agent_id"] == "agy"
     assert store.path.stat().st_mode & 0o777 == 0o600
     with store.write() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
         assert store.configs()["agy"]["reply_model"] == "custom"
         assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
-        db.execute("PRAGMA user_version=4")
+        db.execute("PRAGMA user_version=5")
     with pytest.raises(RuntimeError):
         HostingStore(tmp_path, "default")
 
@@ -1501,7 +1503,7 @@ def test_t39_migrate_v2_repeat(tmp_path, partial):
     store = HostingStore(tmp_path, "default")
     with store.write() as db:
         _migrate_v3(db)
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
     row = store.configs()["agy"]
     assert row["reply_model"] == row["model"] == "legacy-pro"
     assert row["graph_model"] == "" and row["model_catalog"] == {}

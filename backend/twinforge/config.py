@@ -39,7 +39,7 @@ AgentName = Literal[
     "mock",
     "qwenwork-ma",
 ]
-ProtocolType = Literal["acp", "cli", "mock", "ma_openapi"]
+ProtocolType = Literal["acp", "app_server", "cli", "mock", "ma_openapi"]
 ModelRole = Literal["reply", "recall", "graph"]
 ModelListSource = Literal[
     "acp_protocol",
@@ -231,6 +231,27 @@ class AgentLinkInput(Config):
         self.model = self.reply_model
         if (self.protocol == "cli") != (self.cli_mode is not None):
             raise ValueError("仅 CLI 协议必须指定运行模式")
+        if self.protocol == "app_server" and any(
+            arg.startswith(
+                (
+                    "-c",
+                    "--config",
+                    "--enable",
+                    "--disable",
+                    "--listen",
+                    "--log-dir",
+                    "--profile",
+                    "-p",
+                    "--dangerously",
+                    "--yolo",
+                    "--cd",
+                    "-C",
+                    "--add-dir",
+                )
+            )
+            for arg in self.command_args
+        ):
+            raise ValueError("不能覆盖只读会话的隔离参数")
         if self.protocol == "ma_openapi":
             if (
                 not self.workspace_id

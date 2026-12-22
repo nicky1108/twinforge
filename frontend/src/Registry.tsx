@@ -199,7 +199,9 @@ function Editor({
           </label>
         )}
         <p>凭据只填环境变量引用。编译预览不会启动任何外部服务。</p>
-        <button className="primary">保存注册项</button>
+        <div className="modal-sticky-actions">
+          <button className="primary">保存注册项</button>
+        </div>
       </form>
     </Modal>
   );

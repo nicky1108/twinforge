@@ -2,11 +2,11 @@
 
 import asyncio
 import os
-import shutil
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from uuid import uuid4
 
 from twinforge.config import (
     MA_BASE_URL,
@@ -20,7 +20,8 @@ from twinforge.config import (
 from twinforge.storage import HostingError, TwinAgentAlreadyRunningError, now_ms
 
 from .acp import ACPClient, diagnostic_message, finish, probe_acp_initialize
-from .base import AgentBackend, MockBackend, WorkerClosedError, model_slot
+from .base import AgentBackend, AgentRequest, MockBackend, WorkerClosedError, model_slot
+from .codex_app_server import CodexAppServerBackend, probe_codex_app_server
 from .ma_openapi import MA_ID, MAOpenAPIClient, MAOpenAPIError, resolve_ma_token, verify_ma_connection
 from .models import ModelCatalogResult, discover_models, unavailable
 from .probe import (
@@ -28,6 +29,7 @@ from .probe import (
     NAMES,
     TEMPLATES,
     CapabilityProbe,
+    discover_candidates,
     discovery_environment,
     environment,
     executable,
@@ -211,6 +213,17 @@ class AgentHostManager:
             return None
         aid = row["agent_id"]
         return {
+            **self.probe.results[aid].model_dump(
+                include={
+                    "path",
+                    "version",
+                    "probe_source",
+                    "auth_status",
+                    "auth_detail",
+                    "checked_locations",
+                    "app_server_command",
+                }
+            ),
             "id": aid,
             "display_name": NAMES[aid],
             "status": "running",
@@ -284,9 +297,13 @@ class AgentHostManager:
         }
 
     def _binary(self, aid, path):
+        cap = self.probe.results[aid]
         if path:
             return executable(path)
-        return executable(self.probe.results[aid].path) or executable(shutil.which(BINARIES[aid]))
+        if binary := executable(cap.path):
+            return binary
+        candidates, _ = discover_candidates(aid, BINARIES[aid])
+        return candidates[0].path if candidates and cap.auth_status != "broken" else None
 
     def _paths(self, aid, workdir):
         folder = self.probe.folder / aid / "im_reply"
@@ -403,7 +420,9 @@ class AgentHostManager:
             link.graph_model,
         )
         cap = self.probe.results[aid]
-        allowed = {"mock": ["mock"], MA_ID: ["ma_openapi"]}.get(aid, ["acp", "cli"])
+        allowed = {"mock": ["mock"], MA_ID: ["ma_openapi"], "codex": ["app_server", "acp", "cli"]}.get(
+            aid, ["acp", "cli"]
+        )
         protocol = link.protocol
         response = {
             "ok": True,
@@ -468,14 +487,42 @@ class AgentHostManager:
 
         started = time.monotonic()
         try:
-            binary = self._binary(aid, link.binary_path)
+            if aid == "codex" and not link.binary_path and not executable(cap.path):
+                # The CLI may have been installed since startup. Validate all candidates in order.
+                cap = await self.probe.probe(aid, BINARIES[aid], passthrough=link.env_passthrough)
+                binary = cap.path
+            else:
+                binary = self._binary(aid, link.binary_path)
             if not binary:
                 raise failed("未找到可执行文件", stderr_tail="")
             folder, cwd = self._paths(aid, link.workdir)
             env = environment(folder, link.env_passthrough)
             item = self.probe.item(aid, binary)
+            if link.binary_path:
+                item.probe_source = "configured"
+                item.checked_locations = list(dict.fromkeys(["手动路径", *cap.checked_locations]))
+            elif cap.path == binary:
+                item.probe_source = cap.probe_source
+                item.checked_locations = cap.checked_locations
+            else:
+                candidates, item.checked_locations = discover_candidates(aid, BINARIES[aid])
+                item.probe_source = next(
+                    (c.probe_source for c in candidates if c.path == binary), "none"
+                )
             ok, help_text, stderr = await self.probe.inspect(item, cwd, env)
-            if protocol == "cli":
+            if item.reason:
+                raise failed("CLI 版本或帮助探测失败", stderr_tail="")
+            await self.probe.login_status(item, cwd, link.env_passthrough)
+            if protocol == "app_server":
+                if not item.app_server_command:
+                    raise unsupported()
+                try:
+                    response["handshake"] = await probe_codex_app_server(
+                        binary, cwd, link.command_args, link.env_passthrough, self._process_factory
+                    )
+                except (OSError, ValueError, RuntimeError, TypeError):
+                    raise failed("Codex App Server 握手超时或失败") from None
+            elif protocol == "cli":
                 if not ok:
                     raise failed("CLI 版本或帮助探测失败", stderr_tail=stderr)
                 if link.cli_mode not in item.supported_cli_modes:
@@ -530,12 +577,19 @@ class AgentHostManager:
             verified, inspected = await self._verify(aid, link)
             acp_meta = {}
             ma_meta = {}
-            if link.protocol in ("acp", "cli"):
-                link = link.model_copy(update={"binary_path": verified["binary_path"]})
+            if link.protocol in ("acp", "cli", "app_server"):
+                # Keep automatic App Server discovery dynamic across runtime upgrades.
+                if link.protocol != "app_server" or link.binary_path:
+                    link = link.model_copy(update={"binary_path": verified["binary_path"]})
                 if link.protocol == "acp":
                     acp_meta = {**verified["handshake"], "command": verified["acp_command"]}
                 cap = self.probe.results[aid]
-                if cap.path != link.binary_path or not cap.available or link.protocol == "acp":
+                if (
+                    cap.path != link.binary_path
+                    or not cap.available
+                    or aid == "codex"
+                    or link.protocol == "acp"
+                ):
                     self.probe.results[aid] = inspected
                     self.store.save_snapshots([inspected])
             elif link.protocol == "ma_openapi":
@@ -545,6 +599,67 @@ class AgentHostManager:
             verified.pop("model_catalog", None)
             self._state_event(aid)
             return {"agent": self.item(aid), "handshake": verified, "model_catalog": catalog}
+
+    async def smoke_test(self, aid):
+        row = self._row(aid, linked=True)
+        cap = self.probe.results[aid]
+        started = time.monotonic()
+        result = {
+            "ok": False,
+            "twin_id": self.twin_id,
+            "agent_id": aid,
+            "protocol": row["protocol"],
+            "model_used": "",
+            "reply_preview": "",
+            "auth_status": cap.auth_status,
+            "probe_source": cap.probe_source,
+            "error": "",
+        }
+        handle = self._handles.get(aid)
+        transport = None
+        try:
+            async with asyncio.timeout(min(row["timeout_sec"], 30.0)):
+                if aid == "codex" and cap.auth_status == "unauthenticated":
+                    raise RuntimeError("Codex 未登录，请在终端执行 codex login")
+                transport = handle.transport if handle else await self._launch(row, temporary=True)
+                request = AgentRequest(
+                    trace_id=f"smoke-{uuid4().hex[:12]}",
+                    workspace_id=self.twin_id,
+                    agent_id=aid,
+                    role="im_reply",
+                    model_role="reply",
+                    model_override=resolve_model_for_role(row, "reply"),
+                    user_payload="请用一句简短中文回复：连接正常。",
+                    context_blocks=[],
+                    tool_policy="none",
+                    mcp_policy=None,
+                )
+                task = asyncio.create_task(transport.generate(request))
+                if handle:
+                    handle.requests.add(task)
+                try:
+                    reply = await task
+                finally:
+                    if handle:
+                        handle.requests.discard(task)
+                if reply.action != "reply" or not reply.reply_text.strip():
+                    raise RuntimeError("Agent 未返回有效回复")
+                env = discovery_environment([*row["env_passthrough"], row["ma_token_env_var"]])
+                result.update(
+                    ok=True,
+                    reply_preview=diagnostic_message(reply.reply_text, env)[:120],
+                    model_used=diagnostic_message(reply.model_used, env)[:120],
+                )
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            result["error"] = _generation_error(exc, transport)
+        finally:
+            if not handle and transport:
+                await finish(transport.close())
+        return {
+            **result,
+            "checked_at_ms": now_ms(),
+            "latency_ms": round((time.monotonic() - started) * 1000),
+        }
 
     async def unlink(self, aid, force=False):
         async with self._lifecycle_lock:
@@ -557,7 +672,7 @@ class AgentHostManager:
             self._state_event(aid)
             return {"ok": True, "agent_id": aid, "status": status, "unbound_connectors": removed}
 
-    async def _launch(self, row):
+    async def _launch(self, row, *, temporary=False):
         aid = row["agent_id"]
         if row["protocol"] == "mock":
             return MockBackend()
@@ -570,11 +685,23 @@ class AgentHostManager:
                 **config,
                 max_turns=row["max_turns"],
                 timeout_sec=row["timeout_sec"],
-                on_action=self._on_action,
-                on_error=lambda message: self._set_error(aid, message),
+                on_action=None if temporary else self._on_action,
+                on_error=None if temporary else lambda message: self._set_error(aid, message),
                 use_sse=os.getenv("TWINFORGE_MA_SSE") == "1",
             )
         binary = self._binary(aid, row["binary_path"])
+        if aid == "codex":
+            cap = self.probe.results[aid]
+            if not binary or cap.path != binary:
+                cap = await self.probe.probe(
+                    aid, BINARIES[aid], row["binary_path"], row["env_passthrough"]
+                )
+                if not temporary:
+                    self.probe.results[aid] = cap
+                    self.store.save_snapshots([cap])
+                binary = cap.path
+            if row["protocol"] == "app_server" and not cap.app_server_command:
+                raise RuntimeError("未找到可用的 Codex App Server")
         if not binary:
             raise RuntimeError("未找到可执行文件")
         folder, cwd = self._paths(aid, row["workdir"])
@@ -592,6 +719,15 @@ class AgentHostManager:
                 handle.exit_error = _generation_error(exc, handle.transport)
                 self._set_error(aid, handle.exit_error)
 
+        if row["protocol"] == "app_server":
+            return CodexAppServerBackend(
+                binary,
+                settings,
+                cwd,
+                row["command_args"],
+                row["env_passthrough"],
+                self._process_factory,
+            )
         if row["protocol"] == "acp":
             args = row["acp_meta"].get("command") or self.probe.results[aid].acp_command
             if not args:
@@ -604,7 +740,7 @@ class AgentHostManager:
                 name=aid,
                 mcp_policy_provider=lambda: self.enterprise_context,
                 process_factory=self._process_factory,
-                on_worker_failure=worker_failed,
+                on_worker_failure=None if temporary else worker_failed,
             )
         else:
             transport = CLIBackend(
@@ -617,9 +753,9 @@ class AgentHostManager:
                 workdir=cwd,
                 env_passthrough=row["env_passthrough"],
                 process_factory=self._process_factory,
-                on_rotate=lambda pid: self._rotation(aid, pid),
+                on_rotate=None if temporary else lambda pid: self._rotation(aid, pid),
                 mcp_policy_provider=lambda: self.enterprise_context,
-                on_worker_failure=worker_failed,
+                on_worker_failure=None if temporary else worker_failed,
             )
         await transport.start()
         return transport

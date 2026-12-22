@@ -16,7 +16,7 @@ from twinforge.context.sections import first, sections
 from twinforge.context.style import habit_views, sanitize_style_text
 from twinforge.context.workbench import build_workbench, relation_label, resolve_owner
 from twinforge.privacy import redact, scopes
-from twinforge.storage import Database, now_ms
+from twinforge.storage import Database, now_ms, pagination_meta
 from twinforge.storage.fts import expression, terms
 
 PREDICATES = (
@@ -288,7 +288,7 @@ class ContextEngine(Database):
             (now_ms() - RETENTION_MS,),
         )
 
-    def workbench(self, audit=None):
+    def workbench(self, audit=None, *, full_ledger=False):
         # Keep the Markdown reads on one snapshot even if a rebuild commits mid-request.
         config = self.config
         with self.connect() as db:
@@ -303,7 +303,23 @@ class ContextEngine(Database):
             recent = self.list_ledger_signals()
             if audit:
                 recent.extend(legacy_signals(audit))
-        return build_workbench(entities, edges, profile, meta, config, external, recent)
+        return build_workbench(
+            entities, edges, profile, meta, config, external, recent, full_ledger=full_ledger
+        )
+
+    def ledger_page(self, bucket, *, page, page_size, audit=None):
+        board = self.workbench(audit, full_ledger=True)
+        meta, ledger = board["ledger_meta"], board["ledger"]
+        items = ledger[bucket]
+        offset = (page - 1) * page_size
+        return {
+            "bucket": bucket,
+            "items": items[offset : offset + page_size],
+            **pagination_meta(len(items), page=page, page_size=page_size, offset=offset),
+            "bucket_totals": meta["bucket_totals"],
+            "sources": meta["sources"],
+            "updated_at": ledger["updated_at"],
+        }
 
     def _owner(self, db):
         people = [

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Activity,
@@ -20,7 +20,18 @@ import {
   Server,
   X,
 } from "lucide-react";
-import { api, Modal, notify, Toast, url, useData, workspace } from "./ui";
+import {
+  api,
+  parseHash,
+  Health,
+  trapFocus,
+  Modal,
+  notify,
+  Toast,
+  url,
+  useData,
+  workspace,
+} from "./ui";
 import Dashboard from "./Dashboard";
 import Connectors from "./Connectors";
 import Agents from "./Agents";
@@ -110,7 +121,6 @@ function Workspaces() {
           <button
             onClick={() => {
               show(true);
-              toggle(false);
             }}
           >
             <Plus size={15} />
@@ -151,7 +161,9 @@ function Workspaces() {
               本地图谱目录
               <input name="vault_path" placeholder="留空使用示例图谱" />
             </label>
-            <button className="primary">创建并切换</button>
+            <div className="modal-sticky-actions">
+              <button className="primary">创建并切换</button>
+            </div>
           </form>
         </Modal>
       )}
@@ -160,22 +172,51 @@ function Workspaces() {
 }
 
 function App() {
-  const [path, change] = useState(location.hash.slice(1));
+  const [{ route, params }, change] = useState(() => parseHash());
+  const menuBtnRef = useRef<HTMLButtonElement>(null);
+  const asideRef = useRef<HTMLElement>(null);
+  const mainRef = useRef<HTMLElement>(null);
+  const navigating = useRef(false);
   const [menu, toggle] = useState(false);
   const [compact, collapse] = useState(false);
   const [rotating, setSpin] = useState(false);
   const { connected, rev, refresh } = useEvents();
+  const [health] = useData<Pick<Health, "version">>("health");
+  useLayoutEffect(() => {
+    if (!menu) return;
+    const main = mainRef.current!;
+    navigating.current = false;
+    asideRef.current
+      ?.querySelector<HTMLElement>('[aria-label="关闭菜单"]')
+      ?.focus();
+    main.inert = true;
+    main.setAttribute("aria-hidden", "true");
+    const mq = matchMedia("(max-width: 960px)");
+    const resized = () => {
+      if (!mq.matches) toggle(false);
+    };
+    mq.addEventListener("change", resized);
+    return () => {
+      mq.removeEventListener("change", resized);
+      main.inert = false;
+      main.removeAttribute("aria-hidden");
+      if (!navigating.current)
+        menuBtnRef.current?.focus({ preventScroll: true });
+    };
+  }, [menu]);
   useEffect(() => {
     function onHash() {
-      change(location.hash.slice(1));
+      const next = parseHash();
+      navigating.current = true;
+      change(next);
       toggle(false);
-      window.scrollTo(0, 0);
+      if (!next.params.get("focus")) window.scrollTo(0, 0);
     }
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
   const [key, label, , Page] =
-    navigation.find((n) => n[0] === path) || navigation[0];
+    navigation.find((n) => n[0] === route) || navigation[0];
   return (
     <div
       className={
@@ -184,7 +225,16 @@ function App() {
     >
       <Toast />
       {menu && <div className="shade" onClick={() => toggle(false)} />}
-      <aside>
+      <aside
+        ref={asideRef}
+        onKeyDown={(e) => {
+          if (!menu || document.querySelector("dialog[open]")) return;
+          if (e.key === "Escape") {
+            e.preventDefault();
+            toggle(false);
+          } else trapFocus(e.currentTarget, e);
+        }}
+      >
         <div className="brand">
           <img src="/mark.svg" width="34" alt="" />
           TwinForge
@@ -206,7 +256,11 @@ function App() {
               <a
                 href={"#" + id}
                 className={id === key ? "active" : ""}
-                onClick={() => toggle(false)}
+                onClick={() => {
+                  navigating.current = true;
+                  toggle(false);
+                  if (location.hash === "#" + id) window.scrollTo(0, 0);
+                }}
               >
                 <Icon />
                 {name}
@@ -217,16 +271,19 @@ function App() {
         <div className="sidefoot">
           <Server />
           <div>
-            本地守护进程<small>TwinForge v0.1.0</small>
+            本地守护进程
+            <small>TwinForge v{health?.version || __APP_VERSION__}</small>
           </div>
           <span className={connected ? "dot" : "dot off"} />
         </div>
       </aside>
-      <main>
+      <main ref={mainRef}>
         <div className="topbar">
           <div className="row">
             <button
               className="mobile icon ghost"
+              ref={menuBtnRef}
+              aria-expanded={menu}
               aria-label="展开菜单"
               onClick={() => toggle(true)}
             >
@@ -247,7 +304,7 @@ function App() {
           <div className="row">
             <span className={"live " + (connected ? "" : "offline")}>
               {connected ? <Radio size={16} /> : <Activity size={16} />}
-              {connected ? "实时连接" : "重新连接中"}
+              {connected ? "事件流已连接" : "事件流重连中"}
             </span>
             <i />
             <button
@@ -265,7 +322,7 @@ function App() {
           </div>
         </div>
         <article>
-          <Page rev={rev} />
+          <Page rev={rev} params={params} />
         </article>
       </main>
     </div>

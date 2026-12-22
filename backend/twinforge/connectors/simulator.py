@@ -46,7 +46,8 @@ def _decode_image(value, config):
 class Simulator(IMConnector):
     def __init__(self, workspace_id="default"):
         super().__init__(workspace_id)
-        self.history = deque(maxlen=300)
+        self.history = deque(maxlen=500)
+        self._seq = 0
         self.connected = True
         self._staged_media = {}
 
@@ -170,13 +171,26 @@ class Simulator(IMConnector):
             blocks=([ContentBlock(text=text)] if text else []) + list(images),
         )
 
+    def history_page(self, conversation_id, limit=None, before_seq=None):
+        history = [item for item in self.history if item["conversation_id"] == conversation_id]
+        earlier = [item for item in history if before_seq is None or item["seq"] < before_seq]
+        items = earlier[-limit:] if limit else earlier
+        return {
+            "items": items,
+            "total": len(history),
+            "has_more": len(items) < len(earlier),
+            "next_before_seq": items[0]["seq"] if items and (limit or before_seq) else None,
+        }
+
     def observe(self, e):
         super().observe(e)
         role = {"read_receipt": "read", "message_recalled": "recall"}.get(
             e.event_kind, "reply" if e.is_from_owner else "inbound"
         )
+        self._seq += 1
         self.history.append(
             {
+                "seq": self._seq,
                 "role": role,
                 "conversation_id": e.conversation_id,
                 "message_id": e.message_id,
@@ -189,8 +203,10 @@ class Simulator(IMConnector):
 
     async def send_reply(self, message):
         msg_id = f"sim-out-{message.idempotency_key[:12]}"
+        self._seq += 1
         self.history.append(
             {
+                "seq": self._seq,
                 "role": "assistant",
                 "message_id": msg_id,
                 "text": message.text,

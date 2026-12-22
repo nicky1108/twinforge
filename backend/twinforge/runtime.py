@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import yaml
 
+from twinforge import __version__
 from twinforge.agents import AgentHostManager, AgentRequest, AgentRouter
 from twinforge.agents.acp import finish
 from twinforge.config import (
@@ -410,6 +411,7 @@ class Runtime:
 
     def health(self):
         return {
+            "version": __version__,
             "status": "ok",
             "twin_id": self.ws.workspace_id,
             "active_agent": self.hosting.active_agent(),

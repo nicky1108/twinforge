@@ -21,7 +21,7 @@ import {
 } from "lucide-react";
 import { api, Loading, query, Tag, useData } from "../ui";
 import { Canvas, MapNode, Overlay, type Size } from "./Canvas";
-import { short } from "./Maps";
+import { roleColor, short } from "./Maps";
 import {
   kinds,
   type Branch,
@@ -216,7 +216,7 @@ function DetailHeader({
 
 function Avatar({ person }: { person: Participant }) {
   return (
-    <span className="graph-avatar" style={{ background: person.color }}>
+    <span className="graph-avatar" style={{ background: roleColor(person) }}>
       {person.initial}
     </span>
   );
@@ -238,7 +238,7 @@ function PersonContent({
             <h2>
               {person.name}
               <span className="tag">
-                <i style={{ background: person.color }} />
+                <i style={{ background: roleColor(person) }} />
                 {person.role_label}
               </span>
             </h2>
@@ -305,11 +305,19 @@ export function EntityDialog({
 }
 
 const branches = {
-  milestones: { label: "里程碑", color: "#4587ee", icon: Flag },
-  decisions: { label: "决策", color: "#8b6cf7", icon: GitBranch },
-  risks: { label: "风险", color: "#e86373", icon: TriangleAlert },
-  tasks: { label: "事项", color: "#e5a339", icon: ListChecks },
-  participants: { label: "参与人", color: "#20b68b", icon: UsersRound },
+  milestones: { label: "里程碑", color: "var(--status-blue-fg)", icon: Flag },
+  decisions: {
+    label: "决策",
+    color: "var(--status-purple-fg)",
+    icon: GitBranch,
+  },
+  risks: { label: "风险", color: "var(--status-red-fg)", icon: TriangleAlert },
+  tasks: { label: "事项", color: "var(--status-orange-fg)", icon: ListChecks },
+  participants: {
+    label: "参与人",
+    color: "var(--status-green-fg)",
+    icon: UsersRound,
+  },
 };
 const keys = Object.keys(branches) as Branch[];
 type Selection = Branch | "overview";
@@ -357,7 +365,7 @@ function BranchCard({ page, branch }: { page: Project; branch: Branch }) {
       {branch === "participants" && rows.length ? (
         page.participants.slice(0, 6).map((p, i) => (
           <g key={p.id} transform={`translate(${-70 + i * 27},16)`}>
-            <circle r={17} strokeWidth={2} stroke="white" fill={p.color} />
+            <circle r={17} strokeWidth={2} stroke="white" fill={roleColor(p)} />
             <text fill="white" y={5} fontSize={14}>
               {p.initial}
             </text>
@@ -374,7 +382,13 @@ function BranchCard({ page, branch }: { page: Project; branch: Branch }) {
           >
             {short(rows[0]?.title || "暂无记录", 12)}
           </text>
-          <text x={-85} y={34} fontSize={12} fill="#7a859b" textAnchor="start">
+          <text
+            x={-85}
+            y={34}
+            fontSize={12}
+            fill="var(--gray)"
+            textAnchor="start"
+          >
             {branch !== "participants" &&
               short(page[branch][0]?.summary || "", 14)}
           </text>
