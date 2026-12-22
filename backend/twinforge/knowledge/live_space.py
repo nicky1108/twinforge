@@ -5,6 +5,7 @@ import re
 import time
 from collections import Counter
 from collections.abc import Sequence
+from html import unescape
 from itertools import zip_longest
 from urllib.parse import unquote, urlsplit
 
@@ -25,9 +26,22 @@ _CHAT = re.compile(
     re.IGNORECASE,
 )
 _NOISE = re.compile(r"https?://[^\s，。！？]+|@[^\s，。！？,!?]+|\[(?:图片|语音|引用)\]", re.IGNORECASE)
+# Leave question phrases for _FILLER. A bare 有 may also be part of 专有云, 国有企业, etc.
+_HAS_QUESTION = r"有(?:没有)?(?:哪些|什么样?|啥)|有没有"
+_IN_CONTEXT = re.compile(
+    r"(?<![现存所正])在(?!线)([\w .+-]{1,24}?)"
+    rf"(?:(?={_HAS_QUESTION}|的|落地)|"
+    r"(?:(?<=[中全外]国)|(?<![私专公国所现原已独特]))有(?![限效序机]))"
+)
 _FILLER = re.compile(
-    r"请问一下|请问|我想了解一下|麻烦问下|帮我查一下|有没有|发我一份|给我看看|能不能|可以吗|"
-    r"是什么|怎么样|有哪些|谢谢|一下|这个|那个|[哈呀呢吗的]"
+    r"你好|您好|谢谢|多谢|麻烦[您你]?|请问(?:一下|下)?|我?想(?:问问?|了解|咨询)(?:一下|下)?|"
+    r"(?:问|了解|咨询)(?:一下|下)|(?:帮我|帮忙)(?:查|找|搜|看)(?:一下|下)?|"
+    r"(?:有没有|有)?(?:相关)?资料(?=\s*(?:可以|可否|能|发|给))|"
+    r"可不可以|可以|可否|能不能|能否|[请能]?(?:发给?我|给我发?)(?:一份|一下)?(?:看看|看一下)?|"
+    rf"现在(?={_HAS_QUESTION})|存在的|涉及哪些|{_HAS_QUESTION}|"
+    r"是什么|怎么样?|如何|效果|关于|一下|这个|那个|以及|"
+    r"(?<![涉普波提触])及(?![时格早])|(?<![参赋授给赠])与(?!会)|(?<![中饱总求亲温])和(?![谐睦])|"
+    r"(?:(?<=项目|目标)|(?<![目标美]))的(?![确士])|[哈呀呢吗啊吧嘛哦啦么]+(?![\u4e00-\u9fff])"
 )
 _STEMS = {
     "连锁门店": "连锁",
@@ -38,13 +52,55 @@ _STEMS = {
     "解决方案": "方案",
     "产品白皮书": "白皮书",
     "竞品对比": "竞品",
+    "落地情况": "落地",
 }
+_TOPIC = re.compile(
+    r"产品功能|(?<![很更许诸])多功能|(?<!安)全功能|(?<!提)高功能|功能|案例|方案|白皮书|话术|竞品"
+)
 _COMPOUND = re.compile(
-    r"[\u4e00-\u9fff]{2}(?:门店|行业|场景|方案|案例|产品|系统|平台|服务|管理|客户|能力|模块|文档|资料|手册|白皮书)"
+    r"(?![所现原已]有)[\u4e00-\u9fff]{2}"
+    r"(?:门店|行业|场景|产品|系统|平台|服务|管理|客户|能力|模块|文档|资料|手册)"
 )
 _TERMS = re.compile(r"v?\d+(?:\.\d+)+|[a-z][a-z0-9.+-]{1,24}|[\u4e00-\u9fff]+", re.IGNORECASE)
+_VERSION = re.compile(r"v?\d+(?:\.\d+)*", re.IGNORECASE)
+_MIN_RETRY_SEC = 0.5
 _NODE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}")
 _DOCS = "https://alidocs.dingtalk.com"
+_MARKDOWN_IMAGE = re.compile(
+    r"!\[(?:[^\[\]\\\n]++|\\.|\[[^\[\]\n]*\])*\]"  # Alt text, including bracketed labels.
+    r"(?:\((?:[^()]++|\([^()]*\))*\)|\[[^\]\n]*\])"  # Inline target (e.g. chart(1).png) or reference.
+)
+# Match complete tags only. Quoted attributes may contain '>', and Markdown may contain
+# literal '<', autolinks and generic types such as List<String>.
+_ATTR_VALUE = r"""(?:"[^"]*+"|'[^']*+'|[^\s"'=<>]++)"""
+_ATTRS = rf"(?:\s++[a-z_:][\w.:-]*+(?:\s*+=\s*+{_ATTR_VALUE})?)*+\s*+"
+_HTML = re.compile(
+    r"<!--(?:(?!<!--|-->).)*+-->|"
+    rf"<(?P<raw>script|style){_ATTRS}>(?:(?!</?(?P=raw)[\s>]).)*+</(?P=raw)\s*>|"
+    rf"</?(?P<tag>[a-z][a-z0-9-]*+){_ATTRS}/?>",
+    re.ASCII | re.IGNORECASE | re.DOTALL,
+)
+_BLOCK_TAG = re.compile(
+    r"address|article|aside|blockquote|br|caption|dd|div|dl|dt|fieldset|figcaption|figure|footer|form|"
+    r"h[1-6]|header|hr|li|main|nav|ol|p|pre|section|table|tbody|tfoot|thead|tr|ul"
+)
+_INLINE_TAG = re.compile(
+    r"a|abbr|area|audio|b|base|bdi|bdo|body|button|canvas|cite|code|col|colgroup|data|datalist|del|details|"
+    r"dfn|dialog|em|embed|font|head|html|i|iframe|img|input|ins|kbd|label|legend|link|mark|menu|meta|meter|"
+    r"noscript|object|optgroup|option|output|picture|progress|q|rp|rt|ruby|s|samp|select|slot|small|source|"
+    r"span|strike|strong|sub|summary|sup|svg|template|textarea|time|title|track|u|var|video|wbr"
+)
+_ENTITY = re.compile(r"&#(?:[xX][\da-fA-F]++|\d++);?|&[a-zA-Z]\w*+;", re.ASCII)
+# Allow Unicode filenames and balanced parentheses, but never cross Markdown table separators.
+_URL_CHAR = r"[\w.~:/?#@!$&*+,;=%-]"
+_DATA_URI = re.compile(rf"data:[\w./+;:%=-]*+,{_URL_CHAR}++", re.ASCII | re.IGNORECASE)
+_URL = re.compile(
+    rf"(<)?https?://(?:(?!https?://){_URL_CHAR}|\({_URL_CHAR}*+\)|（{_URL_CHAR}*+）)++(?(1)>)",
+    re.IGNORECASE,
+)
+_SIGNATURE = re.compile(
+    r"[?&](?:amp;)?(?:OSSAccessKeyId|Signature|x-oss-signature)=[!-~]*+", re.IGNORECASE
+)
 
 
 def _clean(text):
@@ -80,20 +136,34 @@ def build_search_query(text: str, spaces: Sequence[LiveKnowledgeSpace] = ()) -> 
     rest = clean
     for word in sorted(set(keywords), key=len, reverse=True):
         rest = re.sub(re.escape(word), " ", rest, flags=re.IGNORECASE)
+    rest = _IN_CONTEXT.sub(r" \1 ", rest)
     rest = _FILLER.sub(" ", rest)
     for compound, stem in _STEMS.items():
         rest = rest.replace(compound, f" {stem} ")
-    rest = _COMPOUND.sub(lambda m: " " + m[0][:2] + " ", rest)
-    terms = _TERMS.findall(rest)
+    # Separate topics before stemming so a suffix cannot consume part of a longer product name.
+    rest = _TOPIC.sub(r" \g<0> ", rest)
+    terms = [word for word in _TERMS.findall(rest) if word not in ("在", "有")]
     ordered = [
         *keywords,
         *(w.rstrip(".") for w in terms if w.isascii()),
-        *(w for w in terms if not w.isascii()),
+        *(w[:2] if _COMPOUND.fullmatch(w) else w for w in terms if not w.isascii()),
     ]
     unique = {}
     for word in ordered:
         unique.setdefault(word.casefold(), word)
     return (" ".join(unique.values())[:100] or clean[:60]).strip()
+
+
+def _retry_query(query):
+    words = query.split()
+    core = [word for word in words if not _VERSION.fullmatch(word)]
+    if len(words) < 2 or not core or core[0].startswith("-"):
+        return ""
+    shorter = core[0]
+    if len(words) > 2 and len(core) > 1:
+        topic = next((w for w in reversed(core[1:]) if _BUSINESS.search(w)), core[1])
+        shorter += " " + topic
+    return "" if is_sensitive_hr_topic(shorter) else shorter
 
 
 def _redacted(text):
@@ -172,10 +242,14 @@ def _document(row, space):
     }
 
 
-def _documents(data, space):
+def _search_rows(data):
     rows = _unwrap(data, ("result", "data", "nodes", "items", "documents", "list"))
     if not isinstance(rows, list):
         raise TypeError("DWS 结果无效")
+    return rows
+
+
+def _documents(rows, space):
     docs = [doc for row in rows if (doc := _document(row, space))]
     return sorted(docs, key=lambda doc: doc["extension"] == "folder")[: space.max_docs]
 
@@ -198,13 +272,63 @@ def _merge(groups, limit):
     return output
 
 
-def _excerpt(data):
-    body = _unwrap(data, ("result", "data", "markdown", "content", "text", "documentContent"))
-    if not isinstance(body, str):
+def _html_separator(match):
+    tag = match["tag"]
+    if not tag:  # Comment, script or style block.
         return ""
-    body = re.sub(r"data:[^\s,]*,[^\s)\"']+", "", body, flags=re.IGNORECASE)
+    tag = tag.lower()
+    if tag in ("td", "th"):
+        return " "
+    if _BLOCK_TAG.fullmatch(tag):
+        return "\n"
+    return "" if _INLINE_TAG.fullmatch(tag) else match[0]
+
+
+def _decode_entity(match):
+    try:
+        return unescape(match[0])
+    except ValueError:  # Numeric character reference exceeds Python's integer conversion limit.
+        return "\ufffd"
+
+
+def _sensitive_body(text):
+    if is_sensitive_hr_topic(text):
+        return True
+    # Check what a more permissive renderer might join, even for tags we preserve in Markdown.
+    if "<" in text:
+        plain = re.sub(r"""<(?:[^<>"']++|"[^"]*+"|'[^']*+')*+>""", "", text)
+        return plain != text and is_sensitive_hr_topic(plain)
+    return False
+
+
+def _remove_signed_url(match):
+    # Signatures use visible ASCII. Keep any adjacent Chinese prose after the last signed field.
+    url = match[0]
+    end = 0
+    for field in _SIGNATURE.finditer(url):
+        end = field.end()
+    return url[end:]
+
+
+def _excerpt(data):
+    source = _unwrap(data, ("result", "data", "markdown", "content", "text", "documentContent"))
+    if not isinstance(source, str):
+        return ""
+    if _sensitive_body(source):
+        return None
+    body = _DATA_URI.sub("", source)
+    # Inspect encoded alt text and attributes before discarding images and tags.
+    decoded = _ENTITY.sub(_decode_entity, body)
+    if decoded != source and _sensitive_body(decoded):
+        return None
+    body = _MARKDOWN_IMAGE.sub("", body)
+    body = _HTML.sub(_html_separator, body)
+    # Decode complete entities without interpreting query parameters like "&notice" as "&not".
+    body = _ENTITY.sub(_decode_entity, body)
+    # Also cover bare signed URLs and Markdown reference definitions.
+    body = _URL.sub(_remove_signed_url, body)
     body = re.sub(r"\n(?:[ \t\r]*\n)+", "\n\n", body)
-    if is_sensitive_hr_topic(body):
+    if body != source and _sensitive_body(body):
         return None
     return _redacted(body.strip())[:1200]
 
@@ -311,7 +435,7 @@ class LiveKnowledgeService:
             ]
             return await cli_manager.run_cli_json(argv, env, timeout=timeout)
 
-        async def search_space(space):
+        async def search_nodes(space, terms, timeout):
             data = await run(
                 space,
                 "wiki",
@@ -320,12 +444,24 @@ class LiveKnowledgeService:
                 "--workspace",
                 space.workspace_url,
                 "--query",
-                rewritten,
+                terms,
                 "--limit",
                 str(space.max_docs),
-                timeout=space.search_timeout_sec,
+                timeout=timeout,
             )
-            return _documents(data, space)
+            return _search_rows(data)
+
+        retry = _retry_query(rewritten)
+
+        async def search_space(space):
+            # Both launches share a deadline. Only a genuine empty result warrants a broader query.
+            async with asyncio.timeout(space.search_timeout_sec) as budget:
+                rows = await search_nodes(space, rewritten, space.search_timeout_sec)
+                if not rows and retry:
+                    remaining = budget.when() - asyncio.get_running_loop().time()
+                    if remaining >= _MIN_RETRY_SEC:
+                        rows = await search_nodes(space, retry, remaining)
+            return _documents(rows, space)
 
         results = await asyncio.gather(*(search_space(s) for s in spaces), return_exceptions=True)
         groups = []

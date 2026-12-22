@@ -12,7 +12,12 @@ from twinforge.agents import AgentResponse
 from twinforge.config import LiveKnowledgeSpace, Settings, Workspace
 from twinforge.connectors import cli_manager
 from twinforge.knowledge import ONLINE, LiveKnowledgeService, is_sensitive_hr_topic
-from twinforge.knowledge.live_space import build_search_query, should_search_live_kb
+from twinforge.knowledge.live_space import (
+    _excerpt,
+    _retry_query,
+    build_search_query,
+    should_search_live_kb,
+)
 
 API = "/api/knowledge/live-spaces"
 DOCS = "https://alidocs.dingtalk.com/i/nodes/"
@@ -126,6 +131,73 @@ def test_trigger_and_compact_query():
     assert len(build_search_query("很长" * 100)) <= 100
 
 
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        (
+            "你好，想了解一下千问办公有哪些产品功能和客户案例，有资料可以发我吗？",
+            "千问办公 产品功能 案例",
+        ),
+        ("千问办公在制造业有什么落地的客户案例吗？效果怎么样？", "千问办公 制造业 落地 案例"),
+        ("您好，我想问一下示例办公在金融行业有落地案例吗？", "示例办公 金融 落地 案例"),
+        ("问一下示例办公产品功能与方案及白皮书，可以给我看看吗？", "示例办公 产品功能 方案 白皮书"),
+        ("了解一下 Alpha v2.5 API 的落地情况如何？发我一份竞品话术吧", "Alpha v2.5 API 落地 竞品 话术"),
+        ("想问问示例办公在制造业有哪些私有化部署方案，能发我么？", "示例办公 制造业 私有化 方案"),
+        ("在线办公有什么样的功能？资料可以发我看看吗？", "在线办公 功能"),
+        ("我想了解下 Alpha 在制造业的方案，可以发给我看一下吗？", "Alpha 制造业 方案"),
+        ("请问千问办公现在有哪些版本和报价？", "千问办公 版本 报价"),
+        ("现在有没有千问办公的客户案例？", "千问办公 案例"),
+        ("千问办公存在的部署问题有哪些方案？", "千问办公 部署问题 方案"),
+        ("千问办公在中国有落地案例吗？", "千问办公 中国 落地 案例"),
+        ("千问办公涉及哪些安全合规标准？", "千问办公 安全合规标准"),
+        ("碳中和行业有没有什么落地方案？", "碳中和行业 落地 方案"),
+        ("千问办公有没有及时响应的售后方案？", "千问办公 及时响应 售后 方案"),
+        ("多部门参与协同办公的方案怎么落地？", "多部门参与协同办公 方案 落地"),
+        ("千问办公多功能白板方案介绍", "千问办公 多功能 白板 方案 介绍"),
+        ("全功能和高功能白板的安全功能", "全功能 高功能 白板 安全 功能"),
+        ("项目目标的更多功能", "项目目标 更多 功能"),
+        ("涉及合规的项目参与及及时响应方案", "涉及合规 项目参与 及时响应 方案"),
+    ],
+)
+def test_conversational_search_query(text, expected):
+    assert should_search_live_kb(text) == (True, "MATCHED")
+    assert build_search_query(text) == expected
+
+
+@pytest.mark.parametrize(
+    "context",
+    [
+        "专有云",
+        "公有云",
+        "私有云",
+        "国有企业",
+        "所有部门",
+        "所有行业",
+        "现有环境",
+        "现有系统",
+        "新能源行业",
+    ],
+)
+def test_search_preserves_context_words(context):
+    assert build_search_query(f"千问办公在{context}有什么部署方案？") == f"千问办公 {context} 部署 方案"
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("请问千问办公现在有哪些版本和报价？", "千问办公 版本"),
+        ("现在有没有千问办公的客户案例？", "千问办公"),
+        ("千问办公涉及哪些安全合规标准？", "千问办公"),
+        ("千问办公 v2.5 有什么新功能？", "千问办公 功能"),
+        ("千问办公 V2", "千问办公"),
+        ("2.5 V2.1", ""),
+        ("Alpha v2.5 部署方案", "Alpha 方案"),
+    ],
+)
+def test_retry_keeps_product_anchor(text, expected):
+    assert _retry_query(build_search_query(text)) == expected
+
+
 def node(uid, ext="adoc", **extra):
     return {"nodeId": uid, "title": "示例-" + uid, "extension": ext, **extra}
 
@@ -136,6 +208,203 @@ def dws(monkeypatch):
     monkeypatch.setattr(cli_manager, "resolve_cli_binary", lambda name: "dws")
     monkeypatch.setattr(cli_manager, "run_cli_json", runner)
     return runner
+
+
+def test_live_search_retry_and_clean_excerpt(client, dws):
+    assert client.post(API, json=SPACE).is_success
+    image = "https://oss.example.org/chart(1).png?Expires=123&OSSAccessKeyId=demo&Signature=fake"
+    body = (
+        f'<span style="color: red">制造业</span>案例\n![图表 [1]]({image} "示意图")\n'
+        f'<img src="{image}"><span>部署周期</span>为两周。<br>{image}'
+    )
+    dws.side_effect = [
+        {"result": {"nodes": []}},
+        {"data": [node("found"), node("private", title="薪酬方案")]},
+        {"result": {"markdown": body}},
+    ]
+    result = client.post(
+        API + "/search",
+        json={
+            "query": "千问办公在制造业有什么落地的客户案例吗？效果怎么样？",
+            "zone": "internal_dm",
+            "bypass_trigger": False,
+        },
+    ).json()
+    first, retry, read = [c.args[0] for c in dws.await_args_list]
+    assert first[first.index("--query") + 1] == result["rewritten_query"] == "千问办公 制造业 落地 案例"
+    assert retry[retry.index("--query") + 1] == "千问办公 案例"
+    assert read[1:3] == ["doc", "read"]
+    assert [item["node_id"] for item in result["items"]] == ["found"]
+    excerpt = result["items"][0]["excerpt"]
+    assert excerpt.split() == ["制造业案例", "部署周期为两周。"]
+    assert excerpt in result["formatted_block"]
+    for fragment in ("oss.example.org", "Expires", "OSSAccessKeyId", "Signature", "<span", "<img"):
+        assert fragment not in str(result)
+
+
+async def test_sensitive_excerpt_blocked_before_and_after_stripping_markup(dws):
+    dws.side_effect = [
+        [node("alt"), node("split")],
+        {"markdown": "![薪酬](image.png)示例"},
+        {"markdown": "薪<span>酬</span>"},
+    ]
+    service = LiveKnowledgeService(Workspace(live_knowledge_spaces=[space()]))
+    result = await service.search("方案")
+    assert not result["items"] and not result["formatted_block"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "版本 <v2.0 升级说明，支持私有化部署和全部核心功能。",
+        "响应时间<v2基准，支持千问办公全部功能，部署周期>1天。",
+        "延迟 < 200ms ... 版本 <v2.0 或 List<String> 支持",
+        "版本 <v2.0\n> 引用说明",
+        f"<{DOCS}abc123>",
+        "<https://example.org/guide?x=1&notice=demo>",
+    ],
+)
+def test_excerpt_preserves_markdown_angle_brackets(body):
+    assert _excerpt(body) == body
+
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        ("|方案图|https://oss.example.org/a.png?Signature=abc|部署周期2周|", "|方案图||部署周期2周|"),
+        (
+            "图：https://oss.example.org/a.png?Signature=abc（见下图）部署周期两周",
+            "图：（见下图）部署周期两周",
+        ),
+        (
+            "详见https://oss.example.org/a.png?Signature=abc这是紧跟的正文，下一句",
+            "详见这是紧跟的正文，下一句",
+        ),
+        ("[图]: https://oss.example.org/chart(1).png?x-oss-signature=fake！正文", "[图]: ！正文"),
+        ("图![示意][1]\n[1]: https://oss.example.org/a?x=1&amp;OSSAccessKeyId=demo", "图\n[1]:"),
+        ("<https://oss.example.org/a?Signature=abc>正文", "正文"),
+        ("图https://oss.example.org/示例(1).png?Signature=abc|周期", "图|周期"),
+        ("图https://oss.example.org/示例（1）.png?Signature=abc之后", "图之后"),
+        ("https://oss.example.org/a?name=示意图&Signature=abc部署", "部署"),
+        (
+            "图一https://oss.example.org/a?Signature=abc图二https://oss.example.org/b?Signature=def正文",
+            "图一图二正文",
+        ),
+        ("|图|data:image/png;base64,ABC|部署周期|", "|图||部署周期|"),
+    ],
+)
+def test_signed_urls_stop_at_markdown_and_text_boundaries(body, expected):
+    assert _excerpt(body) == expected
+
+
+def test_excerpt_strips_real_html_beside_markdown():
+    body = (
+        '版本 <v2.0 <span title="x > y">支持</span>List<String><!-- 说明 -->'
+        "<script>if (a < b) foo()</script><style>div {color: red}</style>&amp;更多"
+    )
+    assert _excerpt(body) == "版本 <v2.0 支持List<String>&更多"
+
+
+def test_invalid_numeric_entity_does_not_hide_following_text():
+    entity = "&#" + "9" * 5000 + ";"
+    assert _excerpt(entity + "部署方案") == "\ufffd部署方案"
+    assert _excerpt(entity + "薪<span>酬</span>") is None
+
+
+def test_excerpt_separates_html_headings_and_table_cells():
+    body = (
+        "<h1>选型</h1><h6>费用</h6><table><tr><th>版本</th><th>价格</th></tr>"
+        "<tr><td>专业版</td><td>按人头</td></tr></table>详情"
+    )
+    assert _excerpt(body).split() == ["选型", "费用", "版本", "价格", "专业版", "按人头", "详情"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "![薪酬](image.png)",
+        "薪<span>酬</span>",
+        "薪<!-- -->酬",
+        "薪![alt](image.png)酬",
+        "<b>&#x85aa;&#x916c;</b>",
+        "薪<td>酬</td>",
+        "版本 <v2.0 薪<span>酬</span>",
+        "薪https://oss.example.org/a?Signature=abc酬",
+        "薪<custom-tag>酬</custom-tag>",
+        '薪<custom-tag title="a > b">酬</custom-tag>',
+        '薪<span data-名称="示例">酬</span>',
+        "薪&lt;span&gt;酬&lt;/span&gt;",
+        "![&#x85aa;&#x916c;](image.png)",
+        "![薪<span>酬</span>](image.png)",
+        "data:image/png;base64,ABC薪酬",
+        "薪data:image/png;base64,ABC酬",
+    ],
+)
+def test_excerpt_rejects_sensitive_content_before_and_after_cleanup(body):
+    assert _excerpt(body) is None
+
+
+async def test_retry_only_empty_space_with_remaining_budget(dws):
+    ws = Workspace(live_knowledge_spaces=[space("hit"), space("empty", search_timeout_sec=2)])
+    calls = []
+
+    async def fake(argv, env, *, timeout):
+        key = argv[argv.index("--workspace") + 1]
+        calls.append((key, argv[argv.index("--query") + 1], timeout))
+        if key == "space-hit":
+            return [node("ok")]
+        await asyncio.sleep(0.02)
+        return {"data": {"items": []}}
+
+    dws.side_effect = fake
+    result = await LiveKnowledgeService(ws).search("Alpha 方案", read_body=False)
+    assert [d["node_id"] for d in result["items"]] == ["ok"] and not result["space_errors"]
+    assert [q for key, q, _ in calls if key == "space-hit"] == ["Alpha 方案"]
+    empty = [(q, timeout) for key, q, timeout in calls if key == "space-empty"]
+    assert [q for q, _ in empty] == ["Alpha 方案", "Alpha"]
+    assert 0 < empty[1][1] < empty[0][1] == 2
+
+
+async def test_skip_retry_when_too_little_budget_remains(dws):
+    async def slow_miss(argv, env, *, timeout):
+        await asyncio.sleep(0.6)
+        return []
+
+    dws.side_effect = slow_miss
+    service = LiveKnowledgeService(Workspace(live_knowledge_spaces=[space(search_timeout_sec=1)]))
+    result = await service.search("Alpha 方案")
+    assert not result["items"] and not result["space_errors"]
+    dws.assert_awaited_once()
+
+
+async def test_stalled_retry_cannot_outlive_space_timeout(dws):
+    async def fake(argv, env, *, timeout):
+        if "Alpha 方案" in argv:
+            return []
+        await asyncio.sleep(60)
+
+    dws.side_effect = fake
+    service = LiveKnowledgeService(Workspace(live_knowledge_spaces=[space(search_timeout_sec=1)]))
+    async with asyncio.timeout(2):
+        result = await service.search("Alpha 方案")
+    assert dws.await_count == 2
+    assert not result["items"] and result["space_errors"][0]["code"] == "SEARCH_TIMEOUT"
+
+
+@pytest.mark.parametrize(
+    "query,response",
+    [
+        ("方案", []),
+        ("薪 示例 资资料", []),  # Dropping the middle term would create a sensitive query.
+        ("Alpha 方案", TimeoutError),
+        ("Alpha 方案", {"success": False, "error": "failed"}),
+        ("Alpha 方案", [node("private", title="薪酬方案")]),
+    ],
+)
+async def test_no_retry_without_safe_shorter_query_or_genuine_miss(dws, query, response):
+    dws.side_effect = [response]
+    result = await LiveKnowledgeService(Workspace(live_knowledge_spaces=[space()])).search(query)
+    assert not result["items"] and dws.await_count == 1
 
 
 async def test_search_concurrent_priority_interleave_filter_and_scope(dws):
@@ -299,6 +568,24 @@ async def settle(runtime):
         await asyncio.gather(*runtime.scheduler.tasks, return_exceptions=True)
 
 
+async def test_simulator_injects_clean_live_document_into_reply_prompt(runtime, dws):
+    runtime.ws.live_knowledge_spaces = [space(topic_keywords=["千问办公"])]
+    dws.side_effect = [
+        [node("guide")],
+        {"markdown": "<span>支持协作编辑</span>![](https://oss.example.org/a.png?Signature=fake)"},
+    ]
+    runtime.router.generate = AsyncMock(return_value=AgentResponse(reply_text="示例回复"))
+    event = runtime.simulator.make(
+        "你好，想了解一下千问办公有哪些产品功能和客户案例，有资料可以发我吗？"
+    )
+    await runtime.scheduler.inbound(event, 0.01)
+    await settle(runtime)
+    assert dws.await_count == 2 and "千问办公 产品功能 案例" in dws.await_args_list[0].args[0]
+    prompt = runtime.router.generate.await_args.args[0].prompt()
+    assert DOCS + "guide" in prompt and "支持协作编辑" in prompt
+    assert "Signature" not in prompt and "<span" not in prompt
+
+
 async def test_parallel_silence_independent_block_no_persistence(runtime, monkeypatch):
     from threading import Event
 
@@ -353,17 +640,21 @@ async def test_live_error_does_not_break_silence(runtime, monkeypatch, slow):
 
 
 @pytest.mark.parametrize("action", ["reply", "read", "recall", "merge"])
-async def test_live_child_reaped_on_cancellation(runtime, tmp_path, action):
+@pytest.mark.parametrize("query", ["产品资料", "Alpha 方案"])
+async def test_live_child_reaped_on_cancellation(runtime, tmp_path, action, query):
     binary = tmp_path / "dws"
     binary.write_text(f"""#!{sys.executable}
-import os, time
+import os, sys, time
 from pathlib import Path
+if sys.argv[sys.argv.index('--query') + 1] == 'Alpha 方案':
+    print('[]')
+    sys.exit()
 Path(__file__ + '.pid').write_text(str(os.getpid()))
 time.sleep(60)
 """)
     binary.chmod(0o700)
     runtime.ws.live_knowledge_spaces = [space()]
-    await runtime.scheduler.inbound(runtime.simulator.make("产品资料"), 4)
+    await runtime.scheduler.inbound(runtime.simulator.make(query), 4)
     path = tmp_path / "dws.pid"
     async with asyncio.timeout(2):
         while not path.is_file() or not path.read_text():
