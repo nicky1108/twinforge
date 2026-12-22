@@ -3,7 +3,6 @@
 import json
 import re
 import secrets
-import time
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -109,7 +108,7 @@ def test_ec_config_and_events(client):
     assert saved.max_calls_per_reply == 2 and saved.denied_mcp_servers == ["contextui"]
     assert not client.get(API + "?workspace=other").json()["enabled"]
     assert client.get(API + "/status?workspace=other").json()["status"] == "disabled"
-    assert client.get(API + "/status").json()["ec_supported_by_active_agent"] is False
+    assert client.get(API + "/status").json()["ec_supported_by_active_agent"] is True
     assert client.put(API, json={}, headers={"origin": "https://example.org"}).status_code == 403
 
 
@@ -216,11 +215,10 @@ def test_permission_denials(fields):
     assert server is None and outcome["outcome"]["optionId"] == "deny"
 
 
-def test_servers_are_opt_in():
-    assert build_acp_mcp_servers(ec(server_url=URL)) == [
-        {"name": "ec-oauth", "type": "http", "url": URL, "headers": []}
-    ]
+def test_acp_never_receives_workspace_servers():
     for policy in (
+        ec(server_url=URL),
+        ec(server_url=URL, auth_type="api_key"),
         None,
         ec(),
         ec(enabled=False, server_url=URL),
@@ -255,20 +253,20 @@ async def test_acp_permission_sessions_and_budget(runtime, tmp_path):
     host = await launch(runtime, tmp_path, ACP, permissions=frames)
     for _ in range(2):
         response = await host.generate("agy", request(policy))
-        assert response.diagnostics["mcp_calls_allowed"] == 2
-        assert response.diagnostics["mcp_calls_denied"] == 7
-        assert response.diagnostics["mcp_servers_used"] == ["ec-oauth"]
+        assert response.diagnostics["mcp_calls_allowed"] == 0
+        assert response.diagnostics["mcp_calls_denied"] == len(frames)
+        assert response.diagnostics["mcp_servers_used"] == []
     for req in (request(policy, text="年度绩效"), request(policy, role="graph_curation")):
         assert (await host.generate("agy", req)).diagnostics["mcp_calls_allowed"] == 0
     changed = await runtime.set_enterprise_context(ec(server_url=URL, pass_server_in_acp_session=False))
-    assert (await host.generate("agy", request(changed))).diagnostics["mcp_calls_allowed"] == 2
+    assert (await host.generate("agy", request(changed))).diagnostics["mcp_calls_allowed"] == 0
     assert (await host.generate("agy", request(policy))).diagnostics["mcp_calls_allowed"] == 0
     log = calls(tmp_path)
     selected = [c["permission"].get("optionId") for c in log if "permission" in c]
-    assert selected[:18] == ["once", "deny", "deny", "deny", "deny", "deny", "once", "deny", None] * 2
-    assert "once" not in selected[18:36]
+    assert selected == (["deny"] * 8 + [None]) * 6
     sessions = [c["params"]["mcpServers"] for c in log if c.get("method") == "session/new"]
-    assert sessions == [build_acp_mcp_servers(policy), [], [], []]
+    assert sessions and all(servers == [] for servers in sessions)
+    assert URL not in str(log)
     transport = host._handles["agy"].transport
     assert (
         transport._turn_mcp_policy is None
@@ -276,15 +274,13 @@ async def test_acp_permission_sessions_and_budget(runtime, tmp_path):
     )
 
 
-async def test_acp_rejected_server_falls_back_without_permissions(runtime, tmp_path):
+async def test_acp_rejected_session_never_retries_with_credentials(runtime, tmp_path):
     policy = await runtime.set_enterprise_context(ec(server_url=URL))
     host = await launch(runtime, tmp_path, ACP, permissions=[permission()], acp_error="unavailable")
-    response = await host.generate("agy", request(policy))
-    assert response.reply_text == "verified" and not response.diagnostics["mcp_calls_allowed"]
-    assert [c["params"]["mcpServers"] for c in calls(tmp_path) if c.get("method") == "session/new"] == [
-        build_acp_mcp_servers(policy),
-        [],
-    ]
+    with pytest.raises(RuntimeError):
+        await host.generate("agy", request(policy))
+    sessions = [c["params"]["mcpServers"] for c in calls(tmp_path) if c.get("method") == "session/new"]
+    assert sessions == [[]]
 
 
 def settings_from(call, runtime):
@@ -298,16 +294,12 @@ def settings_from(call, runtime):
 
 def test_cli_permission_settings():
     allowed = build_agy_mcp_settings(ec(), True)["permissions"]
-    assert allowed["allow"] == [
-        "mcp(ec-oauth:*)",
-        "mcp(ec-oauth/*)",
-        "mcp(mcp_ec-oauth_*)",
-        "mcp(*ec-oauth*)",
-    ]
+    assert allowed["allow"] == []
     assert allowed["deny"] == [
         "Bash",
         "Edit",
         "Write",
+        "mcp(*)",
         "mcp(contextui:*)",
         "mcp(contextui/*)",
         "mcp(mcp_contextui_*)",
@@ -338,15 +330,17 @@ async def test_cli_policy_turn_isolation(runtime, tmp_path, mode):
         await host.generate("agy", req)
     log = [c for c in calls(tmp_path) if "argv" in c]
     assert len(log) == 6
-    for i, entry in enumerate(log):
-        allowed = i in (0, 5)
-        assert settings_from(entry, runtime) == build_agy_mcp_settings(policy, allowed)
-        assert entry["stream"] == (mode == STREAM and allowed)
-        if entry["stream"]:
-            assert entry["pid"] == pid
-        else:
+    for entry in log:
+        assert settings_from(entry, runtime) == build_agy_mcp_settings(policy, False)
+        assert entry["stream"] == (mode == STREAM)
+        if not entry["stream"]:
             gone(entry["pid"])
-    assert host.active_agent()["pid"] == pid
+    if mode == STREAM:
+        pids = [entry["pid"] for entry in log]
+        assert pids[0] == pid and pids[::2] == pids[1::2] and len(set(pids)) == 3
+        assert host.active_agent()["pid"] == pids[-1]
+    else:
+        assert host.active_agent()["pid"] == pid
     assert not host._handles["agy"].transport.active_subprocesses
 
 
@@ -366,207 +360,78 @@ def test_cli_hot_rotation_on_put(client, tmp_path):
     gone(new_pid)
     client.portal.call(host.generate, "agy", request(ec()))
     log = [c for c in calls(tmp_path) if "argv" in c]
-    assert [bool(settings_from(c, runtime)["permissions"]["allow"]) for c in log] == [
-        False,
-        True,
-        False,
-    ]
+    assert len(log) == 3
+    assert all(not settings_from(c, runtime)["permissions"]["allow"] for c in log)
 
 
-def write_json(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data))
-
-
-def test_status_projection_and_no_plaintext(tmp_path, caplog, monkeypatch):
-    from twinforge.knowledge import enterprise_context as module
+def test_status_projection_and_no_plaintext(tmp_path, caplog):
+    from twinforge.knowledge.ec_oauth import ECOAuthManager, ECOAuthTokenRecord
 
     ws = Workspace()
-    root = tmp_path / ".gemini"
+    manager = ECOAuthManager(tmp_path)
 
     def probe():
-        return probe_enterprise_context_status(ws, ACTIVE, home=tmp_path)
+        return probe_enterprise_context_status(ws, ACTIVE, oauth=manager)
 
     assert probe()["status"] == "disabled"
     ws.enterprise_context = ec()
     assert probe()["status"] == "not_configured"
-    assert probe()["mcp_config_found"] is probe()["server_registered_in_agy"] is False
-    private = secrets.token_urlsafe()
-    config = root / "config/mcp_config.json"
-    write_json(
-        config,
-        {
-            "mcpServers": {
-                "ec-oauth": {
-                    "serverUrl": f"https://agent:{private}@mcp.example.org/context?q={private}#ignored",
-                    "headers": {"Authorization": private},
-                    "env": {"example": private},
-                },
-                "contextui": {"env": {"key": private}},
-                "other": {"url": private},
-            }
-        },
-    )
+    ws.enterprise_context = ec(server_url=URL)
     assert probe()["status"] == "needs_reauth"
-    legacy = root / "antigravity/mcp_oauth_tokens.json"
-    write_json(
-        legacy,
-        {
-            URL: {
-                "expires_at": "2020-01-01T00:00:00Z",
-                "access_token": private,
-                "refresh_token": private,
-            }
-        },
-    )
-    before = legacy.read_bytes()
-    expired = probe()
-    assert expired["status"] == "needs_reauth" and expired["token_status"] == "expired"
-    assert expired["token_expires_at"].startswith("2020-01-01")
-    assert expired["resolved_server_url"] == URL and expired["server_registered_in_agy"]
-    assert expired["denied_servers_present_locally"] == ["contextui"]
-    assert len(expired["warnings"]) >= 2 and "重新" in expired["reauth_hint"]
-    assert expired["mcp_config_found"] is True and expired["configured_server_url"] == ""
-    assert expired["connection_state"] == "needs_reauth"
-    assert expired["token_stores"][2]["has_refresh_token"] is True
-    assert not expired["token_stores"][1]["file_exists"]
-    current = root / "antigravity-cli/mcp_oauth_tokens.json"
-    write_json(
-        current,
-        {
-            "tokens": {
-                URL: {"expires_at": int(time.time() + 600) * 1000, "access_token": private},
-                "other": {"expires_at": "2100-01-01", "refresh_token": private},
-            }
-        },
-    )
-
-    # Watch the JSON decoder as well as the response. No credential value should be decoded.
-    original = json.loads
-
-    def check_decode(value):
-        assert private.encode() not in value
-        return original(value)
-
-    write_json(
-        config,
-        {
-            "mcpServers": {
-                "ec-oauth": {
-                    "url": URL,
-                    "headers": {"Authorization": private},
-                    "env": {"example": private},
-                    "access_token": private,
-                },
-                "contextui": {"url": private, "headers": {private: private}},
-                "other": {"serverUrl": private, "env": {private: private}},
-            }
-        },
-    )
-    files = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in (config, current, legacy)}
-    monkeypatch.setattr(module.json, "loads", check_decode)
-    ready = probe()
-    assert ready["status"] == "ready" and ready["token_status"] == "valid"
-    assert ready["connection_state"] == "connected"
-    assert ready["token_stores"][0]["has_refresh_token"] is False
-    assert ready["token_stores"][0]["has_access_token"] is True
-    assert private not in str([expired, ready]) + caplog.text
-    assert before == legacy.read_bytes() and not (root / "antigravity-acp").exists()
-    assert all((p.read_bytes(), p.stat().st_mtime_ns) == snapshot for p, snapshot in files.items())
-
-
-def test_status_api_only_matches_target_and_handles_bad_files(client, tmp_path, caplog, monkeypatch):
-    runtime = client.app.state.runtimes["default"]
-    monkeypatch.setattr(
-        runtime.hosting_store, "running", lambda: {"agent_id": "agy", "protocol": "cli"}
-    )
-    assert client.put(API, json={"enabled": True}).is_success
-    root = tmp_path / ".gemini"
-    config = root / "config/mcp_config.json"
     private = secrets.token_urlsafe()
-    write_json(config, {"mcpServers": {"ec-oauth": {"url": URL, "headers": {"foo": private}}}})
-    store = root / "antigravity-cli/mcp_oauth_tokens.json"
-    write_json(store, {URL + "-other": {"expires_at": time.time() + 120, "access_token": private}})
-    path = API + "/status"
-    assert client.get(path).json()["token_status"] == "missing"
-    write_json(
-        store,
-        {
-            "ec-oauth": {
-                "expires_at": time.time() + 600,
-                "refresh_token": private,
-                "access_token": private,
-            }
-        },
-    )
-    response = client.get(path)
-    assert response.json()["status"] == "ready"
-    assert private not in response.text + caplog.text and URL not in response.text
-    for invalid in ("{", "{}", '"bad"', " " * (2 * 1024 * 1024 + 1)):
-        store.write_text(invalid)
-        assert client.get(path).json()["status"] == "needs_reauth"
-    config.write_text("not json")
-    assert client.get(path).json()["status"] == "not_configured"
-    assert client.get(path).json()["server_registered_in_agy"] is False
+    data = manager._load(ws.enterprise_context)
+    data.token = ECOAuthTokenRecord(access_token=private, expires_at_ms=1)
+    manager._write(data)
+    expired = probe()
+    assert expired["oauth"]["state"] == "expired"
+    assert expired["token_status"] == "expired" and expired["connection_state"] == "needs_reauth"
+    assert expired["token_expires_at"].endswith("+08:00")
+    data.token.refresh_token = secrets.token_urlsafe()
+    manager._write(data)
+    ready = probe()
+    assert ready["status"] == "ready" and ready["connection_state"] == "connected"
+    assert ready["oauth"]["needs_refresh"] and ready["oauth"]["has_refresh_token"]
+    for value in (private, data.token.refresh_token):
+        assert value not in str([expired, ready, repr(data)]) + caplog.text
 
 
-@pytest.mark.parametrize("url_field", ["url", "serverUrl"])
-def test_local_oauth_status_and_probe_are_private(client, tmp_path, monkeypatch, url_field):
+@pytest.mark.parametrize("protocol", ["acp", "cli", "mock", "ma"])
+def test_status_api_only_matches_target_and_handles_bad_files(client, monkeypatch, protocol):
     runtime = client.app.state.runtimes["default"]
     monkeypatch.setattr(
-        runtime.hosting_store, "running", lambda: {"agent_id": "agy", "protocol": "cli"}
-    )
-    assert client.put(API, json={"enabled": True}).is_success
-    root = tmp_path / ".gemini"
-    config = root / "config/mcp_config.json"
-    store = root / "antigravity-cli/mcp_oauth_tokens.json"
-    write_json(config, {"mcpServers": {"ec-oauth": {url_field: URL + "/"}, "contextui": {}}})
-    for year, token, state, status in [
-        (2020, "expired", "needs_reauth", "needs_reauth"),
-        (2100, "valid", "connected", "ready"),
-    ]:
-        write_json(store, {"servers": {URL: {"expiresAt": f"{year}-01-01T00:00:00Z"}}})
-        response = client.get(API + "/status")
-        data = response.json()
-        assert data["status"] == status and data["connection_state"] == state
-        assert data["token_status"] == token
-        assert data["token_expires_at"] == f"{year}-01-01T08:00:00+08:00"
-        assert bool(data["reauth_hint"]) == (token == "expired")
-        assert data["server_registered_in_agy"] is data["mcp_config_found"] is True
-        assert data["denied_servers_present_locally"] == ["contextui"]
-        assert not data["server_url_configured"] and data["resolved_server_configured"]
-        probe = client.post(API + "/test", json={})
-        assert probe.json()["ec_status"]["status"] == status
-        assert probe.json()["probe_status"] == (
-            "oauth_managed_by_agy" if token == "valid" else "needs_reauth"
-        )
-        assert not probe.json()["reachable"] and not probe.json()["tools"]
-        assert "mcp.example.org" not in response.text + probe.text + client.get(API).text
-        assert Settings().load().enterprise_context.server_url == ""
-
-
-@pytest.mark.parametrize("target", [URL, URL + "/", "https://local.example.org/mcp/", "ec-oauth"])
-def test_oauth_lookup_tries_workspace_local_and_name(client, tmp_path, target):
-    root = tmp_path / ".gemini"
-    local = "https://local.example.org/mcp"
-    write_json(root / "config/mcp_config.json", {"mcpServers": {"ec-oauth": {"url": local}}})
-    write_json(
-        root / "antigravity-acp/mcp_oauth_tokens.json",
-        {"tokens": {target: {"expires_at": "2100-01-01"}}},
+        runtime.hosting_store, "running", lambda: {"agent_id": "demo", "protocol": protocol}
     )
     assert client.put(API, json={"enabled": True, "server_url": URL}).is_success
-    internal = probe_enterprise_context_status(Settings().load(), ACTIVE, home=tmp_path)
-    assert internal["configured_server_url"] == internal["resolved_server_url"] == URL
-    assert internal["status"] == "ready" and "不同" in str(internal["warnings"])
-    response = client.get(API + "/status")
-    assert response.json()["server_url_configured"] and response.json()["resolved_server_configured"]
-    assert response.json()["connection_state"] == "connected"
-    assert "mcp.example.org" not in response.text and "local.example.org" not in response.text
+    store = runtime.ec_oauth.path
+    for invalid in ("{", '"bad"', " " * 65537):
+        store.write_text(invalid)
+        store.chmod(0o600)
+        response = client.get(API + "/status")
+        data = response.json()
+        assert data["status"] == "needs_reauth" and data["oauth"]["state"] == "unauthorized"
+        assert data["oauth"]["last_error"] and data["ec_supported_by_active_agent"]
+        assert data["configured_server_url"] == data["resolved_server_url"] == ""
+        assert URL not in response.text
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_no_address_never_uses_agent_registration(client, tmp_path, enabled):
+    path = tmp_path / ".gemini/config/mcp_config.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"mcpServers": {"ec-oauth": {"url": URL}}}))
+    assert client.put(API, json={"enabled": enabled}).is_success
+    response = client.post(API + "/test", json={})
+    data = response.json()
+    assert data["probe_status"] == "config_incomplete"
+    assert not data["reachable"] and not data["auth_required"]
+    assert not data["ec_status"]["resolved_server_configured"]
+    assert data["ec_status"]["oauth"]["state"] == "not_configured"
+    assert URL not in response.text and "agy" not in response.text
 
 
 @pytest.mark.parametrize("link", [ACP, STREAM])
 async def test_scheduler_blocks_hr_in_both_transports(runtime, tmp_path, monkeypatch, link):
-    policy = await runtime.set_enterprise_context(ec(server_url=URL))
+    await runtime.set_enterprise_context(ec(server_url=URL))
     runtime.ws.live_knowledge_spaces = [LiveKnowledgeSpace(name="示例", workspace_url="test-space")]
     host = await launch(runtime, tmp_path, link, permissions=[permission()])
     prefetch = AsyncMock(return_value="示例文档")
@@ -583,26 +448,32 @@ async def test_scheduler_blocks_hr_in_both_transports(runtime, tmp_path, monkeyp
     requests = [a.args[0] for a in turn.await_args_list]
     for req in requests[:2]:
         assert req.tool_policy == "none" and req.mcp_policy is None and not req.context_blocks
-    assert requests[2].tool_policy == "read_only" and requests[2].mcp_policy == policy
+    assert requests[2].tool_policy == "none" and requests[2].mcp_policy is None
     assert requests[2].context_blocks[-1]["layer"] == "live_kb"
     log = calls(tmp_path)
     if link == ACP:
         assert [c["permission"]["optionId"] for c in log if "permission" in c] == [
             "deny",
             "deny",
-            "once",
+            "deny",
         ]
-        assert host.active_agent()["last_models_used"]["reply"]["mcp_calls_allowed"] == 1
+        assert host.active_agent()["last_models_used"]["reply"]["mcp_calls_allowed"] == 0
     else:
         settings = [settings_from(c, runtime)["permissions"] for c in log if "argv" in c]
-        assert ["mcp(*)" in s["deny"] for s in settings] == [True, True, False]
+        assert ["mcp(*)" in s["deny"] for s in settings] == [True, True, True]
 
 
 async def test_acp_cloud_error_cannot_reach_workspace_diagnostics(runtime, tmp_path):
     private = secrets.token_urlsafe()
     host = await launch(runtime, tmp_path, ACP, prompt_error=private)
     grant = await runtime.set_enterprise_context(ec())
-    for req in [request(grant), request(context_blocks=[{"layer": "live_kb", "text": private}])]:
+    for req in [
+        request(grant),
+        *[
+            request(context_blocks=[{"layer": layer, "text": private}])
+            for layer in ("live_kb", "enterprise_context")
+        ],
+    ]:
         with pytest.raises(RuntimeError):
             await host.generate("agy", req)
         assert private not in str(host.item("agy"))

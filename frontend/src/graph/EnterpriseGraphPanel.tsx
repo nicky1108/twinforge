@@ -1,13 +1,6 @@
 import { useEffect, useState } from "react";
-import {
-  Cable,
-  Clipboard,
-  Plug,
-  RefreshCw,
-  ShieldCheck,
-  Wrench,
-} from "lucide-react";
-import { ECHealth } from "../EnterpriseContextCard";
+import { Cable, Plug, RefreshCw, ShieldCheck, Wrench } from "lucide-react";
+import { ConnectionBadge, ECHealth } from "../EnterpriseContextCard";
 import {
   api,
   commaList,
@@ -32,99 +25,26 @@ import {
   type ListKey,
 } from "./ECConnectorForm";
 
-const states = {
-  not_configured: ["未配置", ""],
-  configured: ["已配置 · 待检测", ""],
-  needs_reauth: ["需重新授权", "amber"],
-  connected: ["已连接", "green"],
-};
 const sources = {
   live_probe: "实时探测",
   cache: "上次缓存",
-  unprobed_oauth_proxy: "agy OAuth 托管",
   none: "未获取目录",
 };
 
-function Connection({
-  status,
-  refresh,
-  dirty,
-}: {
-  status: EnterpriseContextStatus;
-  refresh: () => void;
-  dirty: boolean;
-}) {
-  const [show, guide] = useState(false);
-  const [label, color] = states[status.connection_state];
-  const oauth = status.oauth_guide;
+function Connection(props: React.ComponentProps<typeof ECHealth>) {
+  const { status, dirty } = props;
   return (
     <section className="card kb-card ec-status">
       <header>
         <h2>
           <ShieldCheck />
-          {oauth ? "OAuth 授权" : "API-Key 连接"}
+          {status.oauth ? "OAuth 2.0 授权" : "API-Key 连接"}
         </h2>
-        <Tag color={color}>{label}</Tag>
+        <ConnectionBadge status={status} />
       </header>
       <div className="form">
         {dirty && <small>此处显示已保存的连接。草稿检测结果见配置区。</small>}
-        {status.token_expires_at && (
-          <div>
-            <small>授权过期时间（北京时间）</small>
-            <time dateTime={status.token_expires_at}>
-              {status.token_expires_at.slice(0, 19).replace("T", " ")}
-            </time>
-          </div>
-        )}
-        <div className="row wrap">
-          {oauth && (
-            <button
-              className="primary"
-              aria-expanded={show}
-              onClick={() => guide(!show)}
-            >
-              {status.connection_state === "needs_reauth"
-                ? "重新 OAuth 授权"
-                : "发起 OAuth 授权"}
-            </button>
-          )}
-          <button onClick={refresh}>
-            <RefreshCw />
-            刷新状态
-          </button>
-        </div>
-        {oauth && show && (
-          <div className="ec-guide stack">
-            <b>在本机完成 OAuth 授权</b>
-            {!oauth.agy_installed && (
-              <small>当前环境未检测到 agy，请先检查终端安装与路径。</small>
-            )}
-            <div className="row kb-between">
-              <code>agy</code>
-              <button
-                className="link"
-                onClick={async () => {
-                  try {
-                    await navigator.clipboard.writeText("agy");
-                    notify("已复制 agy");
-                  } catch {
-                    notify(new Error("请手动复制 agy"));
-                  }
-                }}
-              >
-                <Clipboard />
-                复制启动命令
-              </button>
-            </div>
-            <ol>
-              {oauth.steps.map((step) => (
-                <li key={step}>{step}</li>
-              ))}
-            </ol>
-            <button onClick={refresh}>我已完成授权，刷新状态</button>
-          </div>
-        )}
-        <ECHealth status={status} />
+        <ECHealth {...props} />
         <div>
           <b>IM 代回</b>{" "}
           <Tag color={status.enabled ? "green" : ""}>
@@ -252,9 +172,9 @@ function Policy({
           ))}
         </div>
         <small>
-          contextui 默认隔离。工具白名单留空时沿用只读规则，黑名单优先。ACP
-          逐次拦截写操作与 personal_context_search。agy CLI
-          请只放行可信只读服务。
+          contextui
+          默认隔离。工具白名单留空时沿用只读规则，黑名单优先。TwinForge
+          逐次拦截写操作与 personal_context_search。
         </small>
         <details className="ec-advanced">
           <summary>
@@ -295,16 +215,6 @@ function Policy({
                 />
                 要求嵌套 payload.query
               </label>
-              <label className="kb-check">
-                <input
-                  type="checkbox"
-                  checked={d.pass_server_in_acp_session}
-                  onChange={(e) =>
-                    change({ pass_server_in_acp_session: e.target.checked })
-                  }
-                />
-                向 ACP 会话传入服务地址
-              </label>
             </div>
             <label>
               自定义引导
@@ -338,6 +248,7 @@ export function ECEditor({ config, status, refresh, reloadConfig }: Props) {
   const [dirty, changed] = useState(false);
   const [tab, choose] = useState<"form" | "json">("form");
   const [busy, working] = useState(false);
+  const [jsonDirty, setJsonDirty] = useState(false);
   const [probe, show] = useState<ECProbeResult | null>();
   const [warning, warn] = useState("");
   const signature = JSON.stringify(config);
@@ -346,6 +257,16 @@ export function ECEditor({ config, status, refresh, reloadConfig }: Props) {
     changed(false);
     show(undefined);
   }, [signature]);
+  useEffect(() => {
+    // A disconnect in another tab invalidates a previously displayed saved result.
+    if (
+      !dirty &&
+      probe?.ok &&
+      !status.last_probe &&
+      status.checked_at_ms >= probe.checked_at_ms
+    )
+      show(undefined);
+  }, [dirty, status, probe]);
   function change(fields: Partial<Draft>) {
     setDraft((old) => ({ ...old, ...fields }));
     changed(true);
@@ -400,7 +321,14 @@ export function ECEditor({ config, status, refresh, reloadConfig }: Props) {
   const result = probe === undefined ? status.last_probe : probe;
   return (
     <fieldset className="ec-layout" disabled={busy}>
-      <Connection status={status} refresh={refresh} dirty={dirty} />
+      <Connection
+        status={status}
+        refresh={refresh}
+        dirty={dirty || (tab === "json" && jsonDirty)}
+        busy={busy}
+        onAuthorized={() => run(() => check({}))}
+        onDisconnected={() => show(null)}
+      />
 
       <section className="card kb-card ec-connector">
         <header>
@@ -419,7 +347,10 @@ export function ECEditor({ config, status, refresh, reloadConfig }: Props) {
             <button
               role="tab"
               aria-selected={tab === "json"}
-              onClick={() => choose("json")}
+              onClick={() => {
+                if (tab !== "json") setJsonDirty(false);
+                choose("json");
+              }}
             >
               JSON 配置
             </button>
@@ -428,6 +359,7 @@ export function ECEditor({ config, status, refresh, reloadConfig }: Props) {
         <div role="tabpanel" className="form">
           {tab === "json" ? (
             <ECJsonForm
+              onDraftChange={setJsonDirty}
               fill={(fields, note) => {
                 change(fields);
                 warn(note || "已导入到表单，请确认后保存。");

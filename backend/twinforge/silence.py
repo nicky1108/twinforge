@@ -19,7 +19,7 @@ from twinforge.connectors.base import (
 from twinforge.connectors.media import prepare_images, prepare_voice
 from twinforge.context.ledger_extractor import extract_message_signal
 from twinforge.knowledge import is_sensitive_hr_topic
-from twinforge.knowledge.enterprise_context import supports_ec
+from twinforge.knowledge.ec_client import ec_query
 from twinforge.knowledge.guard import SENSITIVE_HR_REPLY
 from twinforge.privacy import redact
 from twinforge.storage import now_ms
@@ -43,7 +43,9 @@ class Batch:
 
 
 class SilenceScheduler:
-    def __init__(self, ws, audit, connectors, router, graph, knowledge, hosting, live_kb=None):
+    def __init__(
+        self, ws, audit, connectors, router, graph, knowledge, hosting, live_kb=None, ec_service=None
+    ):
         self.hosting = hosting
         self.ws = ws
         self.audit = audit
@@ -52,6 +54,7 @@ class SilenceScheduler:
         self.graph = graph
         self.knowledge = knowledge
         self.live_kb = live_kb
+        self.ec_service = ec_service
         self.pending = {}
         self.tasks = set()
         self.cooldowns = {}
@@ -292,7 +295,7 @@ class SilenceScheduler:
         events = b.events.copy()
         event = events[-1]
         conn = self.connectors.get(key[0])
-        prefetch = live_kb_task = None
+        prefetch = live_kb_task = ec_task = None
 
         def current():
             return self.pending.get(key) is b and b.task is asyncio.current_task()
@@ -322,12 +325,31 @@ class SilenceScheduler:
             b.stage = "silence"
             text = redact("\n".join(e.text for e in events))
             sensitive = is_sensitive_hr_topic(text)
+            policy = self.ws.enterprise_context
+            ec_enabled = bool(
+                self.ec_service and policy.enabled and policy.server_url and ec_query(text)
+            )
+            generation = self.ec_service.oauth.generation if ec_enabled else None
+
+            def ec_current():
+                return (
+                    policy == self.ws.enterprise_context
+                    and generation == self.ec_service.oauth.generation
+                )
+
+            def start_ec():
+                return asyncio.create_task(
+                    self.ec_service.prefetch(text, policy=policy, zone=event.trust_zone)
+                )
+
             spaces = self.ws.live_knowledge_spaces
             profile = self.ws.dingtalk.dws_profile
             if not sensitive:
                 prefetch = asyncio.create_task(asyncio.to_thread(self._prefetch, events))
                 if text.strip() and self.live_kb and any(s.enabled for s in spaces):
                     live_kb_task = asyncio.create_task(self.live_kb.prefetch(text, event.trust_zone))
+                elif ec_enabled and not any(e.has_images for e in events):
+                    ec_task = start_ec()
             await asyncio.sleep(max(0, b.deadline - time.monotonic()))
             live_deadline = time.monotonic() + 2.0
             context = await asyncio.wait_for(prefetch, 1.5) if prefetch else {"blocks": []}
@@ -378,12 +400,23 @@ class SilenceScheduler:
                     live_text = None
                 if live_text:
                     blocks.append({"id": "live_kb", "layer": "live_kb", "text": live_text[:4500]})
-                policy = self.ws.enterprise_context
-                allow_tools = (
-                    policy.enabled
-                    and not sensitive
-                    and supports_ec(route["agent_id"], route["agent_protocol"])
-                )
+                ec_text = ""
+                if ec_enabled and not live_text and not sensitive and ec_current():
+                    if not ec_task:
+                        ec_task = start_ec()
+                    done, _ = await asyncio.wait([ec_task], timeout=4.0)
+                    if not done:
+                        ec_task.cancel()
+                    elif not ec_task.cancelled() and ec_task.exception() is None and ec_current():
+                        ec_text = ec_task.result().block
+                    if ec_text:
+                        blocks.append(
+                            {
+                                "id": "enterprise_context",
+                                "layer": "enterprise_context",
+                                "text": ec_text[:4500],
+                            }
+                        )
                 images = batch.context
                 if images:
                     self._update_media(conn, events)
@@ -400,15 +433,15 @@ class SilenceScheduler:
                     # A subsequent turn must not inherit cloud excerpts, pixels or temporary paths.
                     session=self.audit.hash(
                         event.trace_id
-                        if live_text or any(e.has_images for e in events)
+                        if live_text or ec_text or any(e.has_images for e in events)
                         else digest(*key, event.trust_zone)
                     ),
                     context_blocks=blocks,
                     owner_style="" if sensitive else context.get("owner_style", ""),
                     sender_context="" if sensitive else context.get("sender_context", ""),
                     user_payload=batch.payload(events) if images and not sensitive else text,
-                    tool_policy="read_only" if allow_tools else "none",
-                    mcp_policy=policy if allow_tools else None,
+                    tool_policy="none",
+                    mcp_policy=None,
                     images=[] if sensitive else batch.images,
                     image_context=None if sensitive else images,
                     scratch_ttl_sec=self.ws.media.scratch_ttl_sec,
@@ -443,7 +476,7 @@ class SilenceScheduler:
             if (
                 live_text
                 and (spaces != self.ws.live_knowledge_spaces or profile != self.ws.dingtalk.dws_profile)
-            ) or (allow_tools and policy != self.ws.enterprise_context):
+            ) or (ec_text and not ec_current()):
                 self._decision(b, "SKIPPED", "KNOWLEDGE_CONFIG_CHANGED")
                 return
             if not self.policy.work_hours.active():
@@ -501,7 +534,7 @@ class SilenceScheduler:
                     }.get(b.stage, "CHECK_FAILED"),
                 )
         finally:
-            tasks = [t for t in (prefetch, live_kb_task) if t]
+            tasks = [t for t in (prefetch, live_kb_task, ec_task) if t]
             for task in tasks:
                 if not task.done() and not task.cancelling():
                     task.cancel()

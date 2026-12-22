@@ -1,4 +1,7 @@
 import asyncio
+import html
+import json
+import secrets
 import sqlite3
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -6,7 +9,7 @@ from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field, ValidationError, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -33,6 +36,7 @@ from twinforge.context.vault_paths import browse_vault, validate_vault_path
 from twinforge.knowledge import ONLINE, KnowledgeSource
 from twinforge.knowledge import Scope as Disclosure
 from twinforge.knowledge.ec_import import ECImport, parse_import
+from twinforge.knowledge.ec_oauth import CALLBACK, redirect_origin
 from twinforge.knowledge.ec_secrets import ECTestInput, EnterpriseContextUpdate, public_config
 from twinforge.registry import Entry, ProjectionCompiler, Scope
 from twinforge.runtime import Runtime
@@ -151,6 +155,52 @@ class Rating(Config):
     rating: Literal["thumbs_up", "needs_improvement", "edited"]
 
 
+EC_PATHS = ("/api/knowledge/enterprise-context", "/api/context/ec/oauth/")
+
+
+class OAuthStart(Config):
+    redirect_origin: str | None = None
+
+
+def _callback_page(ok, message, *, origin=None, workspace=None):
+    nonce = secrets.token_urlsafe(24)
+    payload = json.dumps(
+        {
+            "type": "twinforge:ec-oauth-callback",
+            "ok": ok,
+            "workspace": workspace,
+            "message": message,
+        }
+    ).replace("<", "\\u003c")
+    target = json.dumps(origin).replace("<", "\\u003c")
+    title = "授权成功" if ok else "授权未完成"
+    content = f"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title} · TwinForge</title>
+<style nonce="{nonce}">
+body {{margin: 12vh auto; max-width: 30rem; padding: 1.5rem; font: 16px/1.65 system-ui; color: #23354c}}
+button {{background:#185c55;color:white;border:0;border-radius:.5rem;padding:.75rem 1.2rem;cursor:pointer}}
+</style></head><body>
+<main><strong>TwinForge · EC MCP</strong><h1>{title}</h1><p>{html.escape(message)}。</p>
+<p>您可以关闭此窗口并返回 TwinForge。</p><button type="button">关闭窗口</button></main>
+<script nonce="{nonce}">
+history.replaceState(null, "", location.pathname);
+document.querySelector("button").onclick = () => window.close();
+const target = {target};
+if (window.opener && target) window.opener.postMessage({payload}, target);
+if ({json.dumps(ok)}) setTimeout(() => window.close(), 1200);
+</script></body></html>"""
+    return HTMLResponse(
+        content,
+        status_code=200 if ok else 400,
+        headers={
+            "Content-Security-Policy": f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; frame-ancestors 'none'",
+            "Referrer-Policy": "no-referrer",
+        },
+    )
+
+
 def same_host(request):
     origin = request.headers.get("origin")
     return not origin or origin in (
@@ -182,9 +232,10 @@ def create_app(home: Path | None = None):
 
     @app.middleware("http")
     async def protect(request: Request, call_next):
-        if not same_host(request):
+        callback = request.method == "GET" and request.url.path == CALLBACK
+        if not callback and not same_host(request):
             return JSONResponse({"detail": "仅允许同源访问"}, 403)
-        is_ec = request.url.path.startswith("/api/knowledge/enterprise-context")
+        is_ec = request.url.path.startswith(EC_PATHS)
         if is_ec or request.url.path.startswith("/api/simulator/"):
             limit = 256 * 1024 if is_ec else 20 * 1024 * 1024
             oversized = "EC 请求不能超过 256 KiB" if is_ec else "模拟器请求不能超过 20 MiB"
@@ -214,7 +265,7 @@ def create_app(home: Path | None = None):
     @app.exception_handler(RequestValidationError)
     @app.exception_handler(ValidationError)
     async def validation(request, exc):
-        if request.url.path.startswith("/api/knowledge/enterprise-context"):
+        if request.url.path.startswith(EC_PATHS):
             for error in exc.errors():
                 message = error["msg"].removeprefix("Value error, ")
                 if error["type"] == "value_error" and message.startswith(
@@ -243,11 +294,13 @@ def create_app(home: Path | None = None):
 
     @app.exception_handler(HostingError)
     async def hosting_error(request, exc):
+        if request.url.path.startswith(EC_PATHS) and exc.code == "UNKNOWN_WORKSPACE":
+            return JSONResponse({"code": exc.code, "detail": "未知工作区"}, exc.status_code)
         return JSONResponse(exc.payload, exc.status_code)
 
     @app.exception_handler(ValueError)
     async def invalid(request, exc):
-        if request.url.path.startswith("/api/knowledge/enterprise-context"):
+        if request.url.path.startswith(EC_PATHS):
             return JSONResponse({"detail": "连接器参数无效，请检查输入"}, 422)
         return JSONResponse({"detail": str(exc)[:100]}, 400)
 
@@ -622,6 +675,44 @@ def create_app(home: Path | None = None):
     async def search_spaces(r: Local, body: LiveSpaceSearchInput):
         return await r.search_live_spaces(body)
 
+    @app.post("/api/context/ec/oauth/start")
+    async def start_ec_oauth(request: Request, r: Local, body: OAuthStart | None = None):
+        origin = request.headers.get("origin")
+        raw = body.redirect_origin if body else None
+        target = redirect_origin(
+            raw if raw is not None else origin or f"{request.url.scheme}://{request.headers['host']}"
+        )
+        if origin and redirect_origin(origin) != target:
+            raise HostingError(422, "INVALID_REDIRECT_ORIGIN", "回调地址必须与本机控制台同源")
+        return await r.start_ec_oauth(target)
+
+    @app.get(CALLBACK, response_class=HTMLResponse)
+    async def ec_oauth_callback(request: Request):
+        query = request.query_params
+        state = query.get("state")
+        matches = []
+        for runtime in runtimes.values():
+            pending = runtime.ec_oauth.find_pending(runtime.ws.enterprise_context, state)
+            if pending:
+                matches.append((runtime, pending))
+        if len(matches) != 1 or len(query.getlist("state")) != 1:
+            return _callback_page(False, "授权链接无效或已过期，请重新发起授权")
+        runtime, pending = matches[0]
+        try:
+            origin = redirect_origin(pending.opener_origin)
+        except HostingError:
+            return _callback_page(False, "回调地址无效，请重新发起授权")
+        code = query.get("code") if len(query.getlist("code")) == 1 else None
+        try:
+            ok, message = await runtime.complete_ec_oauth_callback(state, code, query.get("error"))
+        except (HostingError, ValueError, OSError):
+            ok, message = False, "无法保存授权，请检查本机权限后重试"
+        return _callback_page(ok, message, origin=origin, workspace=runtime.ws.workspace_id)
+
+    @app.post("/api/context/ec/oauth/disconnect")
+    async def disconnect_ec_oauth(r: Local):
+        return await r.disconnect_ec_oauth()
+
     @app.get("/api/knowledge/enterprise-context")
     async def enterprise_context(r: Local):
         return public_config(r.ws.enterprise_context)
@@ -643,7 +734,7 @@ def create_app(home: Path | None = None):
         return await r.test_enterprise_context(body or ECTestInput())
 
     @app.get("/api/knowledge/enterprise-context/status")
-    def enterprise_context_status(r: Local):
+    async def enterprise_context_status(r: Local):
         return r.enterprise_context_status()
 
     @app.get("/api/knowledge/sources")

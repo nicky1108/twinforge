@@ -778,7 +778,8 @@ export type ECProbeResult = {
   message: string;
   latency_ms: number;
   checked_at_ms: number;
-  tools_source: "live_probe" | "cache" | "unprobed_oauth_proxy" | "none";
+  tools_source: "live_probe" | "cache" | "none";
+  auth_required?: boolean;
   tools: {
     name: string;
     description: string;
@@ -807,36 +808,59 @@ export type ECParseJsonResult = {
   recommended_server: string;
   config?: ECImportCandidate;
 };
-type OAuthState = "missing" | "unknown" | "expired" | "valid";
+export type ECOAuthState =
+  | "not_configured"
+  | "unauthorized"
+  | "authorizing"
+  | "authorized"
+  | "expired";
+
+export type ECOAuthStatus = {
+  managed_by: "twinforge";
+  state: ECOAuthState;
+  has_token: boolean;
+  has_refresh_token: boolean;
+  needs_refresh: boolean;
+  expires_at: string | null;
+  expires_at_ms: number | null;
+  authorization_server_host: string;
+  scopes: string[];
+  client_registered: boolean;
+  pending_expires_at: string | null;
+  pending_expires_at_ms: number | null;
+  last_error: string;
+};
+
+export type ECOAuthStartResult = {
+  authorization_url: string;
+  state: string;
+  expires_at: string;
+  expires_at_ms: number;
+  authorization_server: string;
+  scopes: string[];
+};
 export type EnterpriseContextStatus = {
   connection_state:
-    "not_configured" | "needs_reauth" | "connected" | "configured";
+    | "not_configured"
+    | "unauthorized"
+    | "authorizing"
+    | "needs_reauth"
+    | "connected"
+    | "configured";
+  oauth: ECOAuthStatus | null;
   auth_type: EnterpriseContextConfig["auth_type"];
   transport: EnterpriseContextConfig["transport"];
   server_url_configured: boolean;
   resolved_server_configured: boolean;
   last_probe: ECProbeResult | null;
-  oauth_guide: { agy_installed: boolean; steps: string[] } | null;
   twin_id: string;
   enabled: boolean;
   status: "disabled" | "not_configured" | "needs_reauth" | "ready";
   server_name: string;
   configured_server_url: string;
   resolved_server_url: string;
-  mcp_config_found: boolean;
-  server_registered_in_agy: boolean;
-  denied_servers_present_locally: string[];
-  token_status: OAuthState;
+  token_status: "missing" | "expired" | "valid";
   token_expires_at: string | null;
-  token_stores: {
-    store: string;
-    file_exists: boolean;
-    has_entry: boolean;
-    has_refresh_token: boolean;
-    has_access_token: boolean;
-    token_status: OAuthState;
-    expires_at: string | null;
-  }[];
   active_agent_id: string | null;
   active_agent_protocol: Protocol | null;
   ec_supported_by_active_agent: boolean;

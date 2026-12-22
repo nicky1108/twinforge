@@ -10,7 +10,7 @@ import time
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 
-from twinforge.config import AgentSettings, digest
+from twinforge.config import AgentSettings
 from twinforge.knowledge.enterprise_context import build_acp_mcp_servers, evaluate_acp_permission
 from twinforge.privacy import redact
 
@@ -477,29 +477,20 @@ class ACPClient:
         async with self.lock:
             if self.worker is None or self.worker.returncode is not None:
                 raise WorkerClosedError("ACP 托管进程已关闭")
-            if self.mcp_policy_provider:
-                request = request.restrict_mcp(self.mcp_policy_provider())
-            policy = request.effective_mcp_policy
-            mcp_key = digest(policy.model_dump_json()) if policy else ""
-            servers = build_acp_mcp_servers(policy)
+            private = request.effective_mcp_policy is not None
+            request = request.restrict_mcp(None)
             chunks = []
             prompting = False
             try:
                 async with asyncio.timeout(self.settings.timeout_sec):
-                    try:
-                        await self._session((request.session, model, mcp_key), servers)
-                    except RuntimeError:
-                        if not servers:
-                            raise
-                        # A server rejected at session creation must not prevent a tool-free reply.
-                        policy = None
-                        request = request.restrict_mcp(None)
-                        await self._session((request.session, model, ""), [])
-                    self._turn_mcp_policy = policy
+                    await self._session((request.session, model, ""), build_acp_mcp_servers(None))
                     self._private_prompt = (
                         request.has_images
-                        or policy is not None
-                        or any(block.get("layer") == "live_kb" for block in request.context_blocks)
+                        or private
+                        or any(
+                            block.get("layer") in ("live_kb", "enterprise_context")
+                            for block in request.context_blocks
+                        )
                     )
                     prompting = True
                     response, delivery = await self._prompt(request, model, chunks)

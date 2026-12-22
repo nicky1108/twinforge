@@ -18,6 +18,8 @@ from twinforge.privacy import PRIVATE_CONFIG_FILES, redact, scopes
 from twinforge.storage import Database, now_ms
 from twinforge.storage.fts import expression, terms
 
+from .ec_client import ECContextService as ECContextService
+from .ec_oauth import ECOAuthManager as ECOAuthManager
 from .enterprise_context import probe_enterprise_context_status as probe_enterprise_context_status
 from .guard import is_sensitive_hr_topic as is_sensitive_hr_topic
 from .live_space import LiveKnowledgeService as LiveKnowledgeService

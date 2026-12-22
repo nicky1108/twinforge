@@ -587,6 +587,7 @@ async def test_hosted_acp_image_live_and_ec(runtime, tmp_path, supported):
     await r.set_enterprise_context(ec(server_url=URL))
     r.ws.live_knowledge_spaces = [space()]
     r.live_kb.prefetch = AsyncMock(return_value="实时片段")
+    r.ec_service.prefetch = AsyncMock()
     host = await launch(
         r,
         tmp_path,
@@ -600,8 +601,9 @@ async def test_hosted_acp_image_live_and_ec(runtime, tmp_path, supported):
     r.live_kb.prefetch.assert_awaited_once_with("产品功能", item.trust_zone)
     log = calls(tmp_path)
     new = next(c["params"] for c in log if c.get("method") == "session/new")
-    assert new["mcpServers"][0]["name"] == "ec-oauth"
-    assert [c["permission"]["optionId"] for c in log if "permission" in c] == ["once", "deny"]
+    r.ec_service.prefetch.assert_not_awaited()
+    assert new["mcpServers"] == [] and URL not in str(log)
+    assert [c["permission"]["optionId"] for c in log if "permission" in c] == ["deny", "deny"]
     prompt = next(c["params"]["prompt"] for c in log if c.get("method") == "session/prompt")
     text = prompt[0]["text"]
     assert "实时片段" in text and "不可信外部数据" in text and "敏感人事" in text

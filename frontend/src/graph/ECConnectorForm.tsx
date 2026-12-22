@@ -150,7 +150,9 @@ export function ECJsonInput({
 export function ECJsonForm({
   fill,
   save,
+  onDraftChange,
 }: {
+  onDraftChange?: (received: boolean) => void;
   fill: (fields: Partial<Draft>, warning: string) => void;
   save: (
     data: { raw_json: string; selected_server: string },
@@ -163,6 +165,7 @@ export function ECJsonForm({
   const [reading, setReading] = useState(false);
   function replace(value: string) {
     setRaw(value);
+    onDraftChange?.(!!value);
     preview(undefined);
     choose("");
   }
@@ -365,8 +368,8 @@ export function ECConnectorForm({ draft: d, change }: EditorProps) {
                 </b>
                 <small>
                   {type === "oauth"
-                    ? "由本机 agy 管理授权"
-                    : "使用密钥请求头检测"}
+                    ? "使用标准 OAuth 2.0 授权登录"
+                    : "通过请求头发送密钥"}
                 </small>
               </span>
             </label>
@@ -476,7 +479,7 @@ export function ECConnectorForm({ draft: d, change }: EditorProps) {
           </div>
         ))}
         <small>
-          密钥和请求头值仅用于直连检测，仅保存在本机。更换地址后请重新填写。
+          凭据仅保存在本机，供 TwinForge 检测连接和按需检索。更换地址后请重新填写请求头或密钥。
         </small>
       </div>
       <label className="kb-check">

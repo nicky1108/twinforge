@@ -37,7 +37,7 @@ from twinforge.context.vault_paths import (
     writable,
 )
 from twinforge.context.vault_writer import GraphVaultWriter, load_summary
-from twinforge.knowledge import KnowledgeIndex, LiveKnowledgeService
+from twinforge.knowledge import ECContextService, ECOAuthManager, KnowledgeIndex, LiveKnowledgeService
 from twinforge.knowledge.ec_import import ECImport, parse_import
 from twinforge.knowledge.ec_probe import probe_connector
 from twinforge.knowledge.ec_secrets import (
@@ -69,9 +69,19 @@ class Runtime:
         self.live_kb = LiveKnowledgeService(ws)
         self._knowledge_config_lock = asyncio.Lock()
         self.ec_secrets = ECSecretStore(self.folder)
+        self.ec_oauth = ECOAuthManager(
+            self.folder,
+            on_update=self._oauth_updated,
+            current_policy=lambda: self.ws.enterprise_context,
+        )
+        self.ec_service = ECContextService(ws, self.ec_secrets, self.ec_oauth)
         self._ec_probe_lock = asyncio.Lock()
         self._ec_cache = self.folder / "ec_tools_cache.json"
         self._ec_last_probe = self._load_ec_cache()
+        # Invalidate stale credentials and catalogs after offline workspace edits, too.
+        oauth_state = self.ec_oauth.public_status(ws.enterprise_context)
+        if ws.enterprise_context.auth_type == "oauth" and not oauth_state["has_token"]:
+            self._clear_ec_cache()
         self._policy_config_lock = asyncio.Lock()
         self.registry = Registry(settings.home, self.folder)
         self.hosting_store = HostingStore(self.folder, ws.workspace_id)
@@ -101,6 +111,7 @@ class Runtime:
             self.knowledge,
             self.hosting,
             self.live_kb,
+            self.ec_service,
         )
         self.index_status = {}
         for connector in self.connectors.items.values():
@@ -246,6 +257,43 @@ class Runtime:
             pass
         return None
 
+    def _clear_ec_cache(self):
+        self._ec_last_probe = None
+        with suppress(OSError):
+            self._ec_cache.unlink(missing_ok=True)
+
+    def _oauth_updated(self, state):
+        if state == "expired":
+            self._clear_ec_cache()
+        self.publish({"type": "ec_oauth_updated", "twin_id": self.ws.workspace_id, "state": state})
+
+    async def start_ec_oauth(self, origin):
+        async with self._knowledge_config_lock:
+            return await self.ec_oauth.start_auth(self.ws.enterprise_context, origin)
+
+    async def complete_ec_oauth_callback(self, state, code, error):
+        async with self._knowledge_config_lock:
+            result = await self.ec_oauth.complete_callback(
+                self.ws.enterprise_context, state, code, error
+            )
+            if result[0]:
+                self._clear_ec_cache()
+            return result
+
+    async def disconnect_ec_oauth(self):
+        async with self._knowledge_config_lock:
+            await self.ec_oauth.clear()
+            self._clear_ec_cache()
+            self._oauth_updated("unauthorized")
+            await finish(
+                self.hosting.set_enterprise_context(self.ws.enterprise_context, force_refresh=True)
+            )
+            return {
+                "ok": True,
+                "twin_id": self.ws.workspace_id,
+                "ec_status": self.enterprise_context_status(),
+            }
+
     async def set_enterprise_context(
         self, body: EnterpriseContextConfig | EnterpriseContextUpdate | ECImport
     ):
@@ -267,11 +315,12 @@ class Runtime:
                     self.ec_secrets.write(previous)
                 raise HostingError(500, "EC_STORAGE_ERROR", "工作区保存失败，已保留原配置") from None
             if changed or policy != current:
-                self._ec_last_probe = None
-                with suppress(OSError):
-                    self._ec_cache.unlink(missing_ok=True)
+                self._clear_ec_cache()
             self.ws.enterprise_context = policy
+            reset = policy.server_url != current.server_url or policy.auth_type != "oauth"
             try:
+                if reset:
+                    await finish(self.ec_oauth.clear())
                 await finish(self.hosting.set_enterprise_context(policy, force_refresh=changed))
             finally:
                 self.publish(
@@ -281,12 +330,14 @@ class Runtime:
                         "enabled": policy.enabled,
                     }
                 )
+                if reset:
+                    self._oauth_updated("unauthorized" if policy.server_url else "not_configured")
             return policy
 
     def enterprise_context_status(self):
         # active_agent() also checks MA credentials, which this probe must never resolve.
         return public_enterprise_context_status(
-            self.ws, self.hosting_store.running(), last_probe=self._ec_last_probe
+            self.ws, self.hosting_store.running(), oauth=self.ec_oauth, last_probe=self._ec_last_probe
         )
 
     async def test_enterprise_context(self, body: ECTestInput):
@@ -299,15 +350,21 @@ class Runtime:
             policy, secrets = merge_config(base, body, previous)
             snapshot = self.ws.model_copy(update={"enterprise_context": policy})
             agent = self.hosting_store.running()
-            status = await asyncio.to_thread(public_enterprise_context_status, snapshot, agent)
-            result = await probe_connector(
-                policy, secrets, status["token_status"], status["server_registered_in_agy"]
+            oauth = (
+                self.ec_oauth
+                if body.use_saved
+                and policy.server_url == current.server_url
+                and policy.auth_type == current.auth_type
+                else None
             )
+            generation = self.ec_oauth.generation
+            result = await probe_connector(policy, secrets, oauth)
             # A draft cannot become the saved connector's status, even if another tab saves mid-probe.
             if (
                 body.use_saved
                 and not body.model_fields_set - {"use_saved"}
                 and self.ws.enterprise_context is current
+                and generation == self.ec_oauth.generation
             ):
                 self._ec_last_probe = result
                 with suppress(OSError):
@@ -316,9 +373,7 @@ class Runtime:
                         atomic_write(self._ec_cache, json.dumps(data, ensure_ascii=False))
                     else:
                         self._ec_cache.unlink(missing_ok=True)
-            status = await asyncio.to_thread(
-                public_enterprise_context_status, snapshot, agent, last_probe=result
-            )
+            status = public_enterprise_context_status(snapshot, agent, oauth=oauth, last_probe=result)
             return {**result, "ec_status": status}
 
     async def recall_knowledge(self, query, zone="owner_self", limit=5):

@@ -3,7 +3,9 @@
 import os
 import re
 
-PRIVATE_CONFIG_FILES = frozenset({"ec_secrets.json", "mcp_config.json", "mcp_oauth_tokens.json"})
+PRIVATE_CONFIG_FILES = frozenset(
+    {"ec_oauth.json", "ec_secrets.json", "mcp_config.json", "mcp_oauth_tokens.json"}
+)
 
 # This is a secondary filter. Platform credentials themselves never enter user payloads.
 _SECRET_NAME = r"[a-z0-9_-]{0,64}(?:token|secret|cookie|api[_-]?key|password|authorization)"

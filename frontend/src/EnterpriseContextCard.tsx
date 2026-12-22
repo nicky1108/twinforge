@@ -1,11 +1,11 @@
 import { useState, type FormEvent } from "react";
 import { ExternalLink, RefreshCw, ShieldCheck } from "lucide-react";
+import { useECOAuth } from "./graph/useECOAuth";
 import {
   api,
   commaList,
   EnterpriseContextConfig,
   EnterpriseContextStatus,
-  names,
   notify,
   protocolLabel,
   Tag,
@@ -17,12 +17,36 @@ const states = {
   needs_reauth: ["需重新授权", "amber"],
   ready: ["已就绪", "green"],
 };
-const oauth = {
+const labels = {
+  not_configured: ["未配置", ""],
+  unauthorized: ["未授权", "amber"],
+  authorizing: ["授权中", "purple"],
   expired: ["已过期", "amber"],
-  valid: ["有效", "green"],
-  unknown: ["过期时间未知", ""],
-  missing: ["无授权记录", ""],
+  authorized: ["已授权", "green"],
 };
+
+export function ConnectionBadge({
+  status,
+}: {
+  status: EnterpriseContextStatus;
+}) {
+  const [label, color] = status.oauth
+    ? labels[status.oauth.state]
+    : status.connection_state === "connected"
+      ? ["已连接", "green"]
+      : status.connection_state === "configured"
+        ? ["已配置 · 待检测", ""]
+        : labels.not_configured;
+  return <Tag color={color}>{label}</Tag>;
+}
+
+function beijingTime(value: string) {
+  return new Intl.DateTimeFormat("sv-SE", {
+    dateStyle: "short",
+    timeStyle: "medium",
+    timeZone: "Asia/Shanghai",
+  }).format(new Date(value));
+}
 
 export function ECPortal() {
   return (
@@ -37,90 +61,124 @@ export function ECPortal() {
   );
 }
 
-export function ECHealth({ status: s }: { status: EnterpriseContextStatus }) {
+type HealthProps = {
+  status: EnterpriseContextStatus;
+  refresh: () => void;
+  dirty?: boolean;
+  busy?: boolean;
+  onAuthorized?: () => void;
+  onDisconnected?: () => void;
+};
+
+export function ECHealth({
+  status: s,
+  refresh,
+  dirty,
+  busy,
+  onAuthorized,
+  onDisconnected,
+}: HealthProps) {
+  const auth = s.oauth;
+  const flow = useECOAuth(s, refresh, onAuthorized, onDisconnected);
+  const pending = auth?.state === "authorizing";
+  const expiry = pending ? auth.pending_expires_at : auth?.expires_at;
+  const discovery = s.last_probe?.oauth_discovery;
+  const host =
+    auth?.authorization_server_host ||
+    discovery?.authorization_servers.join("、");
+  const scopes =
+    auth?.scopes.join("、") || discovery?.scopes_supported.join("、");
   return (
     <div className="stack ec-health">
       <div>
         <div className="row wrap">
           <b>{s.server_name}</b>
           <Tag>{s.transport === "sse" ? "SSE" : "Streamable HTTP"}</Tag>
-          {s.server_registered_in_agy != null && (
-            <Tag color={s.server_registered_in_agy ? "green" : ""}>
-              {s.server_registered_in_agy ? "已注册" : "未注册"}
-            </Tag>
-          )}
         </div>
         <small>
           {s.server_url_configured ? "已设置请求地址" : "未设置直连地址"}
-          {s.auth_type === "oauth" &&
-            !s.server_url_configured &&
-            s.resolved_server_configured &&
-            " · 已按本机 agy 注册地址检查授权"}
         </small>
+      </div>
+      {auth && (
+        <>
+          <dl className="ec-oauth-meta">
+            <dt>{pending ? "链接过期时间" : "授权过期时间"}（北京时间）</dt>
+            <dd>
+              {expiry ? (
+                <time dateTime={expiry}>{beijingTime(expiry)}</time>
+              ) : (
+                "—"
+              )}
+            </dd>
+            <dt>授权域名</dt>
+            <dd>{host || "—"}</dd>
+            <dt>权限范围</dt>
+            <dd>{scopes || "—"}</dd>
+          </dl>
+          {auth.has_refresh_token && (
+            <small>
+              支持自动刷新{auth.needs_refresh && " · 下次调用自动续期"}
+            </small>
+          )}
+          {(pending || flow.fallbackUrl) && (
+            <div role="status" className="ec-oauth-pending">
+              {flow.fallbackUrl ? (
+                <a href={flow.fallbackUrl} target="_blank" rel="noreferrer">
+                  浏览器已拦截弹窗，点此手动打开授权页
+                </a>
+              ) : (
+                "请在授权窗口完成登录，此处将自动刷新。"
+              )}
+            </div>
+          )}
+          {auth.last_error && (
+            <div className="host-note" role="alert">
+              {auth.last_error}
+            </div>
+          )}
+          {dirty && <small>请先保存配置更改后再发起授权。</small>}
+        </>
+      )}
+      <div className="row wrap">
+        {auth && (
+          <>
+            <button
+              className="primary"
+              disabled={!s.server_url_configured || dirty || busy || flow.busy}
+              onClick={flow.startOAuth}
+            >
+              {["authorized", "expired", "authorizing"].includes(auth.state)
+                ? "重新授权"
+                : "发起 OAuth 授权"}
+            </button>
+            {(auth.has_token || pending || auth.client_registered) && (
+              <button
+                disabled={busy || flow.busy}
+                onClick={flow.disconnectOAuth}
+              >
+                清除授权
+              </button>
+            )}
+          </>
+        )}
+        <button disabled={busy || flow.busy} onClick={refresh}>
+          <RefreshCw />
+          刷新状态
+        </button>
       </div>
       <div className="row wrap">
         <b>当前底座</b>
         {s.active_agent_id && s.active_agent_protocol ? (
           <>
-            {names[s.active_agent_id] || s.active_agent_id} ·{" "}
             {protocolLabel(s.active_agent_protocol)}
             <Tag color={s.ec_supported_by_active_agent ? "green" : "amber"}>
-              {s.ec_supported_by_active_agent ? "协议兼容" : "暂不支持 EC"}
+              {s.ec_supported_by_active_agent ? "运行中" : "未就绪"}
             </Tag>
           </>
         ) : (
           <Tag>未启动</Tag>
         )}
       </div>
-      {s.auth_type !== "api_key" && (
-        <div>
-          <b>OAuth 授权状态</b>
-          <div className="scroll ec-stores">
-            <table>
-              <thead>
-                <tr>
-                  <th>本机目录</th>
-                  <th>状态</th>
-                  <th>过期时间（北京时间）</th>
-                </tr>
-              </thead>
-              <tbody>
-                {s.token_stores.map((store) => {
-                  const [label, color] = oauth[store.token_status];
-                  return (
-                    <tr key={store.store}>
-                      <td>
-                        <code>{store.store}</code>
-                      </td>
-                      <td>
-                        <Tag color={color}>
-                          {store.file_exists ? label : "无文件"}
-                        </Tag>
-                        {store.has_refresh_token && <small>有刷新记录</small>}
-                      </td>
-                      <td>
-                        {store.expires_at ? (
-                          <time dateTime={store.expires_at}>
-                            {store.expires_at.slice(0, 19).replace("T", " ")}
-                          </time>
-                        ) : (
-                          "—"
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-          <small>只读检查本机授权元数据，凭据由 agy 管理。</small>
-        </div>
-      )}
-      {!!s.denied_servers_present_locally.length && (
-        <p className="host-note success">
-          已隔离本机黑名单服务 · {s.denied_servers_present_locally.join("、")}
-        </p>
-      )}
       {(!!s.warnings.length || s.reauth_hint) && (
         <div className="host-note" role="status">
           {s.warnings.map((text) => (
@@ -145,6 +203,7 @@ export default function EnterpriseContextCard({
   onSave: () => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const [dirty, setDirty] = useState(false);
   const [label, color] = states[status.status];
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -159,7 +218,6 @@ export default function EnterpriseContextCard({
       preferred_tool: String(form.get("preferred_tool")).trim(),
       max_calls_per_reply: Number(form.get("max_calls_per_reply")),
       require_nested_payload_query: form.has("require_nested_payload_query"),
-      pass_server_in_acp_session: form.has("pass_server_in_acp_session"),
       custom_guidance: String(form.get("custom_guidance")).trim(),
     };
     if (
@@ -181,6 +239,7 @@ export default function EnterpriseContextCard({
     setBusy(true);
     try {
       await api("knowledge/enterprise-context", "PUT", values);
+      setDirty(false);
       notify("企业上下文配置已保存");
       onSave();
       refresh();
@@ -200,20 +259,31 @@ export default function EnterpriseContextCard({
           </h2>
           <Tag color={color}>{label}</Tag>
         </div>
-        <div className="row wrap">
-          <ECPortal />
-          <button disabled={busy} onClick={refresh}>
-            <RefreshCw />
-            刷新状态
-          </button>
-        </div>
+        <ECPortal />
       </header>
       <div className="form ec-grid">
-        <ECHealth status={status} />
+        <div className="stack">
+          <div className="row wrap">
+            <b>{status.oauth ? "OAuth 2.0 授权" : "API-Key 连接"}</b>
+            <ConnectionBadge status={status} />
+          </div>
+          <ECHealth
+            status={status}
+            refresh={refresh}
+            dirty={dirty}
+            busy={busy}
+            onAuthorized={() =>
+              api("knowledge/enterprise-context/test", "POST", {})
+                .then(refresh)
+                .catch(notify)
+            }
+          />
+        </div>
         <form
           key={JSON.stringify(config)}
           className="stack ec-form"
           onSubmit={submit}
+          onChange={() => setDirty(true)}
         >
           <div>
             <label className="kb-check">
@@ -249,7 +319,7 @@ export default function EnterpriseContextCard({
             </label>
           </div>
           <label>
-            MCP 服务地址（可选）
+            MCP 服务地址
             <input
               type="url"
               name="server_url"
@@ -259,7 +329,7 @@ export default function EnterpriseContextCard({
               placeholder={
                 config.server_url_configured
                   ? "已设置，留空不修改"
-                  : "留空由底座自行管理"
+                  : "https://mcp.example.com/oauth/server/demo"
               }
             />
           </label>
@@ -293,7 +363,7 @@ export default function EnterpriseContextCard({
                 defaultValue={config.max_calls_per_reply}
               />
             </label>
-            <small>ACP 逐次校验，CLI 按服务隔离并在提示词中约束次数。</small>
+            <small>TwinForge 逐次检查只读权限和调用次数。</small>
           </div>
           <div className="row wrap">
             <label className="kb-check">
@@ -303,14 +373,6 @@ export default function EnterpriseContextCard({
                 defaultChecked={config.require_nested_payload_query}
               />
               要求嵌套 payload.query
-            </label>
-            <label className="kb-check">
-              <input
-                type="checkbox"
-                name="pass_server_in_acp_session"
-                defaultChecked={config.pass_server_in_acp_session}
-              />
-              向 ACP 会话传入服务地址
             </label>
           </div>
           <label>

@@ -1,25 +1,32 @@
-"""Bounded MCP discovery. No tools/call, ambient credentials, cookies or redirect handling."""
+"""Bounded MCP sessions shared by tool discovery and read-only retrieval."""
 
 import asyncio
-import ipaddress
-import json
 import re
-import socket
 import time
 from contextlib import asynccontextmanager
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 
 import httpx
 
-from twinforge.config import EnterpriseContextConfig, validate_mcp_endpoint
+from twinforge.config import EnterpriseContextConfig
 from twinforge.privacy import redact_credentials
-from twinforge.storage import now_ms
+from twinforge.storage import HostingError, now_ms
 
+from . import ec_http
+from .ec_http import (
+    INITIALIZE,
+    ProtocolError,
+    UnsafeEndpoint,
+    _event_reply,
+    _events,
+    _json,
+    _same_origin,
+)
+from .ec_oauth import EXPIRED, NETWORK_ERRORS, ECOAuthManager, protected_resource
 from .ec_secrets import ECSecrets
 from .enterprise_context import classify_tool_policy
 
 _BODY_LIMIT = 256 * 1024
-_PROTOCOL = "2025-03-26"
 _SESSION = re.compile(r"[!-~]{1,1024}")
 _TOOL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}")
 _OPAQUE = re.compile(
@@ -28,128 +35,13 @@ _OPAQUE = re.compile(
 )
 
 
-class ProtocolError(ValueError):
-    pass
-
-
-class UnsafeEndpoint(Exception):
-    pass
-
-
 class AuthRequired(Exception):
-    def __init__(self, challenge):
+    def __init__(self, challenge="", status=401):
+        super().__init__()
         self.challenge = challenge
-
-
-async def _private_trace(event, info):
-    # httpcore logs response headers (which can reflect secrets) and exception text at DEBUG.
-    # Remove those trace fields on this request only, leaving the actual response untouched.
-    if event.endswith((".complete", ".failed")):
-        info.clear()
-
-
-def _public(ip):
-    address = ipaddress.ip_address(ip)
-    if isinstance(address, ipaddress.IPv6Address) and (
-        address.ipv4_mapped
-        or address.sixtofour
-        or address.teredo
-        or address not in ipaddress.ip_network("2000::/3")
-    ):
-        return False
-    return address.is_global and not (
-        address.is_multicast or address.is_reserved or address.is_loopback or address.is_link_local
-    )
-
-
-async def _resolve(url: str):
-    try:
-        validate_mcp_endpoint(url)
-        target = httpx.URL(url)
-        host = target.raw_host.decode("ascii")
-        if not host or host.lower() != urlsplit(url).hostname:
-            raise UnsafeEndpoint
-        if host in ("127.0.0.1", "localhost", "::1"):
-            return "::1" if host == "::1" else "127.0.0.1"
-        addresses = await asyncio.get_running_loop().getaddrinfo(
-            host, target.port or 443, type=socket.SOCK_STREAM
-        )
-        if not addresses or not all(_public(row[4][0]) for row in addresses):
-            raise UnsafeEndpoint
-        return str(ipaddress.ip_address(addresses[0][4][0]))
-    except (ValueError, httpx.InvalidURL, UnicodeError):
-        raise UnsafeEndpoint from None
-
-
-def _same_origin(base, value, *, session=False):
-    if not value or len(value) > 2048 or re.search(r"[\s\\#\x00-\x1f]", value):
-        raise UnsafeEndpoint
-    try:
-        dest = urljoin(base, value)
-        path, sep, query = dest.partition("?")
-        validate_mcp_endpoint(path)
-        if sep and not (
-            session and re.fullmatch(r"(?i)session(?:_?id)?=[A-Za-z0-9._~%+-]{1,512}", query)
-        ):
-            raise UnsafeEndpoint
-        original = httpx.URL(base)
-        url = httpx.URL(dest)
-        if url.scheme != original.scheme or url.netloc != original.netloc:
-            raise UnsafeEndpoint
-        return dest
-    except (ValueError, httpx.InvalidURL):
-        raise UnsafeEndpoint from None
-
-
-async def _chunks(response, limit):
-    if response.headers.get("content-encoding", "identity").lower() != "identity":
-        raise ProtocolError
-    async for chunk in response.aiter_raw():
-        limit[0] -= len(chunk)
-        if limit[0] < 0:
-            raise ProtocolError
-        yield chunk
-
-
-async def _json(response, limit):
-    data = bytearray()
-    async for chunk in _chunks(response, limit):
-        data.extend(chunk)
-    result = json.loads(data)
-    if not isinstance(result, dict):
-        raise ProtocolError
-    return result
-
-
-async def _events(response, limit):
-    pending = bytearray()
-    event, data = "", []
-    async for chunk in _chunks(response, limit):
-        pending.extend(chunk)
-        lines = pending.split(b"\n")
-        pending = lines.pop()
-        for raw in lines:
-            line = raw.rstrip(b"\r").decode("utf8")
-            if not line:
-                if data:
-                    yield event, "\n".join(data)
-                event, data = "", []
-            else:
-                field, _, value = line.partition(":")
-                if field == "event":
-                    event = value.lstrip(" ")
-                elif field == "data":
-                    data.append(value.lstrip(" "))
-
-
-async def _event_reply(events, request_id):
-    async for event, data in events:
-        if event not in ("message", ""):
-            continue
-        response = json.loads(data)
-        if isinstance(response, dict) and response.get("id") == request_id:
-            return response
-    raise ProtocolError
+        self.status = status
+        self.discovery = None
+        self.had_token = False
 
 
 class Discovery:
@@ -160,6 +52,8 @@ class Discovery:
         self.headers = secrets.outbound(policy)
         # Short header values such as version numbers occur inside ordinary tool names.
         self.hidden = {self.url}
+        if secrets.api_key:
+            self.hidden.add(secrets.api_key)
         self.hidden.update(
             value for value in (*self.headers.values(), *secrets.private_values()) if len(value) >= 6
         )
@@ -170,6 +64,8 @@ class Discovery:
             self.hidden.add(target.hostname)
         self.limit = [_BODY_LIMIT]
         self.events = None
+        self.schemas = {}
+        self.next_id = 3
         self.reachable = False
 
     def clean(self, text):
@@ -178,45 +74,21 @@ class Discovery:
         return _OPAQUE.sub("[已脱敏]", " ".join(text.split()))[:240]
 
     @asynccontextmanager
-    async def request(self, target, payload=None, *, public=False):
-        # Pin the approved numeric peer while preserving the original TLS identity and Host.
-        # The low-level transport also avoids httpx's request-URL logging (private paths/SSE ids).
-        url = httpx.URL(target)
-        headers = {} if public else self.headers.copy()
-        headers.update(
-            {
-                "Host": url.netloc.decode("ascii"),
-                "Accept": "application/json"
-                if public
-                else "application/json, text/event-stream"
-                if payload
-                else "text/event-stream",
-                "Accept-Encoding": "identity",
-            }
-        )
-        req = httpx.Request(
-            "POST" if payload else "GET",
-            url.copy_with(host=self.peer),
-            headers=headers,
-            json=payload,
-            extensions={
-                "sni_hostname": url.raw_host.decode("ascii"),
-                "timeout": httpx.Timeout(8, connect=5).as_dict(),
-                "trace": _private_trace,
-            },
-        )
-        res = await self.transport.handle_async_request(req)
-        self.reachable = True
-        try:
-            if res.status_code in (401, 403) and not public:
-                raise AuthRequired(res.headers.get("www-authenticate", ""))
-            if 300 <= res.status_code < 400:
-                raise UnsafeEndpoint
+    async def request(self, target, payload=None):
+        accept = "application/json, text/event-stream" if payload else "text/event-stream"
+        async with ec_http.pinned_request(
+            self.transport,
+            target,
+            peer=self.peer,
+            payload=payload,
+            headers={**self.headers, "Accept": accept},
+        ) as res:
+            self.reachable = True
+            if res.status_code in (401, 403):
+                raise AuthRequired(res.headers.get("www-authenticate", ""), res.status_code)
             if not res.is_success:
                 raise ProtocolError
             yield res
-        finally:
-            await res.aclose()
 
     async def metadata(self, challenge):
         info = {
@@ -224,37 +96,16 @@ class Discovery:
             "authorization_servers": [],
             "scopes_supported": [],
         }
-        match = re.search(r'(?i)\bresource_metadata\s*=\s*"([^"]{1,2048})"', challenge)
-        if not match:
-            return info
         try:
             async with asyncio.timeout(5):
-                address = _same_origin(self.url, match[1])
-                async with self.request(address, public=True) as response:
-                    meta = await _json(response, [65536])
-                servers = meta.get("authorization_servers")
-                if isinstance(servers, list):
-                    for server in servers[:3]:
-                        if (
-                            isinstance(server, str)
-                            and server.startswith("https://")
-                            and len(server) <= 512
-                        ):
-                            host = urlsplit(server).hostname
-                            if host and self.clean(host) == host:
-                                await _resolve(server)
-                                info["authorization_servers"].append(host)
-                scopes = meta.get("scopes_supported")
-                if isinstance(scopes, list):
-                    info["scopes_supported"] = [
-                        s
-                        for s in scopes[:10]
-                        if isinstance(s, str)
-                        and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9._:-]{0,63}", s)
-                        and self.clean(s) == s
-                    ]
-        except (UnsafeEndpoint, OSError, httpx.HTTPError, ValueError, RecursionError):
-            pass  # Optional, unauthenticated metadata never changes the original OAuth challenge.
+                _, servers, scopes = await protected_resource(self.transport, self.url, challenge)
+                for server in servers:
+                    host = urlsplit(server).hostname
+                    if host and self.clean(host) == host:
+                        info["authorization_servers"].append(host)
+                info["scopes_supported"] = [s for s in scopes if self.clean(s) == s]
+        except NETWORK_ERRORS:
+            pass
         return info
 
     async def rpc(self, method, params, request_id=None):
@@ -284,33 +135,27 @@ class Discovery:
             raise ProtocolError
         return reply["result"]
 
-    async def discover(self):
-        self.peer = await _resolve(self.url)
-        if self.policy.transport == "sse":
-            async with asyncio.timeout(5) as handshake, self.request(self.url) as response:
-                limit = [32768]
-                self.events = _events(response, limit)
-                event, path = await anext(self.events, ("", ""))
-                handshake.reschedule(None)
-                if event != "endpoint":
-                    raise ProtocolError
-                self.post_url = _same_origin(self.url, path, session=True)
-                if "=" in self.post_url:
-                    self.hidden.add(self.post_url.split("=", 1)[1])
-                limit[0] = _BODY_LIMIT
-                return await self.tools()
-        return await self.tools()
+    @asynccontextmanager
+    async def session(self):
+        self.peer = await ec_http._resolve(self.url)
+        if self.policy.transport != "sse":
+            yield
+            return
+        async with asyncio.timeout(5) as handshake, self.request(self.url) as response:
+            limit = [32768]
+            self.events = _events(response, limit)
+            event, path = await anext(self.events, ("", ""))
+            handshake.reschedule(None)
+            if event != "endpoint":
+                raise ProtocolError
+            self.post_url = _same_origin(self.url, path, session=True)
+            if "=" in self.post_url:
+                self.hidden.add(self.post_url.split("=", 1)[1])
+            limit[0] = _BODY_LIMIT
+            yield
 
     async def tools(self):
-        init = await self.rpc(
-            "initialize",
-            {
-                "protocolVersion": _PROTOCOL,
-                "capabilities": {},
-                "clientInfo": {"name": "TwinForge", "version": "1.6"},
-            },
-            1,
-        )
+        init = await self.rpc("initialize", INITIALIZE, 1)
         version = init.get("protocolVersion")
         if not isinstance(version, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", version):
             raise ProtocolError
@@ -320,6 +165,7 @@ class Discovery:
         tools = {}
         params = {}
         for index in range(2, 10):
+            self.next_id = index + 1
             page = await self.rpc("tools/list", params, index)
             if not isinstance(page.get("tools"), list):
                 raise ProtocolError
@@ -327,6 +173,9 @@ class Discovery:
                 name = item.get("name") if isinstance(item, dict) else None
                 if not isinstance(name, str) or not _TOOL.fullmatch(name) or name != self.clean(name):
                     continue
+                schema = item.get("inputSchema", {})
+                if isinstance(schema, dict):
+                    self.schemas[name] = schema
                 desc = item.get("description")
                 tools[name] = {
                     "name": name,
@@ -345,8 +194,57 @@ class Discovery:
         raise ProtocolError
 
 
+async def run_session(policy, secrets, oauth, *, retrieve=None):
+    """One bounded operation. Recreate the whole session once after a rejected bearer."""
+    use_oauth = policy.auth_type == "oauth"
+    hidden = oauth.private_values() if use_oauth and oauth else set()
+    token = await oauth.get_valid_access_token(policy) if use_oauth and oauth else None
+    if use_oauth and not token and retrieve:
+        raise AuthRequired
+    for attempt in range(2):
+        async with oauth.transport() if oauth else ec_http.safe_transport() as transport:
+            probe = Discovery(transport, policy, secrets)
+            if use_oauth:
+                probe.headers = {}
+                if token:
+                    probe.headers = {
+                        k: v for k, v in secrets.headers.items() if k.lower() != "authorization"
+                    }
+                    probe.headers["Authorization"] = "Bearer " + token
+                    hidden.update(oauth.private_values())
+                    hidden.add(token)
+                probe.hidden.update(hidden)
+            try:
+                async with probe.session():
+                    if use_oauth and not token:
+                        await probe.rpc("initialize", INITIALIZE, 1)
+                        raise AuthRequired
+                    tools = await probe.tools()
+                    return await retrieve(probe, tools) if retrieve else tools
+            except AuthRequired as auth:
+                if not use_oauth:
+                    raise
+                if token and auth.status == 401:
+                    if not attempt and oauth.has_refresh_token(policy):
+                        fresh = await oauth.get_valid_access_token(
+                            policy, force_refresh=True, failed_token=token
+                        )
+                        if fresh:
+                            token = fresh
+                            continue
+                    await oauth.mark_auth_failed(policy, failed_token=token)
+                auth.had_token = bool(token)
+                if not retrieve:
+                    auth.discovery = await probe.metadata(auth.challenge)
+                raise
+
+
 async def probe_connector(
-    policy: EnterpriseContextConfig, secrets: ECSecrets, token_status: str, registered_in_agy=False
+    policy: EnterpriseContextConfig,
+    secrets: ECSecrets,
+    oauth: ECOAuthManager | None = None,
+    *,
+    allow_oauth: bool = True,
 ):
     start = time.monotonic()
     result = {
@@ -359,48 +257,28 @@ async def probe_connector(
         "transport": policy.transport,
         "server_name": policy.server_name,
     }
-    probe = None
     try:
-        if not policy.server_url and policy.auth_type == "oauth" and registered_in_agy:
-            # A registration is authority to check metadata only, never to contact that endpoint.
-            result.update(tools_source="unprobed_oauth_proxy", auth_required=token_status != "valid")
-            if token_status == "valid":
-                status = "oauth_managed_by_agy"
-                message = "本机 agy 授权有效。未发起直连，查看工具目录需填写请求地址。"
-            else:
-                status = "needs_reauth"
-                message = "请在本机 agy 中完成 OAuth 授权。未发起直连，查看工具目录需填写请求地址。"
-        elif not policy.server_url:
+        if not policy.server_url:
             status, message = "config_incomplete", "直连检测需要填写请求地址。"
         elif policy.auth_type == "api_key" and not (secrets.api_key or secrets.headers):
             status, message = "config_incomplete", "请填写 API Key 或鉴权请求头"
         else:
-            async with (
-                asyncio.timeout(12),
-                httpx.AsyncHTTPTransport(trust_env=False, verify=True) as transport,
-            ):
-                probe = Discovery(transport, policy, secrets)
-                try:
-                    items = await probe.discover()
-                    result.update(ok=True, tools=items, tools_source="live_probe")
-                    status, message = "connected", f"连接成功，发现 {len(items)} 个工具"
-                except AuthRequired as auth:
-                    result["auth_required"] = True
-                    if policy.auth_type == "api_key":
-                        status, message = "auth_failed", "服务拒绝了鉴权信息，请检查 API Key 与请求头"
-                    else:
-                        result["oauth_discovery"] = await probe.metadata(auth.challenge)
-                        result["tools_source"] = "unprobed_oauth_proxy"
-                        if token_status == "valid":
-                            status, message = (
-                                "oauth_managed_by_agy",
-                                "服务可达。授权由 agy 托管，直连无权读取工具目录。",
-                            )
-                        else:
-                            status, message = (
-                                "needs_reauth",
-                                "服务要求授权，请在本机 agy 中完成 OAuth 登录",
-                            )
+            async with asyncio.timeout(12):
+                items = await run_session(policy, secrets, oauth if allow_oauth else None)
+            result.update(ok=True, reachable=True, tools=items, tools_source="live_probe")
+            status, message = "connected", f"连接成功，发现 {len(items)} 个工具"
+    except AuthRequired as auth:
+        result.update(auth_required=True, reachable=True)
+        if policy.auth_type == "api_key":
+            status, message = "auth_failed", "服务拒绝了鉴权信息，请检查 API Key 与请求头"
+        else:
+            result["oauth_discovery"] = auth.discovery
+            status = "needs_reauth"
+            message = (
+                EXPIRED if auth.had_token else "服务要求 OAuth 授权，请点击「发起 OAuth 授权」完成登录"
+            )
+    except HostingError:
+        status, message = "unreachable", "无法获取 OAuth 授权，请检查本机授权状态或稍后重试"
     except UnsafeEndpoint:
         status, message = "unsafe_endpoint", "已拦截不安全的地址、域名解析或跳转"
     except (TimeoutError, httpx.TimeoutException):
@@ -412,7 +290,6 @@ async def probe_connector(
     result.update(
         probe_status=status,
         message=message,
-        reachable=bool(probe and probe.reachable),
         latency_ms=int((time.monotonic() - start) * 1000),
         checked_at_ms=now_ms(),
     )

@@ -104,7 +104,7 @@ class CLIBackend:
         self.on_worker_failure = on_worker_failure
         self.mcp_policy_provider = mcp_policy_provider
         self.mcp_policy = mcp_policy_provider() if mcp_policy_provider else None
-        self.worker_settings_key = self._settings(self.mcp_policy, True)
+        self.worker_settings_key = self._settings(self.mcp_policy, False)
         self.lock = asyncio.Lock()
         self.worker = None
         self.worker_model = ""
@@ -127,13 +127,8 @@ class CLIBackend:
         return None
 
     def _turn_settings(self, request):
-        if self.name != "agy":
-            return request.restrict_mcp(None), None
         current = self.mcp_policy_provider() if self.mcp_policy_provider else self.mcp_policy
-        if self.mcp_policy_provider or current is not None:
-            request = request.restrict_mcp(current)
-        policy = request.effective_mcp_policy
-        return request, self._settings(policy or current, policy is not None)
+        return request.restrict_mcp(None), self._settings(current, False)
 
     async def spawn(self, prompt, model, *, stream=False, permissions=None):
         settings_path = None
@@ -163,7 +158,7 @@ class CLIBackend:
         if not self.stream:
             return
         self.worker_model = self.settings.model
-        self.worker_settings_key = self._settings(self.mcp_policy, True)
+        self.worker_settings_key = self._settings(self.mcp_policy, False)
         self.worker, _ = await self.spawn(
             "", self.worker_model, stream=True, permissions=self.worker_settings_key
         )

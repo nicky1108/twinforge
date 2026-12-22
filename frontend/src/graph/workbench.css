@@ -1172,16 +1172,6 @@ a.button.ec-portal-link:hover {
 .ec-status {
   grid-area: status;
 }
-.ec-status .ec-stores table {
-  white-space: normal;
-  table-layout: fixed;
-}
-.ec-status .ec-stores :is(td, th) {
-  padding: 9px 8px;
-}
-.ec-status .ec-stores th:nth-child(2) {
-  width: 26%;
-}
 .ec-status time {
   font-variant-numeric: tabular-nums;
 }
@@ -1189,17 +1179,6 @@ a.button.ec-portal-link:hover {
   padding-block: 15px;
   border-block: 1px solid var(--line);
   gap: 14px;
-}
-.ec-status .ec-guide {
-  background: #f5f5ff;
-  border-radius: 10px;
-  padding: 16px;
-  gap: 12px;
-}
-.ec-guide ol {
-  padding-left: 18px;
-  margin: 0;
-  line-height: 1.75;
 }
 .ec-connector {
   grid-area: connector;

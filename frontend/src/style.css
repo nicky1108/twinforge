@@ -2240,14 +2240,37 @@ label.quick-owner {
 .ec-grid .stack {
   gap: 15px;
 }
-.ec-stores {
-  margin-top: 10px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
+.ec-health,
+.ec-oauth-meta dd {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
-.ec-stores :is(th, td) {
-  font-size: 12px;
-  padding: 10px;
+.ec-oauth-meta {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 10px 14px;
+  padding: 14px;
+  margin: 0;
+  background: #f7f8fb;
+  border-radius: 10px;
+  font-size: 13px;
+}
+.ec-oauth-meta dt {
+  color: var(--gray);
+}
+.ec-oauth-meta dd {
+  margin: 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.ec-oauth-pending {
+  background: #f5f5ff;
+  color: var(--primary);
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+.ec-oauth-pending a {
+  text-decoration: underline;
 }
 .ec-form {
   border-left: 1px solid var(--line);
@@ -2294,42 +2317,12 @@ label.quick-owner {
   .kb-space > div:last-child {
     justify-content: flex-end;
   }
-  .ec-stores table,
-  .ec-stores tbody {
-    display: block;
-    white-space: normal;
-  }
-  .ec-stores thead {
-    position: absolute;
-    clip-path: inset(50%);
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-  }
-  .ec-stores tr {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: space-between;
-    align-items: center;
-    padding: 9px 12px;
+  .ec-oauth-meta {
+    grid-template-columns: minmax(0, 1fr);
     gap: 4px;
   }
-  .ec-stores tr + tr {
-    border-top: 1px solid var(--line);
-  }
-  .ec-stores td {
-    border: none;
-    padding: 0;
-  }
-  .ec-stores td:last-child {
-    flex-basis: 100%;
-    color: var(--gray);
-  }
-  .ec-stores time::before {
-    content: "过期时间（北京时间） ";
-  }
-  .ec-stores td:last-child:not(:has(time)) {
-    display: none;
+  .ec-oauth-meta dd {
+    text-align: left;
   }
 }
 @media (max-width: 410px) {

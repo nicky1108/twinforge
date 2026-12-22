@@ -124,7 +124,7 @@ def test_private_storage_roundtrip_rollback_and_rebinding(client, monkeypatch, c
     assert client.put(EC, json={"headers": [{"name": "X-Tenant", "value": ""}]}).is_success
     assert path.read_bytes() == original
     status = client.get(EC + "/status")
-    assert status.json()["connection_state"] == "configured" and status.json()["token_stores"] == []
+    assert status.json()["connection_state"] == "configured" and status.json()["oauth"] is None
     for change in (
         {"server_url": URL + "-2"},
         {"server_name": "other"},
@@ -289,25 +289,27 @@ def test_import_invalid(client, raw):
         assert "不支持本地命令行" in response.text
 
 
-def test_oauth_independent_from_enable_without_local_registration(client, tmp_path):
+def test_oauth_independent_from_enable_without_local_registration(client, tmp_path, monkeypatch):
     status = lambda: client.get(EC + "/status").json()
     assert status()["connection_state"] == "not_configured"
     assert client.put(EC, json={"server_url": URL}).is_success
     path = tmp_path / ".gemini/antigravity-cli/mcp_oauth_tokens.json"
     path.parent.mkdir(parents=True)
     secret = secrets.token_urlsafe()
-    for offset, expected in [(-600, "needs_reauth"), (600, "connected")]:
-        data = json.dumps(
-            {"tokens": {URL + "/": {"expiresAt": time.time() + offset, "accessToken": secret}}}
-        )
-        path.write_text(data)
-        state = status()
-        assert state["status"] == "disabled" and state["connection_state"] == expected
-        assert state["token_expires_at"].endswith("+08:00")
-        assert "Authenticate" in str(state["oauth_guide"]) and "/mcp" in str(state["oauth_guide"])
-        assert state["oauth_guide"]["reauth_commands"] == ["agy"]
-        assert secret not in str(state) and URL not in str(state)
-        assert path.read_text() == data
+    data = json.dumps({"tokens": {URL: {"expiresAt": time.time() + 600, "accessToken": secret}}})
+    path.write_text(data)
+    original = type(path).open
+
+    def prohibit_read(self, *args, **kwargs):
+        assert ".gemini" not in self.parts
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(path), "open", prohibit_read)
+    state = status()
+    assert state["status"] == "disabled" and state["connection_state"] == "unauthorized"
+    assert state["oauth"]["managed_by"] == "twinforge" and not state["oauth"]["has_token"]
+    assert secret not in str(state) and URL not in str(state)
+    assert "antigravity" not in str(state) and "agy" not in state["reauth_hint"]
 
 
 def test_tool_rules_and_transport(client):
@@ -324,14 +326,9 @@ def test_tool_rules_and_transport(client):
         allowed_tools=["context_graph_ask", "write_doc", "personal_context_search"],
         denied_tools=["get_b"],
     )
-    assert build_acp_mcp_servers(policy) == [
-        {"type": "sse", "url": URL, "headers": [], "name": "ec-oauth"}
-    ]
+    assert build_acp_mcp_servers(policy) == []
     rules = build_agy_mcp_settings(policy, True)["permissions"]
-    assert "mcp(ec-oauth:context_graph_ask)" in rules["allow"] and "write_doc" not in str(
-        rules["allow"]
-    )
-    assert "mcp(*get_b*)" in rules["deny"]
+    assert rules["allow"] == [] and "mcp(*)" in rules["deny"]
     for tool in [*policy.allowed_tools, "list_context_set_ids", "get_a", "get_b"]:
         params = {
             "toolCall": {"name": tool, "serverName": "ec-oauth"},
@@ -457,7 +454,7 @@ def test_live_discovery_with_private_headers(client, local_mcp, path, caplog):
     assert "企业查询" in tools[0]["description"]
     status = client.get(EC + "/status")
     assert status.json()["connection_state"] == "connected"
-    assert "底座独立授权" in str(status.json()["warnings"])
+    assert not status.json()["warnings"]
     assert r._ec_cache.stat().st_mode & 0o777 == 0o600
     assert r._load_ec_cache()["tools_source"] == "cache"
     assert secret not in draft.text + res.text + status.text + caplog.text + r._ec_cache.read_text()
@@ -492,7 +489,9 @@ def test_challenge_uses_no_agent_tokens_or_private_headers(client, local_mcp, tm
     token = secrets.token_hex()
     path.write_text(json.dumps({"ec-oauth": {"access_token": token, "expires_at": time.time() + 60}}))
     response = client.post(EC + "/test", json=fields)
-    assert response.json()["probe_status"] == "oauth_managed_by_agy"
+    assert response.json()["probe_status"] == "needs_reauth"
+    assert "发起 OAuth 授权" in response.json()["message"]
+    assert all(not c[2].get("Authorization") and not c[2].get("X-Tenant") for c in calls)
     assert token not in response.text + str([dict(c[2]) for c in calls])
     assert secret not in response.text
     # A subsequent credential-free request can still receive opaque strings in public metadata.

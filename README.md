@@ -106,8 +106,8 @@ $TWINFORGE_HOME/
 1. 在「钉钉知识库」添加已授权的空间 ID 或 HTTPS 地址。**新空间默认允许对外引用**，内部资料请在保存前收紧披露级别。账号依次采用试搜请求、空间、工作区配置的 Profile，均留空时使用 dws 当前账号。
 2. 用「询时试搜」核对改写词、命中文档和链接。勾选「验证业务触发判定」可复现代回的触发条件。静默期并行检索本地和实时资料，最多合并 10 条、读取 4 篇文字文档。实时摘要只供本次请求使用，TwinForge 不将它写入本地索引或审计。
 3. 在「Enterprise Context」配置主服务和白黑名单。代回优先依据本地图谱处理人物关系，优先用实时文档回答业务问题。仅在需要补充企业知识时使用 EC。敏感人事问题不触发实时检索或 EC 授权，分身婉拒代答。
-4. ACP 逐次检查只读工具与调用上限。agy CLI 通过工作区私有的 `--settings` 文件隔离服务，单轮次数由提示词约束。请只允许已确认只提供只读工具的服务。图谱梳理、知识召回及敏感轮次均关闭 EC。修改策略后，常驻 agy CLI 会自动轮换。
-5. 「刷新状态」只读检查本机 agy 的 MCP 注册信息和 OAuth 授权元数据，显示北京时间过期时间。仅提取目标服务的 `url` 或 `serverUrl`，检查主服务和黑名单服务是否存在。按工作区地址、本机注册地址及服务名查找授权记录。请求头、环境变量和令牌值均不解码，不写回任何 agy 文件。状态接口以布尔值表示地址是否已设置、是否可解析，不返回私有地址。
+4. TwinForge 直接检索企业上下文，逐次校验服务、工具和调用上限。底座只接收本轮脱敏摘录。兼容字段 `pass_server_in_acp_session` 不再控制会话，EC 地址和凭据不会下发给底座。
+5. 「刷新状态」显示本工作区的授权状态、北京时间过期时间、授权域名和权限范围。设置连接和启用代回相互独立。
 
 ### 在个人图谱切换千问办公 EC 模式
 
@@ -120,11 +120,11 @@ $TWINFORGE_HOME/
    {"mcpServers":{"ec-oauth":{"url":"https://mcp.example.com/oauth/server/demo","headers":{}}}}
    ```
 
-3. 默认 OAuth 由 agy 托管。点「发起 OAuth 授权」查看引导。在本机终端运行 `agy`，在交互界面输入 `/mcp`，选择与工作区标识一致的服务，核对地址后选择 `Authenticate`，在浏览器完成授权。回到 TwinForge 刷新状态。服务未列出时需先在 agy 中配置。若工作区地址留空，已注册服务仍可检查授权状态，「连接器检测」只检查本机元数据，不会自动向注册地址发请求。
-4. 「连接器检测」使用当前表单，不保存草稿。「保存/连接」保存后再检测。「重新加载工具」通过 MCP 握手和 `tools/list` 获取名称、简介和只读判定，不执行业务工具。若服务要求 OAuth，直连检测没有 agy 的授权，可能只显示服务可达。已保存连接的成功检测结果缓存在工作区的 `ec_tools_cache.json`。
-5. 工具白名单留空时使用默认只读规则。指定白名单后还须包含首选工具。ACP 会拦截写操作、`personal_context_search`、黑名单和超预算调用。CLI 的权限匹配由 agy 执行。只有可信只读服务才能加入代回白名单。
+3. 选择 OAuth 2.0 并保存地址，点「发起 OAuth 授权」，在新窗口完成登录。若浏览器拦截弹窗，点击卡片内的链接。授权链接 10 分钟内有效，服务需支持动态客户端注册和 PKCE S256。请在运行 TwinForge 的本机用回环地址打开控制台。授权成功后自动加载工具，支持自动续期的连接会在下次调用时刷新。
+4. 「连接器检测」使用当前表单，不保存草稿。「保存/连接」保存后再检测。「重新加载工具」通过 MCP 握手和 `tools/list` 获取名称、简介和只读判定，不执行业务工具。已保存连接的成功检测结果缓存在工作区的 `ec_tools_cache.json`。
+5. 工具白名单留空时使用默认只读规则，指定白名单后须包含首选工具。只有可信只读服务才能加入代回白名单。TwinForge 拦截写操作、`personal_context_search`、黑名单和超预算调用。启用后，实时知识库未命中时，符合条件的消息会作为查询发送给所配置的服务。
 
-请求地址保存在本机工作区配置中，已保存的远程地址在控制台与 API 中隐藏。API Key 和所有请求头值只用于直连检测，存入 `TWINFORGE_HOME/workspaces/<id>/ec_secrets.json`（本机明文文件，权限 `0600`），不会传给代回底座。保存后留空保留已有值，删除行或清除密钥后再保存可移除。更换地址或鉴权方式时需要重填或清除旧凭据。请保护整个数据目录和备份。
+远程请求地址在控制台与 API 中隐藏。OAuth 凭据存入工作区的 `ec_oauth.json`，API Key 和请求头值存入 `ec_secrets.json`，均为权限 `0600` 的本机文件，供检测和检索使用。请保护数据目录和备份。「清除授权」移除本机授权与工具缓存。更换地址或鉴权方式会清除旧授权，已保存的密钥或请求头需要重新填写或移除。
 
 ### 使用个人图谱工作台
 
@@ -289,6 +289,7 @@ curl -fsS "$base/api/audit"
 | `GET/PUT /api/knowledge/enterprise-context`、`GET /api/knowledge/enterprise-context/status` | 读取和增量更新 EC 配置，或查看授权状态与上次检测。省略字段时保留原值，`clear_api_key: true` 清除密钥，`headers: []` 清除请求头 |
 | `POST /api/knowledge/enterprise-context/parse-json`、`POST /api/knowledge/enterprise-context/import-json` | 传 `raw_json` 字符串预览或导入。多个候选时需通过 `selected_server` 指定原服务名，未选择就保存返回 409 |
 | `POST /api/knowledge/enterprise-context/test` | 传 `{}` 检测已保存配置，或传表单字段检测草稿 |
+| `POST /api/context/ec/oauth/start`、`GET /api/context/ec/oauth/callback`、`POST /api/context/ec/oauth/disconnect` | 发起授权、接收浏览器回调、清除本机授权。回调通过一次性状态值定位工作区，无需指定工作区参数 |
 | `POST /api/knowledge/recall` | 传 `{"query":"试点","zone":"owner_self","limit":5}`，返回回答、引用、片段与模型诊断 |
 | `GET /api/connectors/cli/status` | 查询两种 CLI 的状态，`refresh=true` 重新探测 |
 | `POST /api/connectors/{platform}/cli/{action}` | 平台使用 `dingtalk` 或 `feishu`，操作使用 `install`、`connect`、`disconnect`。连接时可传 `profile` 或 `identity` |

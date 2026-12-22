@@ -23,7 +23,7 @@ const { default: VaultPanel } = await vite.ssrLoadModule(
 const { default: LiveSpacesCard, LiveSearchResults } = await vite.ssrLoadModule(
   "/src/LiveSpacesCard.tsx",
 );
-const { default: EnterpriseContextCard } = await vite.ssrLoadModule(
+const { default: EnterpriseContextCard, ECHealth } = await vite.ssrLoadModule(
   "/src/EnterpriseContextCard.tsx",
 );
 
@@ -34,6 +34,46 @@ const { reasons } = await vite.ssrLoadModule("/src/Dashboard.tsx");
 
 const { default: ReplyBadgeCard } = await vite.ssrLoadModule("/src/ReplyBadgeCard.tsx");
 const { HabitsPanel, LedgerPanel } = await vite.ssrLoadModule("/src/Graph.tsx");
+
+const { GraphHeading } = await vite.ssrLoadModule("/src/Graph.tsx");
+const { ECPortal } = await vite.ssrLoadModule("/src/EnterpriseContextCard.tsx");
+const { ECEditor } = await vite.ssrLoadModule(
+  "/src/graph/EnterpriseGraphPanel.tsx",
+);
+const { ECJsonForm, ECJsonInput, ECConnectorForm, importedFields, initDraft, payload } =
+  await vite.ssrLoadModule("/src/graph/ECConnectorForm.tsx");
+
+const ecConfig = {
+  server_name: "ec-oauth",
+  server_url: "",
+  transport: "streamable_http",
+  auth_type: "oauth",
+  api_key_header: "Authorization",
+  headers: [],
+  allowed_tools: [],
+  denied_tools: ["personal_context_search"],
+  allowed_mcp_servers: ["ec-oauth"],
+  denied_mcp_servers: ["contextui"],
+  preferred_tool: "context_graph_ask",
+  max_calls_per_reply: 2,
+  pass_server_in_acp_session: true,
+  require_nested_payload_query: true,
+  enabled: false,
+};
+const legacyAuth = /\bagy\b|antigravity|mcp_oauth_tokens|本机目录|托管|复制启动命令|向 ACP 会话传入服务地址/i;
+const ecStatus = {
+  ...ecConfig,
+  connection_state: "not_configured",
+  server_url_configured: false,
+  warnings: [],
+  oauth: {
+    state: "not_configured",
+    scopes: [],
+    managed_by: "twinforge",
+  },
+};
+
+const { openOAuth, watchOAuth, clearOAuth } = await vite.ssrLoadModule("/src/graph/useECOAuth.ts");
 
 function cli(overrides) {
   const status = {
@@ -213,16 +253,11 @@ test("询时试搜展示改写、可打开链接、摘要、降级与敏感拦�
   assert.doesNotMatch(blocked, /测试文档|示例摘要/);
 });
 
-test("企业上下文回显策略与 OAuth 目录元数据，隐藏凭据", () => {
+test("知识源页显示本工作区授权和代回策略，不回显凭据", () => {
   const config = {
-    server_name: "ec-oauth",
-    server_url: "",
-    preferred_tool: "context_graph_ask",
+    ...ecConfig,
     allowed_mcp_servers: ["ec-oauth", "other"],
-    denied_mcp_servers: ["contextui"],
     max_calls_per_reply: 3,
-    require_nested_payload_query: true,
-    pass_server_in_acp_session: true,
     custom_guidance: "示例引导",
   };
   const hidden = randomUUID();
@@ -233,47 +268,31 @@ test("企业上下文回显策略与 OAuth 目录元数据，隐藏凭据", () =
     ["needs_reauth", "需重新授权"],
   ]) {
     const status = {
+      ...ecStatus,
       status: key,
-      server_name: config.server_name,
-      server_registered_in_agy: true,
       active_agent_id: "agy",
       active_agent_protocol: "acp",
       ec_supported_by_active_agent: true,
-      warnings: [],
-      denied_servers_present_locally: ["contextui"],
-      reauth_hint: key === "needs_reauth" ? "请在本机终端重新授权" : "",
-      token_stores: ["antigravity-cli", "antigravity-acp", "antigravity"].map(
-        (store, i) => ({
-          store,
-          file_exists: i !== 1,
-          token_status:
-            i === 1 ? "missing" : key === "ready" ? "valid" : "expired",
-          expires_at: i !== 1 ? "2030-01-02T03:04:05+08:00" : null,
-          access_token: hidden,
-          refresh_token: hidden,
-        }),
-      ),
+      oauth: {
+        ...ecStatus.oauth,
+        state: key === "ready" ? "authorized" : "expired",
+        has_token: true,
+        expires_at: "2030-01-02T03:04:05+08:00",
+        access_token: hidden,
+        refresh_token: hidden,
+        client_secret: hidden,
+      },
     };
     const html = render(EnterpriseContextCard, {
       config: { ...config, enabled: key !== "disabled" },
       status,
     });
     assert.ok(html.includes(label) && !html.includes(hidden));
-    assert.match(html, /刷新状态.*已注册.*ACP.*协议兼容/);
-    assert.match(
-      html,
-      /antigravity-cli.*2030-01-02 03:04:05.*antigravity-acp.*无文件.*antigravity/,
-    );
-    assert.match(
-      html,
-      /已隔离本机黑名单服务 · contextui.*context_graph_ask.*ec-oauth, other.*每次代回调用上限.*value="3"/,
-    );
-    assert.match(
-      html,
-      /payload.query.*向 ACP 会话传入服务地址.*示例引导.*保存配置/,
-    );
-    if (key === "needs_reauth")
-      assert.match(html, /已过期.*请在本机终端重新授权/);
+    assert.match(html, /2030-01-02 03:04:05.*重新授权.*清除授权.*刷新状态.*运行中/);
+    assert.match(html, /context_graph_ask.*ec-oauth, other.*每次代回调用上限.*value="3"/);
+    assert.match(html, /payload.query.*示例引导.*保存配置/);
+    assert.doesNotMatch(html, legacyAuth);
+    assert.match(html, /href="https:\/\/ec\.dingtalk\.com" target="_blank" rel="noopener noreferrer"/);
   }
 });
 
@@ -392,40 +411,6 @@ test("中心人物和三个外部来源的只读配置", () => {
   assert.match(markup, /外部习惯文件.*外部风格偏好文件.*外部台账文件.*近期消息按规则提炼事项.*保存来源设置/);
 });
 
-const { GraphHeading } = await vite.ssrLoadModule("/src/Graph.tsx");
-const { ECPortal } = await vite.ssrLoadModule("/src/EnterpriseContextCard.tsx");
-const { ECEditor } = await vite.ssrLoadModule(
-  "/src/graph/EnterpriseGraphPanel.tsx",
-);
-const { ECJsonForm, ECJsonInput, ECConnectorForm, importedFields, initDraft, payload } =
-  await vite.ssrLoadModule("/src/graph/ECConnectorForm.tsx");
-
-const ecConfig = {
-  server_name: "ec-oauth",
-  server_url: "",
-  transport: "streamable_http",
-  auth_type: "oauth",
-  api_key_header: "Authorization",
-  headers: [],
-  allowed_tools: [],
-  denied_tools: ["personal_context_search"],
-  allowed_mcp_servers: ["ec-oauth"],
-  denied_mcp_servers: ["contextui"],
-  preferred_tool: "context_graph_ask",
-  max_calls_per_reply: 2,
-  pass_server_in_acp_session: true,
-  require_nested_payload_query: true,
-  enabled: false,
-};
-const ecStatus = {
-  ...ecConfig,
-  connection_state: "not_configured",
-  token_stores: [],
-  denied_servers_present_locally: [],
-  warnings: [],
-  oauth_guide: { agy_installed: true },
-};
-
 test("个人图谱选择本地或千问办公 EC，控制台在隔离标签页打开", () => {
   const local = render(GraphHeading, { mode: "local" });
   assert.match(
@@ -446,58 +431,126 @@ test("个人图谱选择本地或千问办公 EC，控制台在隔离标签页�
   );
 });
 
-test("EC 表单默认 OAuth 和 Streamable HTTP，授权状态与代回开关独立", () => {
+test("EC 表单、JSON 和 OAuth 状态与代回开关独立", () => {
+  const hidden = randomUUID();
   for (const [state, label] of [
     ["not_configured", "未配置"],
-    ["needs_reauth", "需重新授权"],
-    ["connected", "已连接"],
+    ["unauthorized", "未授权"],
+    ["authorizing", "授权中"],
+    ["expired", "已过期"],
+    ["authorized", "已授权"],
   ]) {
     const status = {
       ...ecStatus,
-      connection_state: state,
-      token_expires_at:
-        state === "not_configured" ? null : "2030-01-02T03:04:05+08:00",
+      server_url_configured: state !== "not_configured",
+      oauth: {
+        state,
+        scopes: ["user", "read"],
+        authorization_server_host: "auth.example.com",
+        has_token: state === "authorized",
+        has_refresh_token: state === "authorized",
+        needs_refresh: state === "authorized",
+        expires_at: "2030-01-01T19:04:05Z",
+        pending_expires_at: "2030-01-02T04:00:00+08:00",
+        access_token: hidden, refresh_token: hidden, client_secret: hidden,
+      },
     };
     const html = render(ECEditor, { config: ecConfig, status });
-    assert.ok(html.includes(label));
-    if (state !== "not_configured")
-      assert.match(html, /北京时间.*2030-01-02 03:04:05/);
-    assert.match(
-      html,
-      /OAuth 授权.*刷新状态.*填写配置.*JSON 配置.*名称.*描述.*传输方式/,
-    );
-    assert.match(
-      html,
-      /value="streamable_http" selected=""[^<]*Streamable HTTP.*SSE（兼容）.*请求地址/,
-    );
-    assert.match(
-      html,
-      /API-Key 认证.*checked=""[^>]*value="oauth".*OAuth 认证/,
-    );
-    assert.match(
-      html,
-      /请求头（Headers）.*添加一行.*连接器检测.*保存\/连接.*重新加载工具.*尚未加载工具/,
-    );
-    assert.match(
-      html,
-      /服务白名单.*服务黑名单.*contextui.*工具白名单.*工具黑名单.*personal_context_search/,
-    );
+    assert.ok(html.includes(label) && !html.includes(hidden));
+    assert.doesNotMatch(html, legacyAuth);
+    if (state === "not_configured")
+      assert.match(html, /<button[^>]*disabled=""[^>]*>发起 OAuth 授权/);
+    if (state === "unauthorized") {
+      assert.match(html, /<button class="primary">发起 OAuth 授权/);
+      assert.doesNotMatch(html, /清除授权/);
+      assert.match(render(ECHealth, { status, dirty: true }), /请先保存.*disabled=""[^>]*>发起 OAuth 授权/);
+    }
+    if (state === "authorizing")
+      assert.match(html, /链接过期时间.*2030-01-02 04:00:00.*自动刷新.*重新授权.*清除授权/);
+    if (state === "authorized")
+      assert.match(html, /北京时间.*2030-01-02 03:04:05.*auth\.example\.com.*user、read.*支持自动刷新.*下次调用自动续期.*重新授权.*清除授权/);
+    if (state === "expired") assert.match(html, /已过期.*重新授权/);
+    assert.match(html, /OAuth 2\.0 授权.*刷新状态.*填写配置.*JSON 配置.*名称.*描述.*传输方式/);
+    assert.match(html, /value="streamable_http" selected=""[^<]*Streamable HTTP.*SSE（兼容）.*请求地址/);
+    assert.match(html, /API-Key 认证.*checked=""[^>]*value="oauth".*OAuth 认证/);
+    assert.match(html, /请求头（Headers）.*添加一行.*连接器检测.*保存\/连接.*重新加载工具.*尚未加载工具/);
+    assert.match(html, /服务白名单.*服务黑名单.*contextui.*工具白名单.*工具黑名单.*personal_context_search/);
   }
 });
 
-test("EC 未填直连地址时显示本机注册和授权来源，隐藏注册地址", () => {
-  const status = {
-    ...ecStatus,
-    server_registered_in_agy: true,
-    server_url_configured: false,
-    resolved_server_configured: true,
-    resolved_server_url: "https://mcp.example.org/context",
-    denied_servers_present_locally: ["contextui"],
-    connection_state: "connected",
+test("EC API-Key 模式显示连接状态，隐藏 OAuth 操作和服务地址", () => {
+  for (const [state, label] of [["not_configured", "未配置"], ["configured", "已配置 · 待检测"], ["connected", "已连接"]]) {
+    const status = {
+      ...ecStatus, connection_state: state, auth_type: "api_key",
+      oauth: null, resolved_server_url: "https://mcp.example.org/context",
+    };
+    const config = { ...ecConfig, auth_type: "api_key" };
+    const html = render(ECEditor, { config, status });
+    assert.match(html, /API-Key 连接.*刷新状态/);
+    assert.ok(html.includes(label) && !html.includes(status.resolved_server_url));
+    assert.doesNotMatch(html, /发起 OAuth 授权|重新授权|清除授权/);
+    assert.doesNotMatch(render(ECConnectorForm, {draft:initDraft(config)}), legacyAuth);
+  }
+});
+
+test("EC OAuth 发起、弹窗拦截、同源消息、轮询清理与断开", async (t) => {
+  const requests = [];
+  const authUrl = "https://auth.example.com/authorize";
+  const origin = "http://localhost:5173";
+  let popup = {}, refreshes = 0, timer, listener, result;
+  const globals = {
+    location: { origin },
+    localStorage: { getItem: () => "demo" },
+    window: {
+      open(url, target, features) {
+        assert.equal(url, authUrl);
+        assert.equal(target, "twinforge-ec-oauth");
+        assert.doesNotMatch(features, /noopener/);
+        return popup;
+      },
+      setInterval(fn, ms) { assert.equal(ms, 2000); timer = fn; return 1; },
+      clearInterval(id) { assert.equal(id, 1); timer = null; },
+      addEventListener(key, fn) { assert.equal(key, "message"); listener = fn; },
+      removeEventListener(key, fn) { if (fn === listener) listener = null; },
+    },
+    fetch: async (url, options) => {
+      requests.push([url.pathname, url.search, options.method, JSON.parse(options.body)]);
+      return { ok: true, json: async () => ({ authorization_url: authUrl, expires_at_ms: Date.now()+600000 }) };
+    },
   };
-  const html = render(ECEditor, { config: ecConfig, status });
-  assert.match(html, /已连接.*已注册.*未设置直连地址.*本机 agy 注册地址检查授权.*已隔离本机黑名单服务/);
-  assert.ok(!html.includes(status.resolved_server_url));
+  for (const [key, value] of Object.entries(globals)) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { value, configurable: true });
+    t.after(() => old ? Object.defineProperty(globalThis, key, old) : delete globalThis[key]);
+  }
+  assert.equal((await openOAuth()).fallbackUrl,"");
+  assert.deepEqual(requests[0], ["/api/context/ec/oauth/start", "?workspace=demo", "POST", {redirect_origin:origin}]);
+  popup = null;
+  const blocked = await openOAuth();
+  assert.equal(blocked.fallbackUrl, authUrl);
+  const watch = (expires) => watchOAuth("demo", expires, () => refreshes++, (ok) => { result = ok; });
+  watch(blocked.expires);
+  timer();
+  assert.equal(refreshes,1);
+  const data = { type: "twinforge:ec-oauth-callback", workspace:"demo", ok:true };
+  listener({origin: "https://auth.example.com", data});
+  listener({origin, data:{...data,workspace:"other"}});
+  listener({origin, data:{...data,type:"unknown"}});
+  assert.equal(result, undefined);
+  listener({origin, data});
+  assert.equal(result, true);
+  assert.equal(listener, null);
+  assert.equal(timer, null);
+  watch(0);
+  timer();
+  assert.equal(result, false);
+  assert.equal(timer,null);
+  const unmount = watch(blocked.expires);
+  unmount();
+  assert.equal(listener,null);
+  assert.equal(timer,null);
+  await clearOAuth();
+  assert.deepEqual(requests.at(-1), ["/api/context/ec/oauth/disconnect", "?workspace=demo", "POST", {}]);
 });
 
 test("EC API Key 与请求头回填仅显示已设置，空值提交保留配置", () => {
