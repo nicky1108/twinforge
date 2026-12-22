@@ -52,7 +52,7 @@ function SpaceEditor({
       workspace_url: form.get("workspace_url"),
       disclosure_scope: scope,
       topic_keywords: commaList(form.get("topic_keywords")),
-      dws_profile: String(form.get("dws_profile")).trim() || null,
+      cli_profile: String(form.get("cli_profile")).trim() || null,
       enabled: form.has("enabled"),
       ...Object.fromEntries(
         quotas.map(([key]) => [key, Number(form.get(key))]),
@@ -108,8 +108,8 @@ function SpaceEditor({
         <label>
           DWS Profile（可选）
           <input
-            name="dws_profile"
-            defaultValue={space?.dws_profile ?? ""}
+            name="cli_profile"
+            defaultValue={space?.cli_profile ?? ""}
             placeholder="留空继承工作区默认账号"
             autoComplete="off"
           />
@@ -331,7 +331,7 @@ export default function LiveSpacesCard({
         <div className="row wrap kb-between">
           <p>仅在需要时检索，正文摘要不写入本地索引。敏感人事话题始终拦截。</p>
           <small>
-            默认 DWS Profile · {data.default_dws_profile || "跟随 dws 当前账号"}
+            默认 DWS Profile · {data.default_cli_profile || "跟随 dws 当前账号"}
           </small>
         </div>
         {!data.dws_installed && (
@@ -369,8 +369,8 @@ export default function LiveSpacesCard({
                 {s.read_timeout_sec !== s.search_timeout_sec &&
                   " / " + s.read_timeout_sec + "s"}
                 <small>
-                  {s.dws_profile
-                    ? "覆盖 Profile · " + s.dws_profile
+                  {s.cli_profile
+                    ? "覆盖 Profile · " + s.cli_profile
                     : "继承默认 Profile"}
                 </small>
               </div>
@@ -413,7 +413,7 @@ export default function LiveSpacesCard({
       </div>
       <LiveSearch
         spaces={enabled}
-        key={JSON.stringify([data.default_dws_profile, data.items])}
+        key={JSON.stringify([data.default_cli_profile, data.items])}
       />
       {editing !== undefined && (
         <SpaceEditor

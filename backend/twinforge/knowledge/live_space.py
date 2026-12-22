@@ -359,7 +359,7 @@ class LiveKnowledgeService:
         query,
         *,
         space_ids=None,
-        dws_profile=None,
+        cli_profile=None,
         zone="owner_self",
         bypass_trigger=True,
         read_body=True,
@@ -407,7 +407,7 @@ class LiveKnowledgeService:
             return done("EMPTY_QUERY")
         if is_sensitive_hr_topic(rewritten):
             return done("SENSITIVE_HR_TOPIC")
-        profiles = {s.id: dws_profile or s.dws_profile or self.ws.dingtalk.dws_profile for s in spaces}
+        profiles = {s.id: cli_profile or s.cli_profile or self.ws.dingtalk.cli_profile for s in spaces}
         response.update(
             triggered=True,
             rewritten_query=rewritten,

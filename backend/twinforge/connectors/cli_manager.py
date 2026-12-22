@@ -481,7 +481,7 @@ class CLIConnectorManager:
                 try:
                     if platform == "dingtalk":
                         result = await _run([binary, "profile", "list", "-f", "json"], env)
-                        _ding_auth(data, *result, env, self.runtime.ws.dingtalk.dws_profile)
+                        _ding_auth(data, *result, env, self.runtime.ws.dingtalk.cli_profile)
                     else:
                         argv = [binary, "auth", "status"]
                         result = await _run([*argv, "--json"], env)
@@ -598,7 +598,7 @@ class CLIConnectorManager:
             self._publish(s)
 
     def _select_profile(self, s, profile):
-        chosen = profile or self.runtime.ws.dingtalk.dws_profile or s.current_profile
+        chosen = profile or self.runtime.ws.dingtalk.cli_profile or s.current_profile
         if chosen:
             selected = next((p for p in s.profiles if p.profile == chosen), None)
             if selected is None:
@@ -681,7 +681,7 @@ class CLIConnectorManager:
         previous = getattr(ws, platform)
         config = previous.model_copy(update={"enabled": True, "mode": MODES[platform]})
         if platform == "dingtalk":
-            config.dws_profile = profile
+            config.cli_profile = profile
         self.runtime.settings.save(ws.model_copy(update={platform: config}))
         setattr(ws, platform, config)
         conn.config = config

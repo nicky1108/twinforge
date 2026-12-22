@@ -19,6 +19,7 @@ from .base import (
     DeliveryReceipt,
     EventEnvelope,
     IMConnector,
+    UnavailableHistory,
     fresh,
     timestamp,
 )
@@ -128,7 +129,8 @@ class FeishuConnector(IMConnector):
         )
         text = " ".join(b.text for b in blocks)
         mentions = m.get("mentions") or []
-        ids = {self.config.get("owner_id"), self.config.get("bot_id")} - {""}
+        owner = self.config.get("owner_id")
+        ids = {owner, self.config.get("bot_id")} - {""}
         at = any(i.get("id", {}).get("open_id") in ids for i in mentions)
         group = m.get("chat_type") == "group"
         return EventEnvelope(
@@ -142,7 +144,7 @@ class FeishuConnector(IMConnector):
             message_id=m["message_id"],
             sender_id=sid,
             sender_display_name=sender.get("name") or sender.get("sender_name") or "",
-            is_from_owner=sid == self.config.get("owner_id"),
+            is_from_owner=bool(owner and sid == owner),
             is_read=m.get("is_read") is True,
             is_bot=sender.get("sender_type") in ("app", "bot"),
             is_mention_owner=at,
@@ -187,7 +189,7 @@ class FeishuConnector(IMConnector):
             sender_id=sid,
             sender_display_name=data.get("sender_name") or sender.get("name") or "",
             event_kind="message_recalled" if data.get("deleted") else "message_received",
-            is_from_owner=sid == owner,
+            is_from_owner=bool(owner and sid == owner),
             is_read=data.get("is_read") is True,
             is_bot=(data.get("sender_type") or sender.get("sender_type")) in ("app", "bot"),
             is_mention_owner=bool(ids & mentions),
@@ -229,8 +231,24 @@ class FeishuConnector(IMConnector):
             token = res.json()["tenant_access_token"]
         return {"Authorization": "Bearer " + token}
 
-    async def fetch_history(self, conv_id, limit=15, *, mark_as_read=False):
+    async def history_for(self, events):
+        event = events[-1]
+        return await self.fetch_history(
+            event.conversation_id,
+            mark_as_read=False,
+            conversation_type=event.conversation_type,
+            trust_zone=event.trust_zone,
+        )
+
+    async def fetch_history(
+        self, conv_id, limit=15, *, mark_as_read=False, conversation_type="dm", trust_zone=None
+    ):
         await super().fetch_history(conv_id, limit, mark_as_read=mark_as_read)
+        zone = trust_zone or (
+            ("internal_group" if conversation_type == "group" else "internal_dm")
+            if self.config.internal
+            else "external"
+        )
         owner = self.config.get("owner_id")
         if self.config.mode == "cli":
             try:
@@ -244,22 +262,23 @@ class FeishuConnector(IMConnector):
                     "--page-size",
                     str(limit),
                 )
-            except (OSError, RuntimeError, ValueError):
-                return []
+            except (OSError, RuntimeError, ValueError) as exc:
+                return UnavailableHistory(exc)
             rows = result.get("data", result) if isinstance(result, dict) else result
             if isinstance(rows, dict):
                 rows = rows.get("items") or rows.get("messages")
             if not isinstance(rows, list):
-                return []
+                return UnavailableHistory(ValueError())
             history = []
             for row in rows:
                 if not isinstance(row, dict) or row.get("chat_id", conv_id) != conv_id:
                     continue
                 try:
-                    event = self.parse_cli({**row, "chat_id": conv_id})
+                    event = self.parse_cli({"chat_type": conversation_type, **row, "chat_id": conv_id})
                 except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
                     continue
                 if isinstance(event, EventEnvelope) and event.conversation_id == conv_id:
+                    event.trust_zone = zone
                     history.append(event)
             return history
         if not owner:
@@ -282,7 +301,10 @@ class FeishuConnector(IMConnector):
                     connector_id="feishu",
                     workspace_id=self.workspace_id,
                     conversation_id=conv_id,
+                    conversation_type=conversation_type,
+                    trust_zone=zone,
                     sender_id=item["sender"]["id"],
+                    sender_display_name=item["sender"].get("name") or item.get("sender_name") or "",
                     message_id=item["message_id"],
                     event_id=item["message_id"],
                     is_from_owner=item["sender"]["id"] == owner,
@@ -297,6 +319,7 @@ class FeishuConnector(IMConnector):
                     occurred_at_ms=timestamp(item["create_time"]),
                 )
                 for item in items
+                if item.get("chat_id", conv_id) == conv_id
             ]
 
     async def _cli_download(self, *args, directory, timeout):

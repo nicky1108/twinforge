@@ -32,6 +32,7 @@ const { ImageComposer, MediaSummary, checkImages, imageInput } = await vite.ssrL
   "/src/ImageAttachments.tsx",
 );
 const { reasons } = await vite.ssrLoadModule("/src/Dashboard.tsx");
+const { SimulatorDecision, SimulatorScenarios } = await vite.ssrLoadModule("/src/Connectors.tsx");
 
 const { default: ConnectorRuleCard } = await vite.ssrLoadModule("/src/ConnectorRuleCard.tsx");
 const { HabitsPanel, LedgerPanel } = await vite.ssrLoadModule("/src/Graph.tsx");
@@ -45,7 +46,7 @@ const { ECJsonForm, ECJsonInput, ECConnectorForm, importedFields, initDraft, pay
   await vite.ssrLoadModule("/src/graph/ECConnectorForm.tsx");
 
 const { Pagination } = await vite.ssrLoadModule("/src/Pagination.tsx");
-const { Overview, AuditRows, TraceModal, TraceRule } =
+const { Overview, AuditRows, TraceModal, TraceRule, TraceContextSummary } =
   await vite.ssrLoadModule("/src/Dashboard.tsx");
 const { AgentPanel } = await vite.ssrLoadModule("/src/Agents.tsx");
 const { AgentIcon } = await vite.ssrLoadModule("/src/AgentIcon.tsx");
@@ -211,7 +212,7 @@ test("钉钉知识库空态、账号继承、披露范围和空间操作", () =>
     max_read: 2,
     search_timeout_sec: 8,
     read_timeout_sec: 8,
-    dws_profile: null,
+    cli_profile: null,
   };
   const data = {
     items: [
@@ -221,11 +222,11 @@ test("钉钉知识库空态、账号继承、披露范围和空间操作", () =>
         id: "another",
         name: "另一空间",
         enabled: false,
-        dws_profile: "sample",
+        cli_profile: "sample",
       },
     ],
     dws_installed: true,
-    default_dws_profile: "demo",
+    default_cli_profile: "demo",
   };
   const html = render(LiveSpacesCard, { data });
   assert.match(html, /已启用 1 \/ 2.*默认 DWS Profile · demo/);
@@ -1127,4 +1128,90 @@ test("EC 运行信息显示所有底座", () => {
     running_agent_ids: ["agy","codex"], ec_supported_by_active_agent: true, warnings: [],
   } });
   assert.match(html, /当前底座.*2 个实例.*agy、codex.*运行中/);
+});
+
+const qualitySummary = {
+  conversation_context: {
+    source: "remote+local_cache",
+    history_count: 1,
+    current_batch_count: 1,
+    time_span_sec: 180,
+    has_recent_owner_message: true,
+    last_owner_message_age_sec: 180,
+    degraded: true,
+    degrade_reason: "REMOTE_TIMEOUT",
+    preview: [
+      { role: "self", relative_time: "3分钟前", kind: "text", char_count: 18,
+        text: "未公开的模拟原文", sender_name: "colleague_a", message_id: "raw_message_id" },
+      { role: "other", relative_time: "刚刚", kind: "image", char_count: 0, is_current_batch: true },
+    ],
+  },
+  graph_retrieval: {
+    content_signals: {
+      sender_matched: true, sender_match_method: "normalized", history_expanded: true,
+      entity_count: 3, relation_count: 2, layer_counts: { sender_fact: 1, graph: 2 },
+    },
+    style_signals: {
+      relation_tier: "familiar_peer", relation_label: "同事", scene: "内部单聊",
+      tone_strategy: "自然简洁", owner_style_sources: ["profile", "owner"],
+    },
+  },
+  context_decision: {
+    action: "no_reply", reason_code: "CONTEXT_CLOSED_ACK", context_state: "closed_ack",
+    reason: "未公开的模型说明", cliche_guard_triggered: true, no_reply_overridden: false,
+  },
+};
+
+test("语境追踪区只展示脱敏时间线、双轨摘要和受控决策", () => {
+  const summary = qualitySummary;
+  const html = render(TraceContextSummary, { summary });
+  for (const text of ["语境决策", "无需回复", "CONTEXT_CLOSED_ACK", "语境已闭环确认",
+    "客服套话守卫已触发", "远端 + 缓存", "已降级", "历史查询超时", "历史 1 条",
+    "含本人 3 分钟前消息", "本人 · 3分钟前 · 18 字", "对方 · 刚刚 · 0 字",
+    "图谱双轨检索", "内容信号", "3 个实体", "2 条关系", "命中发送人", "去除备注",
+    "已结合历史扩展", "联系人事实 1", "风格信号", "熟人同事", "内部单聊", "自然简洁",
+    "图谱档案、中心人物页"]) assert.ok(html.includes(text), text);
+  assert.doesNotMatch(html, /未公开|colleague_a|raw_message_id|undefined|null/);
+  const sent = render(TraceContextSummary, { summary: {
+    ...summary,
+    context_decision: { action: "reply", reason_code: "AUTO_REPLY",
+      must_reply_signals: ["question", "schedule_change"], no_reply_overridden: true },
+  } });
+  assert.match(sent, /发送回复.*防误跳过保护已触发.*明确提问、日程协调/);
+  assert.doesNotMatch(sent, /客服套话守卫已触发|undefined|null/);
+});
+
+test("旧版追踪隐藏空摘要，全部无需回复原因都有中文说明", () => {
+  assert.equal(render(TraceContextSummary, { summary: {} }), "");
+  assert.equal(render(TraceContextSummary, { summary: {
+    conversation_context: null, graph_retrieval: null, context_decision: null,
+  } }), "");
+  for (const code of ["CONTEXT_CLOSED_ACK", "CONTEXT_PLEASANTRY_CLOSING", "CONTEXT_OWNER_HANDLED",
+    "CONTEXT_GROUP_NO_NEED", "CONTEXT_INFO_ONLY", "CONTEXT_NO_REPLY", "CLICHE_SUPPRESSED_NO_REPLY"])
+    assert.match(reasons[code], /[\u4e00-\u9fff]/);
+});
+
+test("模拟器简短确认使用示例图谱中的阿青，提问预设保留新问题", () => {
+  const messages = [];
+  const scenarios = SimulatorScenarios({ disabled: false, send: (text) => messages.push(text) });
+  const [ack, question] = Children.toArray(scenarios.props.children);
+  assert.match(renderToStaticMarkup(ack), /简短确认.*预期无需回复/);
+  assert.match(renderToStaticMarkup(question), /含新提问.*预期正常代回/);
+  ack.props.onClick();
+  question.props.onClick();
+  assert.deepEqual(messages, ["可以，我和阿青在一块", "可以，明天几点在大堂碰面？"]);
+});
+
+test("模拟器区分闭环提示和正常代回角标，两者均可追踪", () => {
+  const summary = {
+    ...qualitySummary.context_decision, context_summary: qualitySummary.conversation_context,
+    graph_summary: qualitySummary.graph_retrieval,
+  };
+  const skipped = render(SimulatorDecision, { summary });
+  assert.match(skipped, /无需回复 · 语境已闭环确认 · 参考 1 条历史上下文.*查看追踪/);
+  const sent = render(SimulatorDecision, {
+    summary: { ...summary, action: "reply", reason_code: "AUTO_REPLY" },
+  });
+  assert.match(sent, /参考 1 条历史上下文 · 熟人同事口吻.*查看追踪/);
+  assert.doesNotMatch(sent + skipped, /未公开|colleague_a|undefined|null/);
 });

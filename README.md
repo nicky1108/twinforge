@@ -32,6 +32,12 @@ python3 -m venv .venv
 3. 使用默认规则再发一条，在到期前点击「模拟本人回复」或「模拟本人已读」，对应批次立即取消。空闲时也可用这两个按钮触发接管。在暂停倒计时期间发消息可看到跳过原因，点「解除暂停」后再试。「撤回」只移除目标消息。单聊和群聊各有独立历史，进程内最多保留 500 项模拟记录。聊天区首批显示 40 条，向上滚动可加载更早的消息。
 4. 在「个人图谱」搜索“小林”，查看协作关系的证据。打开“星桥计划”，点「查看原文与上下文」和「试算上下文组装」查看各层内容与 Token 估算。可在「知识源」挂载 `examples/sample-graph` 的绝对路径，切到外部会话验证披露范围。在「MCP 与技能」新增声明、启停并切换投影目标。
 
+### 验证语境决策
+
+在模拟器选择「熟人同事」，点「本人同步 → 简短确认」。此场景会先加入一条 3 分钟前的本人消息，不触发接管。默认 Mock 会在静默期结束后显示「无需回复」。点「查看追踪」可核对本人消息的相对时间、图谱命中和决策原因。接着试「本人同步 → 含新提问」，确认下一条问题可以正常代回。
+
+同一对象的单聊和群聊分别保留历史。可自行编辑并加入多条本人前文。复测独立场景前可先「清空会话」，以免较新的消息影响判断。清空会取消当前待发批次，保留既有审计和接管暂停。身份预设使用随附虚构图谱，更换图谱后会按实际联系人匹配结果选择语气。
+
 ### 分别设置各通道的回复规则
 
 打开「IM 连接器 → IM 连接器独立配置」，在对应卡片调整后点「保存规则」。同一通道的不同会话分别计时。
@@ -70,6 +76,10 @@ docs/PRODUCT_SPEC.md                完整产品设计与后续阶段
 入站先以连接器内的事件 ID 和「连接器、会话、事件类型、消息 ID」复合键去重。通过过滤后，入队、静默到期、发送前分别复检。窗口内的新消息复用批次并重置截止时间，最长累计等待取 `max_batch_wait_sec`（默认 120 秒）和本通道静默时长的较大值。生成期间新消息会取消旧任务并重新合并。接管和撤回信号可中断未发送任务。
 
 静默期在后台预取图谱和知识。请求把不可信消息与材料封装到带随机标记的边界中，接受结构化回复、跳过或转真人。实际外发先在数据库占用唯一幂等键。超时或回执不明确记 `DELIVERY_UNKNOWN`，禁止重发，需人工核对。真实平台默认冷却 20 秒，连续 3 次自动代回后等待真人介入。模拟器允许连续演示。重启不重放未完成批次。
+
+v1.9.0 复用接管检查的只读历史，合并进程内的短期缓存。每个工作区最多缓存 200 个会话，每会话最近 30 条，读取时过滤超过 6 小时的记录。模型最多收到 10 条前文、合计 2400 字，区分本人、对方和分身。历史中的敏感人事消息会被省略。可选历史查询失败时回退到缓存，必需的接管复检失败时停止发送。
+
+模型可返回 `reply` 或 `no_reply`。无新诉求的确认、致谢等收尾可以不回。提问、待办、日程变化、未完成的追问和图片会触发回复保护。误跳过和机械套话合计最多重试一次，仍无有效正文则放弃发送。敏感人事话题固定婉拒。无需回复计入 `skipped` 和其中的 `no_reply`，不占用连发次数，不触发冷却。审计只保留时间线摘要、图谱命中统计和结构化原因。
 
 ### 配置与隔离
 
@@ -167,7 +177,8 @@ graph_context:
 三个文件均可选，使用本机绝对路径或以 `~/` 开头的路径。支持 UTF-8 的 JSON、Markdown 和 TXT，单个文件最多 2 MiB。拒绝符号链接、多重硬链接、系统目录、凭据目录（含 `.gemini` 和 `.codex`）与工作区数据目录。任何目录下的 `ec_secrets.json`、`mcp_config.json` 和 `mcp_oauth_tokens.json` 均不能用作外部来源。文件只读，不会写回。保存后检查可读状态，清空路径再保存即可解除关联。
 
 - 习惯卡先查 `profile/`，再查本人页、有效的图谱风格页和外部文件。只记录查看行为的页面会被跳过。习惯 JSON 支持 `items` 列表，每项可写 `key`、`title` 和 `text`。风格 JSON 支持 `notes` 列表，每项可写 `rating` 和 `comment`。
-- 代回优先采用图谱档案中的表达偏好，再依次补充配置的风格文件、本人页、图谱风格页和习惯文件。仅向当前会话提供披露范围允许的人物和图谱内容。外部会话不使用内部档案。**外部风格文件和习惯文件中的表达偏好可用于所有会话，并可能发往绑定的模型**，请只填写语气与措辞规则。台账文件不参与代回提示词。
+- 代回优先采用图谱档案中的表达偏好，再依次补充配置的风格文件、本人页、图谱风格页和习惯文件。**配置的风格与习惯文件中的表达偏好可能发往绑定的模型**，请只填写语气与措辞规则。外部会话仅使用场景策略、允许公开的姓名和可披露材料，不加载本人风格文件、内部档案或人物往来事实。外部台账文件不参与代回提示词。
+- 代回按显示名、去掉括号备注或部门后缀的姓名、账号别名依次匹配联系人。重名时不猜测。人物页的「职责」「与主人的往来事实」「历史约定」等用作事实依据。近期对话仅扩展本地图谱检索，关系证据随图谱材料一起进入不可信数据区。「称呼习惯」「表达样本」「句长偏好」等字段经净化后用于语气指导。
 - `knowledge/` 页仅提取复选框和明确的事项章节，如「行动项」「风险」「已完成」。同类最多保留 40 个知识页事项。台账 JSON 支持 `items` 列表，每项填写 `title`、`bucket`（`todo`、`watch` 或 `done`），可选 `summary`、`tags`、`updated_at`、`source_label`。同类同标题优先使用图谱，其次是近期消息和外部台账。
 - 默认从后续消息按本地规则提炼事项。标题最多 36 字，脱敏摘要最多 80 字，短消息可能完整出现在摘要里。摘要单独保存在 `context_index.db` 的 `ledger_signals`，不进入审计或自动梳理。每类最多存 60 条，展示近 30 天，写入时清理过期记录。重建索引保留这些记录。关闭开关会停止提炼并隐藏近期来源。旧版只含字数的审计预览无法恢复成历史事项。
 
@@ -216,7 +227,7 @@ orchestration:
   blocked_conversation_hashes: []
 ```
 
-- **钉钉个人模式**。`mode: dws` 使用本机已登录的 `dws` 和主人开放 ID，可指定 `dws_profile`。通过 `event consume` 订阅单聊、群 @ 和群消息，优先取 `event_time`，无时区的历史时间按北京时间解析。引用回复用 `chat +messages-reply --as user --message-id … --content … --idempotency-key … --wait-delivery --yes -f json`，仅有消息 ID 时仍记为投递未知。
+- **钉钉个人模式**。`mode: dws` 使用本机已登录的 `dws` 和主人开放 ID，可指定 `cli_profile`。通过 `event consume` 订阅单聊、群 @ 和群消息，优先取 `event_time`，无时区的历史时间按北京时间解析。引用回复用 `chat +messages-reply --as user --message-id … --content … --idempotency-key … --wait-delivery --yes -f json`，仅有消息 ID 时仍记为投递未知。
   - 引擎要求 `mark_as_read=False`，通过只读 `+chat-messages` 复检主人发言与可用的 `readStatus`。选「本人已读」时，明确的已读信号立即生效。
   - 选「本人已读」时，最新消息到达 2 秒后的复检还会查询 `+unread-chats --count 100`。会话未读数明确为零，或完整列表中没有该会话时，停止代回。会话在列表中但缺少计数时仍视为未读。查询失败、结果异常或满 100 条时，不凭会话缺失推断已读。
 - **钉钉机器人模式**。`mode: webhook` 在 `POST /api/webhooks/dingtalk` 校验机器人回调时间戳与签名，经 OpenAPI 发送文本。该模式无法主动查询本人已读状态，可见的真人介入信息取决于平台推送范围。
@@ -244,7 +255,7 @@ orchestration:
 2. 在「管理连接器」或「IM 连接器」分配归属。每个连接器只能绑定一个 Agent，同一 Agent 可以管理多个连接器。从连接器下拉框改绑会在同一事务中解除旧归属。启动 Agent 不会自动换绑。平台就绪状态与归属分别显示。
 3. 入站、静默到期和发送前检查路由。未绑定或归属 Agent 未启动时，查看「运行总览 → 决策记录」中的 `UNBOUND_CONNECTOR` 或 `BOUND_AGENT_NOT_RUNNING`。其他运行实例不会接手。编辑、解除链接前请先停止目标 Agent。
 
-**升级与回滚**。升级前停服，备份工作区的 `workspace.yaml`、`runtime.db` 和 `audit.db`。v1.8 将 `runtime.db` 从 v4 升为 v5，移除单活索引，保留连接器唯一约束与外键。暂停记录只保存会话的加盐哈希和接管状态，重启后继续计时。如需回退到 v1.7，停服后恢复对应代码、静态资源、原工作区配置和 v4 运行库。审计库新增列可空，兼容历史数据。
+**升级与回滚**。v1.9.0 沿用 v5 运行库及现有审计列，旧追踪记录没有语境摘要。钉钉与实时知识空间的账号配置统一为 `cli_profile`，读取配置及接口入参时兼容原字段，保存和返回时采用新字段。升级前停服，备份工作区的 `workspace.yaml`、`runtime.db` 和 `audit.db`。v1.8 将 `runtime.db` 从 v4 升为 v5，移除单活索引，保留连接器唯一约束与外键。暂停记录只保存会话的加盐哈希和接管状态，重启后继续计时。如需回退到 v1.7，停服后恢复对应代码、静态资源、原工作区配置和 v4 运行库。审计库新增列可空，兼容历史数据。
 
 握手成功后，模型调用仍可能因认证、权限或额度问题失败。决策记录显示 `AGENT_FAILED` 时，可在「Agent 底座」卡片或 `GET /api/agents` 对应项的 `link_config.last_error` 查看脱敏原因。下一次生成成功后，运行期错误会清除。
 
@@ -303,8 +314,11 @@ curl -fsS "$base/api/audit"
 | --- | --- |
 | `GET /api/events` | 仅传 `limit` 或不传参时返回数组及分页响应头。传 `page`、`page_size`、`offset` 或 `envelope=true` 时返回含 `items` 的分页对象 |
 | `GET /api/audit` | 按 `tab=events`、`decisions`、`outbound` 或 `feedback` 分页。省略 `tab` 同时返回四张表及各自的分页信息。支持 `page` 和 `page_size`，也可用 `limit` 和 `offset` |
-| `GET /api/traces/{trace_id}` | 查看完整的事件、决策、同批次外发、反馈及可评价状态 |
-| `GET /api/simulator/history` | 可使用 `conversation_id`、`limit` 和上一批的 `next_before_seq` 作为 `before_seq` 向前翻页 |
+| `GET /api/traces/{trace_id}` | 查看事件、决策、同批次外发、反馈及可评价状态。`summary` 包含 `conversation_context`、`graph_retrieval` 和 `context_decision` |
+| `POST /api/simulator/seed` | 注入 `messages`，每条含 `role`（`self`、`other` 或 `assistant`）、`text`，可选 `age_seconds` 和 `sender_name`。最多 20 条，不触发接管 |
+| `POST /api/simulator/inbound` | 可通过 `context_messages` 一并加入前文，支持指定 `sender_display_name`、`trust_zone` 和 `conversation_id` |
+| `DELETE /api/simulator/history` | 清空 `conversation_id` 指定的模拟会话和短期缓存，默认 `demo-dm` |
+| `GET /api/simulator/history` | 通过 `decision_summary` 查看本轮结果。可使用 `conversation_id`、`limit` 和上一批的 `next_before_seq` 作为 `before_seq` 向前翻页 |
 | `GET /api/context/ledger` | 用 `bucket=todo`、`watch` 或 `done` 选择分类，按 `page` 和 `page_size` 分页 |
 | `POST /api/agents/{id}/test` | 对已链接底座执行一次只读冒烟测试，返回模型、耗时和脱敏结果 |
 | `GET/PUT/PATCH /api/connectors/{cid}/reply-policy` | 查询或更新指定连接器的静默、接管与标签规则，返回预览、能力、实际判断方式和暂停会话数 |
@@ -315,7 +329,7 @@ curl -fsS "$base/api/audit"
 | `GET /api/agents/{id}/models?refresh=true` | 强制重新获取模型、来源、状态与推荐值。省略参数时可使用有效内存缓存 |
 | `PATCH /api/agents/{id}/models` | 设置 `reply_model` 或 `graph_model`，可同时修改。传空串重置，省略的槽位保持不变 |
 | `GET/POST /api/knowledge/live-spaces`、`PUT/PATCH/DELETE /api/knowledge/live-spaces/{space_id}` | 查询、新增、替换、局部更新或删除空间配置 |
-| `POST /api/knowledge/live-spaces/search` | 提交 `query` 试搜，可指定 `space_ids`、`dws_profile`、`zone`、`bypass_trigger` 与 `read_body`。敏感人事拦截始终生效 |
+| `POST /api/knowledge/live-spaces/search` | 提交 `query` 试搜，可指定 `space_ids`、`cli_profile`、`zone`、`bypass_trigger` 与 `read_body`。敏感人事拦截始终生效 |
 | `GET/PUT /api/knowledge/enterprise-context`、`GET /api/knowledge/enterprise-context/status` | 读取和增量更新 EC 配置，或查看授权状态与上次检测。省略字段时保留原值，`clear_api_key: true` 清除密钥，`headers: []` 清除请求头 |
 | `POST /api/knowledge/enterprise-context/parse-json`、`POST /api/knowledge/enterprise-context/import-json` | 传 `raw_json` 字符串预览或导入。多个候选时需通过 `selected_server` 指定原服务名，未选择就保存返回 409 |
 | `POST /api/knowledge/enterprise-context/test` | 传 `{}` 检测已保存配置，或传表单字段检测草稿 |

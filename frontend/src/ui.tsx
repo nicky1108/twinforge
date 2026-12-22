@@ -874,12 +874,12 @@ export type LiveKnowledgeSpace = {
   search_timeout_sec: number;
   read_timeout_sec: number;
   topic_keywords: string[];
-  dws_profile: string | null;
+  cli_profile: string | null;
 };
 export type LiveSpaceList = {
   twin_id: string;
   items: LiveKnowledgeSpace[];
-  default_dws_profile: string | null;
+  default_cli_profile: string | null;
   dws_installed: boolean;
 };
 export type LiveSpaceSearchResponse = {
@@ -1038,3 +1038,49 @@ export function commaList(value: FormDataEntryValue | null) {
     .map((s) => s.trim())
     .filter(Boolean);
 }
+
+export type TraceContextMeta = {
+  source: "remote+local_cache" | "remote" | "local_cache" | "simulator" | "none";
+  history_count: number;
+  current_batch_count: number;
+  time_span_sec: number;
+  has_recent_owner_message: boolean;
+  last_owner_message_age_sec: number | null;
+  degraded: boolean;
+  degrade_reason?: string;
+  preview: {
+    role: "self" | "other" | "assistant";
+    relative_time: string;
+    kind: string;
+    char_count: number;
+    is_current_batch: boolean;
+  }[];
+};
+
+export type GraphRetrievalMeta = {
+  content_signals?: {
+    sender_matched: boolean;
+    sender_match_method: string;
+    history_expanded: boolean;
+    entity_count: number;
+    relation_count: number;
+    layer_counts: Record<string, number>;
+  };
+  style_signals?: {
+    relation_tier: string;
+    relation_label: string;
+    scene: string;
+    tone_strategy: string;
+    owner_style_sources: string[];
+  };
+};
+
+export type ContextDecisionMeta = {
+  action: "reply" | "no_reply" | "skip";
+  reason_code: string;
+  reason: string;
+  context_state: string;
+  must_reply_signals: string[];
+  no_reply_overridden: boolean;
+  cliche_guard_triggered: boolean;
+};

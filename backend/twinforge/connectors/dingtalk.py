@@ -6,7 +6,7 @@ from urllib.parse import unquote
 
 import httpx
 
-from twinforge.config import DingConfig
+from twinforge.config import DING_CLI, DingConfig
 
 from .base import (
     ConnectorCapabilities,
@@ -129,7 +129,7 @@ class DingTalkConnector(IMConnector):
         kind = str(data.get("type") or data.get("eventType") or data.get("event_kind", ""))
         owner = self.config.get("owner_id")
         group = (
-            str(data.get("conversationType", data.get("conversation_type", ""))).lower()
+            str(data.get("conversationType") or data.get("conversation_type") or "").lower()
             in (
                 "group",
                 "2",
@@ -219,11 +219,17 @@ class DingTalkConnector(IMConnector):
             event_id=event_id,
             message_id=mid,
             event_kind=action,
-            sender_id=sender,
+            sender_id=sender or "unknown",
             sender_display_name=str(
                 data.get("sender") or data.get("senderNick") or data.get("senderName", "")
             ),
-            is_from_owner=bool(data.get("is_from_owner") or data.get("isSelf") or owner == sender),
+            is_from_owner=bool(
+                data.get("is_from_owner")
+                or data.get("isSelf")
+                or data.get("is_self")
+                or data.get("isMine")
+                or (owner and owner == sender)
+            ),
             is_bot=bool(
                 data.get("isRobot")
                 or data.get("is_bot")
@@ -250,8 +256,8 @@ class DingTalkConnector(IMConnector):
         )
 
     def command(self, *parts):
-        profile = ["--profile", self.config.dws_profile] if self.config.dws_profile else []
-        exe = self._binary_path or resolve_cli_binary("dws") or "dws"
+        profile = ["--profile", self.config.cli_profile] if self.config.cli_profile else []
+        exe = self._binary_path or resolve_cli_binary(DING_CLI) or DING_CLI
         return [exe, *profile, *parts]
 
     def subscribe(self, on_event):
@@ -283,9 +289,16 @@ class DingTalkConnector(IMConnector):
     async def history_for(self, events):
         event = events[-1]
         peer = event.sender_id if event.conversation_type == "dm" else None
-        return await self.fetch_history(event.conversation_id, mark_as_read=False, peer=peer)
+        return await self.fetch_history(
+            event.conversation_id,
+            mark_as_read=False,
+            peer=peer,
+            conversation_type=event.conversation_type,
+        )
 
-    async def fetch_history(self, conv_id, limit=15, *, mark_as_read=False, peer=None):
+    async def fetch_history(
+        self, conv_id, limit=15, *, mark_as_read=False, peer=None, conversation_type="dm"
+    ):
         await super().fetch_history(conv_id, limit, mark_as_read=mark_as_read)
         if self.config.mode != "dws":
             return []
@@ -293,9 +306,17 @@ class DingTalkConnector(IMConnector):
         target = ["--open-dingtalk-id", peer] if peer else ["--group", conv_id]
         result = await self._run("+chat-messages", *target, "--limit", str(limit), "--no-reactions")
         messages = result["messages"]
-        if any(m.get("conversationId", conv_id) != conv_id for m in messages):
+        if any(m.get("conversationId", m.get("conversation_id", conv_id)) != conv_id for m in messages):
             raise ValueError("会话不匹配")
-        return [self.parse({"conversation_id": conv_id, **m}) for m in messages]
+        return [
+            event
+            for m in messages
+            if (
+                event := self.parse(
+                    {"conversation_id": conv_id, "conversation_type": conversation_type, **m}
+                )
+            )
+        ]
 
     async def download_media(self, event, block, directory):
         if self.config.mode != "dws":

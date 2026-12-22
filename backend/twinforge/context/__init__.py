@@ -11,6 +11,7 @@ import yaml
 
 from twinforge.config import GraphContextConfig, digest
 from twinforge.context.external_sources import load_sources
+from twinforge.context.graph_signals import retrieve_signals
 from twinforge.context.ledger_extractor import RETENTION_MS, legacy_signals
 from twinforge.context.sections import first, sections
 from twinforge.context.style import habit_views, sanitize_style_text
@@ -138,7 +139,7 @@ class ContextEngine(Database):
     def __init__(self, path, vault_path, predicates=(), *, config=None, settings_home=None):
         super().__init__(path, SCHEMA)
         self.root = Path(vault_path)
-        self.predicates = set(PREDICATES).union(predicates)
+        self.predicates = set(PREDICATES).union(predicates, {"朋友", "协同方"})
         self.config = config or GraphContextConfig()
         self.settings_home = (
             settings_home or Path(os.getenv("TWINFORGE_HOME", "~/.twinforge")).expanduser()
@@ -336,24 +337,62 @@ class ContextEngine(Database):
         with self.connect() as db:
             db.execute("BEGIN")
             owner = self._owner(db)
-            # Never promote a private person's page or private document across a zone boundary.
-            allowed = scopes(zone)
-            row = db.execute(
-                "SELECT * FROM entities WHERE id=? AND scope IN (?,?,?)", (owner, *allowed)
-            ).fetchone()
-            pages = db.execute(
-                """SELECT name,rel_path,body,updated_date FROM entities
-                 WHERE scope IN (?,?,?) AND (rel_path LIKE 'knowledge/%' OR rel_path LIKE 'topics/%')
-                 ORDER BY name,id""",
-                allowed,
+            return self._style_info(db, owner, external, zone)["summary"]
+
+    def _style_info(self, db, owner, external, zone):
+        # Never promote a private person's page or private document across a zone boundary.
+        allowed = scopes(zone)
+        row = db.execute(
+            "SELECT * FROM entities WHERE id=? AND scope IN (?,?,?)", (owner, *allowed)
+        ).fetchone()
+        pages = db.execute(
+            """SELECT name,rel_path,body,updated_date FROM entities
+             WHERE scope IN (?,?,?) AND (rel_path LIKE 'knowledge/%' OR rel_path LIKE 'topics/%')
+             ORDER BY name,id""",
+            allowed,
+        )
+        profile = (
+            dict(db.execute("SELECT name,content FROM profile"))
+            if zone in ("owner_self", "internal_dm", "internal_group")
+            else {}
+        )
+        _, style = habit_views(profile, row, pages, external)
+        return style
+
+    def retrieve_reply_context(
+        self,
+        query,
+        sender_name="",
+        *,
+        sender_id="",
+        history_text="",
+        zone="owner_self",
+        conversation_type="dm",
+        knowledge=(),
+        max_tokens=4000,
+    ):
+        """Read both tracks from the same graph snapshot. External turns never open private style files."""
+        internal = zone in ("owner_self", "internal_dm", "internal_group")
+        sources = (
+            load_sources(self.config, self.settings_home, include_ledger=False) if internal else None
+        )
+        with self.connect() as db:
+            db.execute("BEGIN")
+            owner = self._owner(db) if internal else ""
+            style = self._style_info(db, owner, sources, zone) if internal else {}
+            return retrieve_signals(
+                db,
+                query,
+                sender_name,
+                sender_id=sender_id,
+                history_text=history_text,
+                zone=zone,
+                conversation_type=conversation_type,
+                knowledge=knowledge,
+                max_tokens=max_tokens,
+                owner=owner,
+                style=style,
             )
-            profile = (
-                dict(db.execute("SELECT name,content FROM profile"))
-                if zone in ("owner_self", "internal_dm", "internal_group")
-                else {}
-            )
-            _, style = habit_views(profile, row, pages, external)
-        return style["summary"]
 
     def resolve_sender_context(self, sender_name, *, zone, conversation_type):
         mode = "群聊" if conversation_type == "group" else "单聊"

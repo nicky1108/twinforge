@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 import yaml
 from pydantic import (
     AfterValidator,
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -456,6 +457,12 @@ def _no_secret_profile(value: str) -> str:
 DwsProfileId = Annotated[
     str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"), AfterValidator(_no_secret_profile)
 ]
+# Older workspaces named the profile field after the executable.
+DING_CLI = "dws"
+LEGACY_PROFILE_FIELD = f"{DING_CLI}_profile"
+CliProfile = Annotated[
+    DwsProfileId | None, Field(validation_alias=AliasChoices("cli_profile", LEGACY_PROFILE_FIELD))
+]
 
 
 McpServerName = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")]
@@ -543,7 +550,7 @@ class LiveKnowledgeSpace(Config):
     search_timeout_sec: float = Field(8.0, ge=1.0, le=30.0)
     read_timeout_sec: float = Field(8.0, ge=1.0, le=30.0)
     topic_keywords: list[str] = Field(default_factory=list, max_length=100)
-    dws_profile: DwsProfileId | None = None
+    cli_profile: CliProfile = None
 
     @field_validator("id")
     @classmethod
@@ -691,7 +698,7 @@ class EnterpriseContextConfig(Config):
 class DingConfig(PlatformConfig):
     reply_policy: ConnectorReplyPolicy = ConnectorReplyPolicy(takeover_detection_mode="owner_read")
     mode: Literal["dws", "webhook"] = "webhook"
-    dws_profile: DwsProfileId | None = None
+    cli_profile: CliProfile = None
     signing_secret_ref: SecretRef = "${DING_APP_SECRET}"
     access_token_ref: SecretRef = "${DING_ACCESS_TOKEN}"
     bot_id_ref: SecretRef = "${DING_ROBOT_CODE}"

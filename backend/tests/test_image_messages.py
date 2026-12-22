@@ -142,7 +142,7 @@ def webhook(content, kind="image"):
 
 @pytest.fixture
 def dws():
-    return DingTalkConnector(config=DingConfig(mode="dws", dws_profile="demo"))
+    return DingTalkConnector(config=DingConfig(mode="dws", cli_profile="demo"))
 
 
 @pytest.fixture

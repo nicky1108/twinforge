@@ -21,6 +21,9 @@ import {
   RunningAgent,
   runningAgents,
   type ConnectorReplyPolicy,
+  type TraceContextMeta,
+  type GraphRetrievalMeta,
+  type ContextDecisionMeta,
   protocolLabel,
   api,
   clock,
@@ -86,6 +89,15 @@ const statuses: Record<string, string> = {
   edited: "已修改",
 };
 export const reasons: Record<string, string> = {
+  CONTEXT_CLOSED_ACK: "语境已闭环确认（无需回复）",
+  CONTEXT_PLEASANTRY_CLOSING: "纯礼节收尾（无需回复）",
+  CONTEXT_OWNER_HANDLED: "本人前文已处理（无需重复回复）",
+  CONTEXT_GROUP_NO_NEED: "群聊语境无需补充",
+  CONTEXT_INFO_ONLY: "纯信息同步（无需回复）",
+  CONTEXT_NO_REPLY: "结合上下文判断无需回复",
+  CLICHE_SUPPRESSED_NO_REPLY: "已拦截客服套话并跳过回复",
+  SENSITIVE_HR_TOPIC: "敏感人事话题，固定婉拒",
+  SIMULATOR_CLEARED: "模拟会话已清空",
   MEDIA_PARTIAL: "部分图片读取失败（已降级处理）",
   MEDIA_DEGRADED: "图片未能读取（已降级礼貌回复）",
   UNBOUND_CONNECTOR: "连接器未绑定 Agent",
@@ -125,6 +137,7 @@ export const reasons: Record<string, string> = {
   COOLDOWN: "冷却中",
 };
 const stages: Record<string, string> = {
+  decision: "语境决策",
   route: "消息路由",
   inbound: "入站检查",
   media: "媒体预处理",
@@ -144,6 +157,9 @@ type AuditPage = PageData<Row> & { tab: Tab };
 type TraceDetail = Record<Tab, Row[]> & {
   event?: Row;
   summary: {
+    conversation_context?: TraceContextMeta | null;
+    graph_retrieval?: GraphRetrievalMeta | null;
+    context_decision?: ContextDecisionMeta | null;
     agent_id?: string;
     model_used?: string;
     applied_rule?: Partial<ConnectorReplyPolicy> & {
@@ -234,6 +250,202 @@ export function TraceRule({ summary }: { summary: TraceDetail["summary"] }) {
   );
 }
 
+const contextSources = {
+  "remote+local_cache": "远端 + 缓存",
+  remote: "远端",
+  local_cache: "本地缓存",
+  simulator: "模拟器",
+  none: "无历史",
+};
+const roleNames = { self: "本人", other: "对方", assistant: "AI 分身" };
+export const tierNames: Record<string, string> = {
+  familiar_peer: "熟人同事",
+  superior: "上级",
+  external_client: "外部客户",
+  internal_general: "内部协同",
+};
+const layerNames: Record<string, string> = {
+  hot: "档案",
+  sender_fact: "联系人事实",
+  graph: "图谱",
+  knowledge: "本地知识",
+};
+const styleSources: Record<string, string> = {
+  profile: "图谱档案",
+  owner: "中心人物页",
+  external_style: "风格文件",
+  external_habits: "习惯文件",
+  vault_style: "图谱风格页",
+};
+const signalNames: Record<string, string> = {
+  sensitive_hr: "敏感人事",
+  has_images: "图片",
+  question: "明确提问",
+  action_request: "待办请求",
+  schedule_change: "日程协调",
+  pending_follow_up: "进度追问",
+  cold_start_substantive: "新话题",
+};
+const contextStates: Record<string, string> = {
+  closed_ack: "确认收尾",
+  open_question: "待解答的问题",
+  action_request: "请求协助",
+  schedule_change: "日程变更",
+  follow_up_pending: "待跟进事项",
+  casual_chat: "日常交流",
+};
+function duration(seconds: number) {
+  if (seconds >= 3600) return Math.floor(seconds / 3600) + " 小时";
+  if (seconds >= 60) return Math.floor(seconds / 60) + " 分钟";
+  return (seconds || 0) + " 秒";
+}
+
+export function TraceContextSummary({
+  summary,
+}: {
+  summary: TraceDetail["summary"];
+}) {
+  const {
+    conversation_context: context,
+    graph_retrieval: graph,
+    context_decision: decision,
+  } = summary;
+  const content = graph?.content_signals;
+  const style = graph?.style_signals;
+  if (!context && !content && !style && !decision) return null;
+  const reply = decision?.action === "reply";
+  return (
+    <>
+      {decision && (
+        <section className="trace-context">
+          <div className="row wrap">
+            <h2>语境决策</h2>
+            <Tag color={reply ? "green" : "orange"}>
+              {reply
+                ? "发送回复"
+                : decision.action === "no_reply"
+                  ? "无需回复"
+                  : "放弃回复"}
+            </Tag>
+            {decision.no_reply_overridden && (
+              <Tag color="blue">防误跳过保护已触发</Tag>
+            )}
+            {decision.cliche_guard_triggered && (
+              <Tag color="orange">客服套话守卫已触发</Tag>
+            )}
+          </div>
+          <div>
+            {reasons[decision.reason_code] || "语境判断"} ·{" "}
+            <code>{decision.reason_code}</code>
+          </div>
+          {contextStates[decision.context_state] && (
+            <small>模型判断 · {contextStates[decision.context_state]}</small>
+          )}
+          {!!decision.must_reply_signals?.length && (
+            <small>
+              需要回复的信号 ·{" "}
+              {decision.must_reply_signals
+                .map((s) => signalNames[s] || "其他")
+                .join("、")}
+            </small>
+          )}
+        </section>
+      )}
+      {context && (
+        <section className="trace-context">
+          <div className="row wrap">
+            <h2>会话上下文</h2>
+            <Tag color="blue">{contextSources[context.source] || "无历史"}</Tag>
+            {context.degraded && (
+              <Tag color="orange">
+                已降级 ·{" "}
+                {context.degrade_reason === "REMOTE_TIMEOUT"
+                  ? "历史查询超时"
+                  : "历史查询失败"}
+              </Tag>
+            )}
+          </div>
+          <div>
+            历史 {context.history_count} 条 · 本批 {context.current_batch_count}{" "}
+            条 · 跨度 {duration(context.time_span_sec)}
+            {context.has_recent_owner_message &&
+            context.last_owner_message_age_sec != null
+              ? " · 含本人 " +
+                duration(context.last_owner_message_age_sec) +
+                "前消息"
+              : " · 无本人近期消息"}
+          </div>
+          <ol className="trace-turns">
+            {context.preview?.map((turn, i) => (
+              <li key={i} className={turn.is_current_batch ? "current" : ""}>
+                {roleNames[turn.role]} · {turn.relative_time} ·{" "}
+                {turn.char_count} 字
+                {turn.kind?.includes("image")
+                  ? " · 图片"
+                  : turn.kind === "voice"
+                    ? " · 语音"
+                    : ""}
+                {turn.is_current_batch && " · 本批"}
+              </li>
+            ))}
+          </ol>
+        </section>
+      )}
+      {(content || style) && (
+        <section className="trace-context">
+          <h2>图谱双轨检索</h2>
+          <div className="trace-tracks">
+            {content && (
+              <div>
+                <b>内容信号</b>
+                <p>
+                  {content.entity_count} 个实体 · {content.relation_count}{" "}
+                  条关系
+                </p>
+                <p>
+                  {content.sender_matched ? "命中发送人" : "未命中发送人"}
+                  {content.sender_match_method === "normalized" &&
+                    "（去除备注）"}
+                  {content.sender_match_method === "sender_id" &&
+                    "（账号别名）"}
+                  {" · "}
+                  {content.history_expanded ? "已结合历史扩展" : "仅当前消息"}
+                </p>
+                <small>
+                  {Object.entries(content.layer_counts ?? {})
+                    .map(
+                      ([key, count]) =>
+                        (layerNames[key] || "其他") + " " + count,
+                    )
+                    .join(" · ") || "无内容命中"}
+                </small>
+              </div>
+            )}
+            {style && (
+              <div>
+                <b>风格信号</b>
+                <p>
+                  {tierNames[style.relation_tier] || "通用语气"}
+                  {style.relation_label && " · " + style.relation_label} ·{" "}
+                  {style.scene}
+                </p>
+                <p>{style.tone_strategy}</p>
+                <small>
+                  本人风格 ·{" "}
+                  {style.owner_style_sources
+                    ?.map((s) => styleSources[s])
+                    .filter(Boolean)
+                    .join("、") || "默认策略"}
+                </small>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+    </>
+  );
+}
+
 export function TraceModal({
   traceId,
   onClose,
@@ -318,6 +530,7 @@ export function TraceModal({
             <Status value={trace.summary.latest_status} />
           </div>
           <TraceRule summary={trace.summary} />
+          <TraceContextSummary summary={trace.summary} />
           {trace.events.map((e) => (
             <MediaSummary key={e.id} json={e.media_meta_json} />
           ))}
@@ -422,7 +635,10 @@ export function AuditRows({
     const reason = r.latest_reason_code || r.reason_code;
     const label =
       tab === "events"
-        ? statuses[r.event_kind] || r.event_kind
+        ? (reason?.startsWith("CONTEXT_") ||
+          reason === "CLICHE_SUPPRESSED_NO_REPLY"
+            ? reasons[reason]
+            : statuses[r.event_kind]) || r.event_kind
         : tab === "decisions"
           ? reasons[reason] || reason
           : names[r.agent_id || r.agent_profile] ||
@@ -732,7 +948,15 @@ export function Overview({
   const stats = [
     [Inbox, "累计接收", health.counts.events, "blue", "全部已记录事件"],
     [Timer, "当前等待", health.pending, "purple", "实时等待会话数"],
-    [CornerUpRight, "累计代回", health.counts.sent, "green", "已成功发出回复"],
+    [
+      CornerUpRight,
+      "累计代回",
+      health.counts.sent,
+      "green",
+      health.counts.no_reply
+        ? "另有 " + health.counts.no_reply + " 次无需回复"
+        : "已成功发出回复",
+    ],
     [
       UserRoundCheck,
       "累计取消",

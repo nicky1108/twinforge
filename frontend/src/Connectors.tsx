@@ -21,6 +21,9 @@ import {
   names,
   notify,
   type TakeoverPauseState,
+  type ContextDecisionMeta,
+  type GraphRetrievalMeta,
+  type TraceContextMeta,
   RevProps,
   Tabs,
   Tag,
@@ -30,12 +33,75 @@ import {
 import CLIConnectorCard from "./CLIConnectorCard";
 import ConnectorRuleCard, { resume, ruleSummary } from "./ConnectorRuleCard";
 import { AgentIcon } from "./AgentIcon";
+import { TraceModal, tierNames, reasons } from "./Dashboard";
 import {
   Attachment,
   AttachmentBadges,
   ImageComposer,
   imageInput,
 } from "./ImageAttachments";
+
+const personas = {
+  peer: { label: "熟人同事", name: "小林" },
+  manager: { label: "上级", name: "南星" },
+  client: { label: "外部客户", name: "纸鸢" },
+};
+const seedText = "今晚我住城东星河酒店，明天一早直接去会场";
+
+export function SimulatorScenarios({
+  disabled,
+  send,
+}: {
+  disabled: boolean;
+  send: (text: string) => void;
+}) {
+  return (
+    <div className="sim-scenarios">
+      <button disabled={disabled} onClick={() => send("可以，我和阿青在一块")}>
+        本人同步 → 简短确认
+        <small>预期无需回复</small>
+      </button>
+      <button
+        disabled={disabled}
+        onClick={() => send("可以，明天几点在大堂碰面？")}
+      >
+        本人同步 → 含新提问
+        <small>预期正常代回</small>
+      </button>
+    </div>
+  );
+}
+
+type DecisionSummary = ContextDecisionMeta & {
+  context_summary: TraceContextMeta;
+  graph_summary: GraphRetrievalMeta;
+};
+
+export function SimulatorDecision({
+  summary,
+  view,
+}: {
+  summary: DecisionSummary;
+  view: () => void;
+}) {
+  const count = summary.context_summary?.history_count ?? 0;
+  const tier = summary.graph_summary?.style_signals?.relation_tier;
+  const reply = summary.action === "reply";
+  const reason = reasons[summary.reason_code]?.split("（")[0];
+  return (
+    <div className={"sim-decision row wrap " + (reply ? "sent" : "skipped")}>
+      <span>
+        {!reply &&
+          (summary.action === "no_reply" ? "无需回复 · " : "已跳过 · ")}
+        {!reply && reason && reason + " · "}参考 {count} 条历史上下文
+        {reply && tier && tierNames[tier] && " · " + tierNames[tier] + "口吻"}
+      </span>
+      <button className="link" onClick={view}>
+        查看追踪
+      </button>
+    </div>
+  );
+}
 
 type History = {
   total: number;
@@ -48,6 +114,10 @@ type History = {
     text: string;
     time: number;
     trace_id: string;
+    sender_display_name?: string;
+    is_seed?: boolean;
+    recalled?: boolean;
+    decision_summary?: DecisionSummary;
     attachments?: Attachment[];
     agent_id?: string;
     agent_name?: string;
@@ -66,8 +136,23 @@ export default function Connectors({ rev, params }: RevProps) {
   const simulator = connectors?.find((c) => c.id === "simulator");
   const binding = simulator?.binding;
   const [type, setType] = useState("单聊");
+  const [persona, setPersona] = useState<keyof typeof personas>("peer");
+  const [seed, setSeed] = useState(seedText);
+  const [traceId, view] = useState("");
   const group = type === "群聊 @";
-  const id = group ? "demo-group" : "demo-dm";
+  const id =
+    (group ? "demo-group" : "demo-dm") +
+    (persona === "peer" ? "" : "-" + persona);
+  const conversation = {
+    conversation_id: id,
+    conversation_type: group ? "group" : "dm",
+    trust_zone:
+      persona === "client"
+        ? "external"
+        : group
+          ? "internal_group"
+          : "internal_dm",
+  };
   const [history, reload] = useData<History>(
     "simulator/history?limit=40&conversation_id=" + id,
     rev,
@@ -180,16 +265,42 @@ export default function Connectors({ rev, params }: RevProps) {
       clearTimeout(end);
     };
   }, [history, pending, pause, reload, refresh]);
-  async function act(action: string, content = "", files: File[] = []) {
+  async function act(
+    action: string,
+    content = "",
+    files: File[] = [],
+    previous = "",
+  ) {
     setBusy(true);
     try {
+      if (action === "clear") {
+        await api(
+          "simulator/history?conversation_id=" + encodeURIComponent(id),
+          "DELETE",
+        );
+        setMessages([]);
+        notify("已清空当前模拟会话");
+        reload();
+        return true;
+      }
+      if (previous) {
+        await api("simulator/seed", "POST", {
+          ...conversation,
+          messages: [{ role: "self", text: previous, age_seconds: 180 }],
+        });
+        if (action === "seed") {
+          reload();
+          return true;
+        }
+      }
       const result = await api<{
         status: string;
         reason?: string;
         message?: string;
       }>("simulator/" + action, "POST", {
-        conversation_id: id,
-        conversation_type: group ? "group" : "dm",
+        ...conversation,
+        sender_display_name:
+          action === "inbound" ? personas[persona].name : undefined,
         text: content,
         images: await Promise.all(files.map(imageInput)),
       });
@@ -204,6 +315,7 @@ export default function Connectors({ rev, params }: RevProps) {
       reload();
       return true;
     } catch (e) {
+      reload();
       notify(e);
       return false;
     } finally {
@@ -272,6 +384,29 @@ export default function Connectors({ rev, params }: RevProps) {
             </h2>
             <Tabs tabs={["单聊", "群聊 @"]} current={type} onChange={setType} />
           </header>
+          <div className="sim-controls row wrap">
+            <label htmlFor="sim-peer">对话对象</label>
+            <select
+              id="sim-peer"
+              value={persona}
+              disabled={busy}
+              onChange={(e) =>
+                setPersona(e.target.value as keyof typeof personas)
+              }
+            >
+              {Object.entries(personas).map(([key, item]) => (
+                <option key={key} value={key}>
+                  {item.label} · {item.name}
+                </option>
+              ))}
+            </select>
+            <button
+              disabled={busy || older || !messages.length}
+              onClick={() => act("clear")}
+            >
+              清空会话
+            </button>
+          </div>
           <div className="sim-route row wrap">
             {binding.agent_id && <AgentIcon agentId={binding.agent_id} />}
             {binding.routable && binding.agent_protocol ? (
@@ -368,7 +503,7 @@ export default function Connectors({ rev, params }: RevProps) {
                   <div>
                     <small>
                       {m.role === "inbound"
-                        ? "小林"
+                        ? m.sender_display_name || "对方"
                         : m.role === "reply"
                           ? "本人"
                           : [
@@ -378,15 +513,26 @@ export default function Connectors({ rev, params }: RevProps) {
                               .filter(Boolean)
                               .join(" · ")}{" "}
                       · {clock(m.time)}
+                      {m.is_seed && " · 前文"}
                     </small>
                     <div className="bubble">
                       {m.role === "inbound" && group ? "@我 " : ""}
-                      {m.text}
-                      <AttachmentBadges items={m.attachments} />
+                      {m.recalled ? "已撤回" : m.text}
+                      {!m.recalled && (
+                        <AttachmentBadges items={m.attachments} />
+                      )}
                     </div>
                     {m.takeover_result?.reason === "OWNER_TAKEOVER_PAUSED" && (
                       <small>接管暂停中 · 已跳过代回</small>
                     )}
+                    {m.decision_summary &&
+                      (m.role === "assistant" ||
+                        m.decision_summary.action !== "reply") && (
+                        <SimulatorDecision
+                          summary={m.decision_summary}
+                          view={() => view(m.trace_id)}
+                        />
+                      )}
                   </div>
                 </div>
               ),
@@ -413,6 +559,37 @@ export default function Connectors({ rev, params }: RevProps) {
           </div>
         </section>
         <div className="stack">
+          <section className="card sim-seed">
+            <header>
+              <h2>
+                <MessageSquareReply />
+                铺垫本人前文
+              </h2>
+              <Tag color="blue">3 分钟前</Tag>
+            </header>
+            <div className="form">
+              <textarea
+                aria-label="本人前文"
+                rows={3}
+                maxLength={2000}
+                value={seed}
+                onChange={(e) => setSeed(e.target.value)}
+              />
+              <small>
+                本人前文不触发接管。下方场景会自动加入示例前文并发送对方消息。复测前可先清空会话。
+              </small>
+              <button
+                disabled={busy || !!pending || !seed.trim()}
+                onClick={() => act("seed", "", [], seed)}
+              >
+                加入本人前文
+              </button>
+              <SimulatorScenarios
+                disabled={busy || !!pending || !!pause}
+                send={(text) => act("inbound", text, [], seedText)}
+              />
+            </div>
+          </section>
           <section className="card">
             <header>
               <h2>
@@ -480,6 +657,13 @@ export default function Connectors({ rev, params }: RevProps) {
         </div>
       </div>
       {editor.modal}
+      {traceId && (
+        <TraceModal
+          traceId={traceId}
+          onClose={() => view("")}
+          onRated={reload}
+        />
+      )}
     </>
   );
 }

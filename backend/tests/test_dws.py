@@ -15,7 +15,7 @@ from twinforge.connectors.dingtalk import DingTalkConnector
 @pytest.fixture
 def dws(monkeypatch):
     monkeypatch.setenv("DING_OWNER_ID", "owner")
-    return DingTalkConnector(config=DingConfig(mode="dws", dws_profile="test"))
+    return DingTalkConnector(config=DingConfig(mode="dws", cli_profile="test"))
 
 
 def incoming(**fields):
@@ -273,9 +273,9 @@ async def test_unread_to_read_aborts_before_reply(runtime, monkeypatch):
     "profile", ["has space", 'bad"quote', "bad;id", "a\nb", "sk-" + "x" * 16, "token:private"]
 )
 def test_profile_validation(profile):
-    assert DingConfig(dws_profile="corp123:user456").dws_profile == "corp123:user456"
+    assert DingConfig(cli_profile="corp123:user456").cli_profile == "corp123:user456"
     with pytest.raises(ValueError):
-        DingConfig(dws_profile=profile)
+        DingConfig(cli_profile=profile)
 
 
 async def test_history_and_download_contract(dws, tmp_path, monkeypatch):

@@ -67,3 +67,81 @@ async def runtime():
 def client():
     with TestClient(create_app()) as c:
         yield c
+
+
+@pytest.fixture
+def reply_vault(tmp_path):
+    """A disposable mix of internal pages, private style and an external-safe contact."""
+    import yaml
+
+    root = tmp_path / "reply-vault"
+    for folder in ("people", "projects", "profile"):
+        (root / folder).mkdir(parents=True)
+
+    def page(uid, name, body, *, aliases=(), edges=(), scope="workspace_internal"):
+        relationships = [
+            {
+                "predicate": label,
+                "object": target,
+                "evidence": evidence,
+                "confidence": "high",
+                "status": "confirmed",
+                "verification": "user_confirmed",
+                "as_of": "2026-08-20",
+            }
+            for label, target, evidence in edges
+        ]
+        meta = {
+            "id": uid,
+            "name": name,
+            "aliases": list(aliases),
+            "disclosure_scope": scope,
+            "graph": {"relationships": relationships},
+        }
+        (root / (uid + ".md")).write_text(
+            "---\n" + yaml.safe_dump(meta, allow_unicode=True) + "---\n" + body
+        )
+
+    page(
+        "people/owner",
+        "owner",
+        "",
+        edges=[
+            ("同事", "people/a", "内部协作证据"),
+            ("上级", "people/c", "内部汇报关系"),
+            ("客户", "people/d", "内部客户资料"),
+        ],
+    )
+    page(
+        "people/a",
+        "colleague_a",
+        """职位：原型设计
+称呼习惯：搭档
+口吻：直接自然
+常用表达：好嘞
+表达样本：没问题
+句长偏好：尽量一句话
+标点与表情：少用感叹号
+沟通忌讳：别用敬语
+关系亲疏：熟悉
+## 与主人的往来事实
+合成样稿待复核
+## 历史约定
+周五上午交稿
+""",
+        aliases=("peer-demo", "sender-demo"),
+    )
+    page("people/b", "colleague_b", "职责：验收")
+    page("people/c", "manager_c", "背景信息：合成项目管理")
+    page(
+        "people/d",
+        "client_d",
+        "主人对该人的总结：内部记录\n表达样本：专属表达\n与主人的往来事实：内部摘要",
+        scope="external_safe",
+        aliases=("客户内部代号",),
+    )
+    page("people/private", "private_person", "要点：仅自己可见", scope="owner_only")
+    page("projects/bridge", "星桥项目", "项目交付清单")
+    (root / "profile/boundaries.md").write_text("内部工作边界")
+    (root / "profile/style.md").write_text("偏爱自然短句。")
+    return root

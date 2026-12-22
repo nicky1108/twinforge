@@ -57,7 +57,7 @@ elif args[:3]==["app-server","--listen","stdio://"]:
         record(method=method)
         if method=="initialize":
             assert params["capabilities"]["experimentalApi"]
-            assert params["clientInfo"]["version"]=="1.8.0"
+            assert params["clientInfo"]["version"]=="1.9.0"
             if mode=="init_hang": time.sleep(30)
             emit(id=1,result={"userAgent":"Codex/0.179.0 private-value"})
         elif method=="initialized": continue

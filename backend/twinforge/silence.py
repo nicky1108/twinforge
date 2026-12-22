@@ -7,16 +7,25 @@ import time
 from dataclasses import dataclass, field
 from uuid import uuid4
 
-from twinforge.agents import AgentRequest
+from twinforge.agents import AgentRequest, AgentResponse
 from twinforge.agents.base import IMAGE_PARTIAL, IMAGE_UNAVAILABLE
 from twinforge.config import digest
 from twinforge.connectors.base import (
+    IMConnector,
     OutboundMessage,
     filter_reason,
     format_reply_text,
     matches_known_badge,
+    strip_reply_badge,
 )
 from twinforge.connectors.media import prepare_images, prepare_voice
+from twinforge.context.conversation import (
+    OMITTED,
+    ConversationBuffer,
+    ConversationContext,
+    build_conversation_context,
+)
+from twinforge.context.decision import detect_must_reply_signals, evaluate_reply_decision
 from twinforge.context.ledger_extractor import extract_message_signal
 from twinforge.knowledge import is_sensitive_hr_topic
 from twinforge.knowledge.ec_client import ec_query
@@ -42,6 +51,11 @@ class Batch:
     stage: str = "inbound"
     silence_seconds: float = 0
     agent_id: str = ""
+    remote_history: list = field(default_factory=list)
+    remote_history_loaded: bool = False
+    remote_degraded: bool = False
+    remote_degrade_reason: str = ""
+    quality: dict = field(default_factory=dict)
 
 
 class SilenceScheduler:
@@ -60,6 +74,7 @@ class SilenceScheduler:
         self.pending = {}
         self.tasks = set()
         self.cooldowns = {}
+        self.conv_buffer = ConversationBuffer()
         self._pause_timers: dict[str, asyncio.TimerHandle] = {}
         self.sending = set()
         self.policy = ws.orchestration
@@ -149,6 +164,7 @@ class SilenceScheduler:
             "degraded": runtime["degraded"],
             "pause_until_ms": (pause or {}).get("pause_until_ms"),
             "trigger_mode": (pause or {}).get("trigger_mode"),
+            **(batch.quality if batch else {}),
         }
 
     def _decision(self, batch, outcome, reason, *, pause=None, meta=None):
@@ -179,6 +195,7 @@ class SilenceScheduler:
 
     def cancel_connector(self, connector_id):
         """A pending batch belongs to the transport identity that received it."""
+        self.conv_buffer.clear_connector(connector_id)
         for key in list(self.pending):
             if key[0] == connector_id:
                 self.cancel_conversation(key, "CONNECTOR_DISCONNECTED")
@@ -237,7 +254,25 @@ class SilenceScheduler:
             allow_text_claim=e.event_kind == "message_received" and (e.is_from_owner or e.is_bot),
         ) or matches_known_badge(e, self.connector_policy(e.connector_id), self.policy)
 
-    async def inbound(self, e, window=None):
+    def seed_simulator(self, body, messages, *, ref_ms=None):
+        simulator = self.connectors.get("simulator")
+        rows = simulator.seed_history(
+            body.conversation_id,
+            messages,
+            conversation_type=body.conversation_type,
+            trust_zone=body.trust_zone,
+            sender_display_name=body.sender_display_name,
+            ref_ms=ref_ms,
+        )
+        for row in rows:
+            self.conv_buffer.record_event(
+                simulator.history_event(row),
+                is_ai_reply=row["role"] == "assistant",
+                source="simulator",
+            )
+        return len(rows)
+
+    async def inbound(self, e, window=None, *, context_messages=()):
         if e.workspace_id != self.ws.workspace_id or e.platform != e.connector_id:
             raise ValueError("事件不属于当前工作区或连接器")
         conn = self.connectors.get(e.connector_id)
@@ -273,15 +308,20 @@ class SilenceScheduler:
                 conn.history[-1]["takeover_result"] = result
             return result
 
-        if self.is_self_reply(e):
+        if e.event_kind == "message_received" and self.is_self_reply(e):
             return done("SKIPPED", "SELF_LOOP")
         for block in e.blocks:
             block.text = redact(block.text)
+        if context_messages and e.platform == "simulator":
+            self.seed_simulator(e, context_messages, ref_ms=e.occurred_at_ms)
         conn.observe(e)
         if e.event_kind == "message_recalled":
+            self.conv_buffer.remove_message(*key, e.message_id)
             self.drop_message(key, e.message_id)
             return done("SIGNAL", "RECALLED")
         filtered = filter_reason(e, self.policy, self.audit.hash)
+        if filtered not in ("OFFICIAL_ACCOUNT", "BLOCKED_SENDER", "BLOCKED_CONVERSATION"):
+            self.conv_buffer.record_event(e)
         if (
             self.ws.graph_context.extract_ledger_from_messages
             and filtered in (None, "WORK_HOURS_OFF", "NOT_DIRECTED")
@@ -354,24 +394,41 @@ class SilenceScheduler:
         b = self.pending.get(("simulator", conversation_id))
         return self._state(b) if b else None
 
-    def _prefetch(self, events):
+    def _conversation(self, b, events, conn):
+        last = events[-1]
+        key = last.connector_id, last.conversation_id
+        ref = max(e.occurred_at_ms for e in events)
+        recalled = {
+            mid for chat, mid, _, reason in conn.signals if chat == key[1] and reason == "RECALLED"
+        }
+        for item in b.remote_history:
+            if item.event_kind == "message_recalled" and item.conversation_id == key[1]:
+                self.conv_buffer.remove_message(*key, item.message_id)
+        return build_conversation_context(
+            events,
+            remote_history=[e for e in b.remote_history if e.message_id not in recalled],
+            cached_turns=self.conv_buffer.recent(*key, now_at_ms=ref),
+            is_self_reply=conn.is_self_reply,
+            badge_stripper=lambda text: strip_reply_badge(
+                text, self.connector_policy(key[0]), self.policy
+            ),
+            remote_degraded=b.remote_degraded,
+            degrade_reason=b.remote_degrade_reason,
+        )
+
+    def _prefetch(self, events, conv_ctx=None):
         last = events[-1]
         text = "\n".join(e.text for e in events)
         chunks = self.knowledge.search(text, last.trust_zone, 5)
-        graph = self.graph
-        style = graph.resolve_owner_style(zone=last.trust_zone)
-        context = graph.assemble_context(
+        return self.graph.retrieve_reply_context(
             text,
             last.sender_display_name,
+            sender_id=last.sender_id,
             zone=last.trust_zone,
             knowledge=chunks,
-            separate_style=True,
+            conversation_type=last.conversation_type,
+            history_text=conv_ctx.history_search_text() if conv_ctx else "",
         )
-        context["owner_style"] = style
-        context["sender_context"] = graph.resolve_sender_context(
-            last.sender_display_name, zone=last.trust_zone, conversation_type=last.conversation_type
-        )
-        return context
 
     def _update_media(self, conn, events):
         for event in events:
@@ -432,6 +489,8 @@ class SilenceScheduler:
         event = events[-1]
         conn = self.connectors.get(key[0])
         prefetch = live_kb_task = ec_task = None
+        b.remote_history_loaded = False
+        b.quality = {}
 
         def current():
             return self.pending.get(key) is b and b.task is asyncio.current_task()
@@ -439,7 +498,16 @@ class SilenceScheduler:
         async def guard(stage):
             b.stage = stage
             mode = self.connector_policy(key[0]).takeover_detection_mode
-            reason = await conn.takeover(events, detection_mode=mode)
+            if "takeover" in vars(conn) or type(conn).takeover is not IMConnector.takeover:
+                reason = await conn.takeover(events, detection_mode=mode)
+            else:
+                reason, history = await conn.inspect_takeover(events, detection_mode=mode)
+                if not current():
+                    return False
+                b.remote_history = history
+                b.remote_history_loaded = True
+                b.remote_degrade_reason = getattr(history, "reason", "")
+                b.remote_degraded = bool(b.remote_degrade_reason)
             if (
                 reason == "READ_STATUS_TRUE"
                 and self.connector_policy(key[0]).takeover_detection_mode != "owner_read"
@@ -488,9 +556,18 @@ class SilenceScheduler:
                 )
 
             spaces = self.ws.live_knowledge_spaces
-            profile = self.ws.dingtalk.dws_profile
+            profile = self.ws.dingtalk.cli_profile
+            conv_ctx = ConversationContext()
             if not sensitive:
-                prefetch = asyncio.create_task(asyncio.to_thread(self._prefetch, events))
+                if not b.remote_history_loaded:
+                    (
+                        b.remote_history,
+                        b.remote_degraded,
+                        b.remote_degrade_reason,
+                    ) = await conn.fetch_context_history(events)
+                    b.remote_history_loaded = True
+                conv_ctx = self._conversation(b, events, conn)
+                prefetch = asyncio.create_task(asyncio.to_thread(self._prefetch, events, conv_ctx))
                 if text.strip() and self.live_kb and any(s.enabled for s in spaces):
                     live_kb_task = asyncio.create_task(self.live_kb.prefetch(text, event.trust_zone))
                 elif ec_enabled and not any(e.has_images for e in events):
@@ -509,6 +586,11 @@ class SilenceScheduler:
                     live_text = live_kb_task.result()
             if not await guard("silence_expire"):
                 return
+            if not sensitive:
+                refreshed = self._conversation(b, events, conn)
+                if conv_ctx.history_search_text() != refreshed.history_search_text():
+                    context = await asyncio.to_thread(self._prefetch, events, refreshed)
+                conv_ctx = refreshed
             self._decision(b, "PROCEED", "NO_TAKEOVER")
             route = self._route(event, b)
             if not route["routable"]:
@@ -532,11 +614,13 @@ class SilenceScheduler:
                     sensitive = sensitive or any(
                         is_sensitive_hr_topic(t) for t in batch.summaries.values()
                     )
+                if sensitive:
+                    conv_ctx, context = ConversationContext(), {}
                 blocks = [] if sensitive else list(context["blocks"])
                 if (
                     sensitive
                     or spaces != self.ws.live_knowledge_spaces
-                    or profile != self.ws.dingtalk.dws_profile
+                    or profile != self.ws.dingtalk.cli_profile
                 ):
                     live_text = None
                 if live_text:
@@ -573,6 +657,12 @@ class SilenceScheduler:
                     self._decision(b, "SKIPPED", "ROUTE_CHANGED")
                     return
                 b.stage = "generate"
+                graph_summary = context.get("graph_summary", {})
+                signals = detect_must_reply_signals(events, conv_ctx, sensitive=sensitive)
+                b.quality = {
+                    "conversation_context": conv_ctx.audit_summary(),
+                    "graph_retrieval": graph_summary,
+                }
                 request = AgentRequest(
                     trace_id=event.trace_id,
                     model_role="reply",
@@ -581,37 +671,80 @@ class SilenceScheduler:
                     # A subsequent turn must not inherit cloud excerpts, pixels or temporary paths.
                     session=self.audit.hash(
                         event.trace_id
-                        if live_text or ec_text or any(e.has_images for e in events)
-                        else digest(*key, event.trust_zone)
+                        if sensitive or live_text or ec_text or any(e.has_images for e in events)
+                        else digest(*key, event.trust_zone, self.conv_buffer.session_anchor(*key))
                     ),
                     context_blocks=blocks,
                     owner_style="" if sensitive else context.get("owner_style", ""),
                     sender_context="" if sensitive else context.get("sender_context", ""),
-                    user_payload=batch.payload(events) if images and not sensitive else text,
+                    style_guide=context.get("style_guide", ""),
+                    conversation_history=conv_ctx.prompt_turns(),
+                    conversation_meta={**conv_ctx.audit_summary(), "must_reply_signals": signals},
+                    user_payload=OMITTED if sensitive else batch.payload(events) if images else text,
+                    force_reply=sensitive,
                     tool_policy="none",
                     mcp_policy=None,
                     images=[] if sensitive else batch.images,
                     image_context=None if sensitive else images,
                     scratch_ttl_sec=self.ws.media.scratch_ttl_sec,
                 )
-                answer = await self.router.generate(request)
+                decision = None
+                for attempt in range(2):
+                    try:
+                        answer = await self.router.generate(request)
+                    except (RuntimeError, ValueError, OSError):
+                        if sensitive:
+                            answer = AgentResponse(
+                                reply_text=SENSITIVE_HR_REPLY, backend=request.agent_id
+                            )
+                        elif attempt:
+                            answer = AgentResponse(action="skip")
+                        else:
+                            raise
+                    if not current():
+                        return
+                    if (
+                        not sensitive
+                        and request.agent_id == "qwenwork-ma"
+                        and answer.reason_code
+                        in (
+                            "MA_ACTION_REQUIRED",
+                            "MA_CONTENT_BLOCKED",
+                        )
+                    ):
+                        self._decision(b, "SKIPPED", answer.reason_code)
+                        return
+                    decision = evaluate_reply_decision(
+                        answer,
+                        events,
+                        conv_ctx,
+                        graph_summary.get("style_signals"),
+                        sensitive=sensitive,
+                        previous=decision,
+                    )
+                    if not decision.retry:
+                        break
+                    request = request.model_copy(
+                        update={
+                            "force_reply": True,
+                            "anti_cliche_retry": decision.cliche_guard_triggered,
+                        }
+                    )
+                b.quality["context_decision"] = decision.to_meta()
             if not current():
                 return
-            if request.agent_id == "qwenwork-ma" and answer.reason_code in (
-                "MA_ACTION_REQUIRED",
-                "MA_CONTENT_BLOCKED",
-            ):
-                self._decision(b, "SKIPPED", answer.reason_code)
+            if decision.action != "reply":
+                b.stage = "decision"
+                self._decision(b, "SKIPPED", decision.reason_code)
+                if event.platform == "simulator":
+                    conn.record_decision(
+                        event.trace_id, decision.simulator_summary(conv_ctx, graph_summary)
+                    )
                 return
             if redact(answer.reply_text) != answer.reply_text:
                 self._decision(b, "SKIPPED", "SENSITIVE_REPLY")
                 return
-            if answer.action != "reply":
-                self._decision(b, "SKIPPED", "AGENT_DECLINED")
-                return
-            if sensitive:
-                answer.reply_text = SENSITIVE_HR_REPLY
-            elif images:
+            if images and not sensitive:
                 answer.reply_text = self._image_reply(b, conn, batch, answer, text)
             if not await guard("pre_send"):
                 return
@@ -623,7 +756,7 @@ class SilenceScheduler:
                 return
             if (
                 live_text
-                and (spaces != self.ws.live_knowledge_spaces or profile != self.ws.dingtalk.dws_profile)
+                and (spaces != self.ws.live_knowledge_spaces or profile != self.ws.dingtalk.cli_profile)
             ) or (ec_text and not ec_current()):
                 self._decision(b, "SKIPPED", "KNOWLEDGE_CONFIG_CHANGED")
                 return
@@ -675,6 +808,20 @@ class SilenceScheduler:
                     self.audit.bind_outbound_remote_id(idem, remote_id)
                 self.audit.finish(idem, status)
                 self._decision(b, status, "AUTO_REPLY" if status == "SENT" else status, meta=meta)
+                if status == "SENT":
+                    self.conv_buffer.record_outbound(
+                        *key,
+                        remote_id or idem,
+                        strip_reply_badge(
+                            answer.reply_text, self.connector_policy(key[0]), self.policy
+                        ),
+                        now_ms(),
+                        trust_zone=event.trust_zone,
+                    )
+                    if event.platform == "simulator":
+                        conn.record_decision(
+                            event.trace_id, decision.simulator_summary(conv_ctx, graph_summary)
+                        )
         except asyncio.CancelledError:
             if current() and b.stage == "generate":
                 self._decision(b, "SKIPPED", "AGENT_CANCELLED")

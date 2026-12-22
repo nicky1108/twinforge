@@ -668,7 +668,7 @@ im_connectors:
     enabled: true
     default_trust_zone: "internal_group"
     options:
-      dws_profile: "default"
+      cli_profile: "default"
   - id: "feishu-work"
     type: "feishu_ws"
     enabled: true
@@ -949,7 +949,7 @@ mcps:
     command: "uvx"
     args: ["dws-kb-mcp-server", "--readonly"]
     env_refs:
-      DWS_AUTH_PROFILE: "secret://keychain/dws_profile"
+      DWS_AUTH_PROFILE: "secret://keychain/cli_profile"
     tool_policy:
       default_risk: "read_only"
       allow: ["search_wiki", "get_doc_markdown"]

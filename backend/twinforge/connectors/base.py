@@ -9,6 +9,7 @@ from typing import Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+import httpx
 from pydantic import BaseModel, Field, computed_field
 
 from twinforge.config import DEFAULT_BADGE, BadgePolicy, Policy, TakeoverDetectionMode, digest
@@ -39,6 +40,17 @@ def format_reply_text(reply_text: str, *, enabled: bool, badge_text: str) -> str
     while _badge_prefix(body, badge):
         body = body[len(badge) :].lstrip().lstrip("：:").lstrip()
     return f"{badge} {body}" if body else badge
+
+
+def strip_reply_badge(text: str, *policies: BadgePolicy) -> str:
+    badges = {BADGE}
+    for policy in policies:
+        badges.update((policy.reply_badge_text, *policy.legacy_reply_badges))
+    text = text.strip()
+    for badge in sorted(badges, key=len, reverse=True):
+        while _badge_prefix(text, badge):
+            text = text[len(badge) :].lstrip(" ：:\n\t")
+    return text
 
 
 class TrustZone(StrEnum):
@@ -293,6 +305,18 @@ def filter_reason(e: EventEnvelope, policy: Policy, hash_id, is_self_reply=None)
         return "UNSUPPORTED_TYPE"
 
 
+class UnavailableHistory(list):
+    """An optional history source failed. Keep list compatibility without sharing state across chats."""
+
+    def __init__(self, error):
+        super().__init__()
+        self.reason = (
+            "REMOTE_TIMEOUT"
+            if isinstance(error, (TimeoutError, httpx.TimeoutException))
+            else "REMOTE_ERROR"
+        )
+
+
 class IMConnector(ABC):
     read_status_delay_ms = 0
 
@@ -353,12 +377,30 @@ class IMConnector(ABC):
     async def history_for(self, events):
         return await self.fetch_history(events[0].conversation_id, mark_as_read=False)
 
+    async def fetch_context_history(self, events, *, timeout_sec=2.5):
+        """Best effort only. A mandatory takeover check retains its fail-closed semantics."""
+        try:
+            history = await asyncio.wait_for(self.history_for(events), timeout_sec)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, httpx.HTTPError) as exc:
+            history = UnavailableHistory(exc)
+        reason = getattr(history, "reason", "")
+        return history, bool(reason), reason
+
     async def takeover(self, events, *, detection_mode: TakeoverDetectionMode = "owner_read"):
+        reason, _ = await self.inspect_takeover(events, detection_mode=detection_mode)
+        return reason
+
+    def _owner_after_batch(self, events, message_id, occurred_at_ms):
+        return occurred_at_ms >= min(e.occurred_at_ms for e in events)
+
+    async def inspect_takeover(self, events, *, detection_mode: TakeoverDetectionMode = "owner_read"):
+        history = await self.history_for(events)
+        return await self._takeover_reason(events, history, detection_mode), history
+
+    async def _takeover_reason(self, events, history, detection_mode):
         detect_read = detection_mode == "owner_read"
         conv = events[0].conversation_id
         ids = {e.message_id for e in events}
-        first = min(e.occurred_at_ms for e in events)
-        history = await self.history_for(events)
         # History may be newest first. Let earlier echoes claim their IDs before a
         # later human reply with the same text, even if the echo predates this batch.
         self_replies = {
@@ -370,7 +412,7 @@ class IMConnector(ABC):
             if (
                 item.is_from_owner
                 and item.event_kind == "message_received"
-                and item.occurred_at_ms >= first
+                and self._owner_after_batch(events, item.message_id, item.occurred_at_ms)
                 and item.message_id not in self_replies
             ):
                 return "OWNER_REPLIED"
@@ -388,7 +430,7 @@ class IMConnector(ABC):
             if reason == "READ_STATUS_TRUE" and not detect_read:
                 continue
             if chat == conv and (
-                (reason == "OWNER_REPLIED" and ts >= first)
+                (reason == "OWNER_REPLIED" and self._owner_after_batch(events, mid, ts))
                 or (reason != "OWNER_REPLIED" and mid in ids)
             ):
                 return reason

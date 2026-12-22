@@ -56,7 +56,7 @@ def test_space_config(monkeypatch):
     for values in (
         {"name": sentinel},
         {"topic_keywords": [sentinel]},
-        {"dws_profile": sentinel},
+        {"cli_profile": sentinel},
         {"search_timeout_sec": 31},
         {"max_docs": 21},
         {"max_read": -1},
@@ -550,10 +550,10 @@ async def test_limits_per_space_and_global(dws):
     ],
 )
 async def test_profile_order(dws, request_profile, override, default, expected):
-    ws = Workspace(live_knowledge_spaces=[space(dws_profile=override)])
-    ws.dingtalk.dws_profile = default
+    ws = Workspace(live_knowledge_spaces=[space(cli_profile=override)])
+    ws.dingtalk.cli_profile = default
     dws.side_effect = [{"result": [node("test")]}, {"result": {"text": "内容"}}]
-    result = await LiveKnowledgeService(ws).search("资料", dws_profile=request_profile)
+    result = await LiveKnowledgeService(ws).search("资料", cli_profile=request_profile)
     assert result["profile_used"] == expected
     for call in dws.await_args_list:
         argv = call.args[0]
@@ -593,7 +593,7 @@ async def test_parallel_silence_independent_block_no_persistence(runtime, monkey
     local, live = Event(), Event()
     marker = "云端示例正文" + secrets.token_hex(12)
 
-    def prefetch(events):
+    def prefetch(events, conv_ctx):
         local.set()
         assert live.wait(timeout=1)
         return {"blocks": [{"id": "graph", "layer": "graph", "text": "本地材料"}]}
@@ -697,8 +697,8 @@ def test_live_api_workspace_isolation_and_events(client, dws):
     assert client.patch(url, json={"id": "mismatch"}).status_code == 422
     assert client.patch(url, json={"max_read": 9}).status_code == 422
     assert client.patch(url, json={"unknown": 0}).status_code == 422
-    assert client.patch(url, json={"dws_profile": "sample-profile"}).is_success
-    assert client.patch(url, json={"dws_profile": None}).json()["dws_profile"] is None
+    assert client.patch(url, json={"cli_profile": "sample-profile"}).is_success
+    assert client.patch(url, json={"cli_profile": None}).json()["cli_profile"] is None
     assert (
         client.put(url, json={"name": "测试修改", "workspace_url": "sample-id"}).json()["id"] == "demo"
     )
@@ -712,7 +712,7 @@ def test_live_api_workspace_isolation_and_events(client, dws):
     dws.assert_not_called()
     dws.side_effect = [{"data": {"nodes": [node("found")]}}, {"result": {"content": "测试摘要"}}]
     data = client.post(
-        search, json={"query": "测试", "space_ids": ["demo"], "dws_profile": "manual"}
+        search, json={"query": "测试", "space_ids": ["demo"], "cli_profile": "manual"}
     ).json()
     assert data["triggered"] and data["items"][0]["excerpt"] == "测试摘要"
     assert data["profile_used"] == "manual" and "实时钉钉知识库" in data["formatted_block"]
@@ -775,3 +775,17 @@ async def test_partial_search_timeout_and_credential_links(dws):
     assert result["space_errors"][0]["code"] == "SEARCH_TIMEOUT"
     assert [d["url"] for d in result["items"]] == [DOCS + "ok"]
     assert private not in str(result)
+
+
+def test_cli_profile_migrates_executable_specific_config(client):
+    from twinforge.config import LEGACY_PROFILE_FIELD
+
+    old = Workspace.model_validate({"dingtalk": {LEGACY_PROFILE_FIELD: "demo-profile"}})
+    assert old.dingtalk.cli_profile == "demo-profile"
+    assert LEGACY_PROFILE_FIELD not in old.dingtalk.model_dump()
+    data = space().model_dump()
+    data.pop("cli_profile")
+    response = client.post(API, json={**data, LEGACY_PROFILE_FIELD: "example"})
+    assert response.raise_for_status().json()["cli_profile"] == "example"
+    patch = client.patch(API + "/" + data["id"], json={LEGACY_PROFILE_FIELD: "updated"})
+    assert patch.raise_for_status().json()["cli_profile"] == "updated"

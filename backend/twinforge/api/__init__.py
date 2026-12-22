@@ -29,6 +29,7 @@ from twinforge.config import (
     AgentLinkInput,
     AgentModelsUpdateInput,
     AgentName,
+    CliProfile,
     Config,
     ConnectorReplyPolicyUpdate,
     DwsProfileId,
@@ -91,10 +92,27 @@ class SimulatorImageInput(Config):
     simulate_download_failure: bool = False
 
 
-class Simulation(Config):
-    images: list[SimulatorImageInput] = Field(default_factory=list, max_length=8)
+class SimulatorContextMessage(Config):
+    role: Literal["self", "other", "assistant"]
+    text: str = Field(min_length=1, max_length=2000, pattern=r"\S")
+    sender_name: str = Field("", max_length=64)
+    age_seconds: int = Field(180, ge=1, le=86400)
+
+
+class SimulatorConversation(Config):
     conversation_id: str = Field("demo-dm", min_length=1, max_length=128)
     conversation_type: Literal["dm", "group"] = "dm"
+    sender_display_name: str | None = Field(None, max_length=64)
+    trust_zone: TrustZone | None = None
+
+
+class SimulatorSeedRequest(SimulatorConversation):
+    messages: list[SimulatorContextMessage] = Field(min_length=1, max_length=20)
+
+
+class Simulation(SimulatorConversation):
+    images: list[SimulatorImageInput] = Field(default_factory=list, max_length=8)
+    context_messages: list[SimulatorContextMessage] = Field(default_factory=list, max_length=20)
     sender_id: str = Field("guest", min_length=1, max_length=128)
     event_id: str | None = Field(None, min_length=1, max_length=128)
     message_id: str | None = Field(None, min_length=1, max_length=128)
@@ -118,7 +136,7 @@ class RecallInput(Config):
 class LiveSpaceSearchInput(Config):
     query: str = Field(min_length=1, max_length=4000, pattern=r"\S")
     space_ids: list[Slug] | None = Field(None, max_length=20)
-    dws_profile: DwsProfileId | None = None
+    cli_profile: CliProfile = None
     zone: TrustZone = TrustZone.OWNER_SELF
     bypass_trigger: bool = True
     read_body: bool = True
@@ -577,6 +595,16 @@ def create_app(home: Path | None = None):
             await r.ingest_event(event)
         return {"code": 0}
 
+    @app.post("/api/simulator/seed")
+    async def seed_history(body: SimulatorSeedRequest, r: Local):
+        return {"ok": True, "seeded": r.scheduler.seed_simulator(body, body.messages)}
+
+    @app.delete("/api/simulator/history")
+    async def clear_history(
+        r: Local, conversation_id: str = Query("demo-dm", min_length=1, max_length=128)
+    ):
+        return {"ok": True, "cleared": r.clear_simulator_history(conversation_id)}
+
     @app.post("/api/simulator/{action}")
     async def simulate(
         action: Literal["inbound", "reply", "read", "recall"], body: Simulation, r: Local
@@ -585,11 +613,17 @@ def create_app(home: Path | None = None):
             raise ValueError("请输入消息或附带图片")
         if action != "inbound" and body.images:
             raise ValueError("仅入站消息可以附带图片")
-        e = r.simulator.make(**body.model_dump(exclude={"silence_sec", "images"}), action=action)
+        if action != "inbound" and body.context_messages:
+            raise ValueError("仅入站消息可以附带前文")
+        e = r.simulator.make(
+            **body.model_dump(exclude={"silence_sec", "images", "context_messages"}), action=action
+        )
         e.blocks.extend(r.simulator.stage_images(body.images, r.ws.media))
         result = None
         try:
-            result = await r.scheduler.inbound(e, body.silence_sec)
+            result = await r.scheduler.inbound(
+                e, body.silence_sec, context_messages=body.context_messages
+            )
             return result
         finally:
             if not result or result["status"] != "pending":

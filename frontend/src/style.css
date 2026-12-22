@@ -3343,3 +3343,98 @@ fieldset.rule-section:not(.rule-badge) {
     align-items: stretch;
   }
 }
+
+/* Reply decisions and the simulator share the console's existing status palette. */
+.trace-context {
+  display: grid;
+  gap: 10px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.trace-context code {
+  font-size: var(--text-xs);
+  color: var(--gray);
+}
+.trace-turns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+.trace-turns li {
+  padding: 4px 8px;
+  color: var(--status-neutral-fg);
+  background: var(--status-neutral-bg);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
+}
+.trace-turns .current {
+  color: var(--status-blue-fg);
+  background: var(--status-blue-bg);
+}
+.trace-tracks, .sim-scenarios {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 182px), 1fr));
+  gap: 10px;
+}
+.trace-tracks > div {
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+}
+.trace-tracks p {
+  margin: 5px 0;
+  color: var(--text-secondary);
+}
+.sim-controls {
+  padding: 14px 18px 0;
+  font-size: var(--text-sm);
+}
+.sim-controls select {
+  width: auto;
+  max-width: 100%;
+}
+.sim-controls button {
+  margin-left: auto;
+}
+.sim-seed .form {
+  gap: 12px;
+}
+.sim-seed textarea {
+  min-height: 72px;
+  line-height: 1.6;
+  resize: vertical;
+}
+.sim-scenarios button {
+  display: grid;
+  gap: 4px;
+  white-space: normal;
+  padding: 10px;
+}
+.sim-decision {
+  margin-top: 8px;
+  padding: 6px 10px;
+  font-size: var(--text-xs);
+  line-height: 1.6;
+  border-radius: var(--radius-md);
+}
+.sim-decision.sent {
+  color: var(--status-green-fg);
+  background: var(--status-green-bg);
+}
+.sim-decision.skipped {
+  color: var(--status-orange-fg);
+  background: var(--status-orange-bg);
+}
+.sim-decision .link {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  font-size: inherit;
+}

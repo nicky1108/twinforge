@@ -344,6 +344,8 @@ class Audit(Database):
           (SELECT count(*) FROM outbound WHERE delivery_status='SENT') sent,
           (SELECT count(*) FROM decisions WHERE outcome LIKE 'ABORTED%') aborted,
           (SELECT count(*) FROM decisions WHERE outcome='SKIPPED') skipped,
+          (SELECT count(*) FROM decisions WHERE outcome='SKIPPED'
+            AND (reason_code GLOB 'CONTEXT_*' OR reason_code='CLICHE_SUPPRESSED_NO_REPLY')) no_reply,
           (SELECT count(*) FROM feedback) feedback""")[0]
 
     def query_page(self, table, *, limit, offset):
@@ -395,6 +397,14 @@ class Audit(Database):
         delivery = outbound[-1] if outbound else {}
         rule = delivery.get("rule_meta_json") or (decisions[-1]["meta_json"] if decisions else None)
         applied = json.loads(rule) if rule else {}
+        quality = dict.fromkeys(("conversation_context", "graph_retrieval", "context_decision"))
+        for row in [*reversed(decisions), *reversed(outbound)]:
+            meta = json.loads(row.get("meta_json") or row.get("rule_meta_json") or "{}")
+            for key in quality:
+                if quality[key] is None and isinstance(meta.get(key), dict):
+                    quality[key] = meta[key]
+            if all(value is not None for value in quality.values()):
+                break
         ratable = next((r["id"] for r in reversed(outbound) if r["delivery_status"] == "SENT"), None)
         return {
             "trace_id": trace_id,
@@ -405,6 +415,7 @@ class Audit(Database):
             "outbound": outbound,
             "feedback": feedback,
             "summary": {
+                **quality,
                 **{key: source.get(key) for key in ("connector_id", "conv_type", "event_kind")},
                 "agent_id": delivery.get("agent_id")
                 or delivery.get("agent_profile")

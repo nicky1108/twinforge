@@ -10,6 +10,7 @@ from twinforge import __version__
 from twinforge.agents import AgentHostManager, AgentRequest, AgentRouter
 from twinforge.agents.acp import finish
 from twinforge.config import (
+    LEGACY_PROFILE_FIELD,
     ConnectorReplyPolicyUpdate,
     EnterpriseContextConfig,
     GraphContextConfig,
@@ -153,6 +154,14 @@ class Runtime:
     async def ingest_event(self, event: EventEnvelope):
         return await self.scheduler.inbound(event)
 
+    def clear_simulator_history(self, conversation_id):
+        key = ("simulator", conversation_id)
+        if key in self.scheduler.sending:
+            raise HostingError(409, "IN_FLIGHT", "正在投递，请稍后清空会话")
+        self.scheduler.cancel_conversation(key, "SIMULATOR_CLEARED")
+        self.scheduler.conv_buffer.clear_conversation(*key)
+        return self.simulator.clear_history(conversation_id)
+
     @staticmethod
     def _public_rule(policy):
         return {
@@ -267,7 +276,7 @@ class Runtime:
         return {
             "twin_id": self.ws.workspace_id,
             "items": self.ws.live_knowledge_spaces,
-            "default_dws_profile": self.ws.dingtalk.dws_profile,
+            "default_cli_profile": self.ws.dingtalk.cli_profile,
             "dws_installed": bool(resolve_cli_binary("dws")),
         }
 
@@ -299,6 +308,8 @@ class Runtime:
                 if changes.get("id", space_id) != space_id:
                     raise HostingError(422, "SPACE_ID_MISMATCH", "空间 ID 不可修改")
                 data = {} if replace else current.model_dump()
+                if LEGACY_PROFILE_FIELD in changes:
+                    data.pop("cli_profile", None)
                 space = LiveKnowledgeSpace.model_validate({**data, **changes, "id": space_id})
                 spaces[index] = space
                 self._save_spaces(spaces)

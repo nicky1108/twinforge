@@ -6,6 +6,7 @@ import time
 from collections import deque
 from uuid import uuid4
 
+from twinforge.privacy import redact
 from twinforge.storage import now_ms
 
 from .base import (
@@ -142,6 +143,9 @@ class Simulator(IMConnector):
         action="inbound",
         is_read=False,
         images=(),
+        sender_display_name=None,
+        trust_zone=None,
+        occurred_at_ms=None,
     ):
         eid = event_id or uuid4().hex
         target = next(
@@ -163,14 +167,18 @@ class Simulator(IMConnector):
             conversation_id=conversation_id,
             conversation_type=conversation_type,
             sender_id=sender_id if action == "inbound" else "owner",
-            sender_display_name="小林" if action == "inbound" else "我",
+            sender_display_name=sender_display_name
+            if sender_display_name is not None
+            else ("小林" if action == "inbound" else "我"),
+            occurred_at_ms=now_ms() if occurred_at_ms is None else occurred_at_ms,
             is_from_owner=action == "reply",
             is_mention_owner=mention,
             is_read=is_read,
             event_kind={"read": "read_receipt", "recall": "message_recalled"}.get(
                 action, "message_received"
             ),
-            trust_zone=TrustZone.INTERNAL_DM if conversation_type == "dm" else TrustZone.INTERNAL_GROUP,
+            trust_zone=trust_zone
+            or (TrustZone.INTERNAL_DM if conversation_type == "dm" else TrustZone.INTERNAL_GROUP),
             blocks=([ContentBlock(text=text)] if text else []) + list(images),
         )
 
@@ -187,41 +195,156 @@ class Simulator(IMConnector):
 
     def observe(self, e):
         super().observe(e)
+        if e.event_kind == "message_recalled":
+            for item in self.history:
+                if item["conversation_id"] == e.conversation_id and item["message_id"] == e.message_id:
+                    item["recalled"] = True
         role = {"read_receipt": "read", "message_recalled": "recall"}.get(
             e.event_kind, "reply" if e.is_from_owner else "inbound"
         )
+        self._append(e, role)
+
+    def _append(self, e, role, **fields):
         self._seq += 1
-        self.history.append(
-            {
-                "seq": self._seq,
-                "connector_id": "simulator",
-                "role": role,
-                "conversation_id": e.conversation_id,
-                "message_id": e.message_id,
-                "text": e.text,
-                "attachments": e.media_summary()["items"],
-                "time": now_ms(),
-                "trace_id": e.trace_id,
-            }
+        item = {
+            "seq": self._seq,
+            "connector_id": "simulator",
+            "role": role,
+            "conversation_id": e.conversation_id,
+            "conversation_type": e.conversation_type,
+            "trust_zone": e.trust_zone,
+            "sender_id": e.sender_id,
+            "sender_display_name": redact(e.sender_display_name),
+            "is_seed": False,
+            "occurred_at_ms": e.occurred_at_ms,
+            "message_id": e.message_id,
+            "text": redact(e.text),
+            "attachments": e.media_summary()["items"],
+            "time": e.occurred_at_ms,
+            "trace_id": e.trace_id,
+            **fields,
+        }
+        self.history.append(item)
+        return item
+
+    def seed_history(
+        self,
+        conversation_id,
+        messages,
+        *,
+        conversation_type="dm",
+        trust_zone=None,
+        ref_ms=None,
+        sender_display_name=None,
+    ):
+        ref_ms = now_ms() if ref_ms is None else ref_ms
+        seeded = []
+        rows = [m if isinstance(m, dict) else m.model_dump() for m in messages]
+        for row in sorted(rows, key=lambda r: -r.get("age_seconds", 180)):
+            role = {"self": "reply", "other": "inbound", "assistant": "assistant"}[row["role"]]
+            event = self.make(
+                text=row["text"],
+                conversation_id=conversation_id,
+                conversation_type=conversation_type,
+                trust_zone=trust_zone,
+                sender_display_name=row.get("sender_name")
+                or (sender_display_name if role == "inbound" else "我"),
+                occurred_at_ms=max(0, ref_ms - row.get("age_seconds", 180) * 1000),
+                action=role,
+            )
+            seeded.append(self._append(event, role, is_seed=True))
+        return seeded
+
+    def clear_history(self, conversation_id=None):
+        before = len(self.history)
+        self.history = deque(
+            (
+                r
+                for r in self.history
+                if conversation_id is not None and r["conversation_id"] != conversation_id
+            ),
+            maxlen=self.history.maxlen,
         )
+        self.signals = deque(
+            (s for s in self.signals if conversation_id is not None and s[0] != conversation_id),
+            maxlen=self.signals.maxlen,
+        )
+        return before - len(self.history)
+
+    def record_decision(self, trace_id, summary):
+        for row in reversed(self.history):
+            if row["trace_id"] == trace_id and row["role"] in ("assistant", "inbound"):
+                row["decision_summary"] = summary
+                if row["role"] == "inbound":
+                    break
+
+    def history_event(self, row):
+        return EventEnvelope(
+            connector_id="simulator",
+            platform="simulator",
+            workspace_id=self.workspace_id,
+            conversation_id=row["conversation_id"],
+            conversation_type=row["conversation_type"],
+            trust_zone=row["trust_zone"],
+            event_id=row["message_id"],
+            message_id=row["message_id"],
+            sender_id=row["sender_id"],
+            sender_display_name=row["sender_display_name"],
+            is_from_owner=row["role"] == "reply",
+            is_bot=row["role"] == "assistant",
+            occurred_at_ms=row["occurred_at_ms"],
+            blocks=([ContentBlock(text=row["text"])] if row["text"] else [])
+            + [ContentBlock(kind="image") for _ in row["attachments"]],
+        )
+
+    async def fetch_history(self, conv_id, limit=15, *, mark_as_read=False):
+        await super().fetch_history(conv_id, limit, mark_as_read=mark_as_read)
+        rows = [
+            row
+            for row in self.history
+            if row["conversation_id"] == conv_id
+            and row["role"] in ("inbound", "reply", "assistant")
+            and not row.get("recalled")
+        ]
+        return [self.history_event(row) for row in rows[-limit:]] if limit > 0 else []
+
+    async def inspect_takeover(self, events, *, detection_mode="owner_read"):
+        # Real-time signals are authoritative even when simulated history is unavailable.
+        history, _, _ = await self.fetch_context_history(events)
+        return await self._takeover_reason(events, history, detection_mode), history
+
+    def _owner_after_batch(self, events, message_id, occurred_at_ms):
+        batch_ids = {event.message_id for event in events}
+        first_seq = owner_seq = None
+        for row in self.history:
+            if row["conversation_id"] != events[0].conversation_id:
+                continue
+            if row["role"] == "inbound" and row["message_id"] in batch_ids and first_seq is None:
+                first_seq = row["seq"]
+            if row["role"] == "reply" and row["message_id"] == message_id:
+                if row["is_seed"]:
+                    return False
+                owner_seq = row["seq"]
+        if first_seq is not None and owner_seq is not None:
+            return owner_seq > first_seq
+        return message_id in batch_ids or occurred_at_ms > min(e.occurred_at_ms for e in events)
 
     async def send_reply(self, message):
         msg_id = f"sim-out-{message.idempotency_key[:12]}"
-        self._seq += 1
-        self.history.append(
-            {
-                "seq": self._seq,
-                "connector_id": "simulator",
-                "role": "assistant",
-                "agent_id": message.agent_id,
-                "agent_name": message.agent_name,
-                "model_used": message.model_used,
-                "reply_badge_enabled": message.reply_badge_enabled,
-                "message_id": msg_id,
-                "text": message.text,
-                "conversation_id": message.event.conversation_id,
-                "time": now_ms(),
-                "trace_id": message.event.trace_id,
-            }
+        sent = now_ms()
+        self._append(
+            message.event,
+            "assistant",
+            agent_id=message.agent_id,
+            agent_name=message.agent_name,
+            model_used=message.model_used,
+            reply_badge_enabled=message.reply_badge_enabled,
+            message_id=msg_id,
+            text=message.text,
+            time=sent,
+            occurred_at_ms=sent,
+            attachments=[],
+            sender_id="assistant",
+            sender_display_name="我(AI分身)",
         )
         return DeliveryReceipt(status="SENT", remote_message_id=msg_id)

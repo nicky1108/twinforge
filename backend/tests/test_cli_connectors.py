@@ -427,7 +427,7 @@ def test_explicit_profile_required(client, tmp_path):
     result = client.post(DING + "connect", json={"profile": "demo:two"}).json()
     assert result["status"]["connection_status"] == "connected"
     assert result["binding"]["route_block_reason"] == "UNBOUND_CONNECTOR"
-    assert Settings().load().dingtalk.dws_profile == "demo:two"
+    assert Settings().load().dingtalk.cli_profile == "demo:two"
     assert client.post(DING + "disconnect").status_code == 200
     assert not Settings().load().dingtalk.enabled
 
@@ -529,7 +529,7 @@ async def test_failed_profile_switch_keeps_saved_selection(runtime, tmp_path):
     with pytest.raises(HostingError) as caught:
         await m.connect("dingtalk", profile="demo:two")
     assert caught.value.code == "CLI_CONNECT_FAILED"
-    assert s.selected_profile == runtime.ws.dingtalk.dws_profile == "demo:one"
+    assert s.selected_profile == runtime.ws.dingtalk.cli_profile == "demo:one"
     assert s.account_name == "甲 · 示例"
     assert (runtime.folder / "workspace.yaml").read_bytes() == saved
 
@@ -851,4 +851,4 @@ async def test_profile_change_replaces_listener(runtime, tmp_path):
     await m.connect("dingtalk", profile="demo:two")
     assert s.pid != pid and s.selected_profile == "demo:two"
     assert (tmp_path / "term").read_text() == "SIGTERM"
-    assert Settings().load().dingtalk.dws_profile == "demo:two"
+    assert Settings().load().dingtalk.cli_profile == "demo:two"
