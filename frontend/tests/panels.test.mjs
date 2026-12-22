@@ -32,7 +32,11 @@ const { ImageComposer, MediaSummary, checkImages, imageInput } = await vite.ssrL
   "/src/ImageAttachments.tsx",
 );
 const { reasons } = await vite.ssrLoadModule("/src/Dashboard.tsx");
-const { SimulatorDecision, SimulatorScenarios } = await vite.ssrLoadModule("/src/Connectors.tsx");
+const { SimulatorPanel, SimulatorDecision, SimulatorScenarios } = await vite.ssrLoadModule("/src/Simulator.tsx");
+const { ConnectorCard, ConnectorsPanel, getConnectorStatus, channelTypeLabel } =
+  await vite.ssrLoadModule("/src/Connectors.tsx");
+const { ConnectorIcon } = await vite.ssrLoadModule("/src/ConnectorIcon.tsx");
+const { ConnectorConfigModal } = await vite.ssrLoadModule("/src/ConnectorConfigModal.tsx");
 
 const { default: ConnectorRuleCard } = await vite.ssrLoadModule("/src/ConnectorRuleCard.tsx");
 const { HabitsPanel, LedgerPanel } = await vite.ssrLoadModule("/src/Graph.tsx");
@@ -52,7 +56,7 @@ const { AgentPanel } = await vite.ssrLoadModule("/src/Agents.tsx");
 const { AgentIcon } = await vite.ssrLoadModule("/src/AgentIcon.tsx");
 const { DualModelModal } = await vite.ssrLoadModule("/src/DualModels.tsx");
 const { KnowledgeTabs } = await vite.ssrLoadModule("/src/Knowledge.tsx");
-const { parseHash, protocolLabel } = await vite.ssrLoadModule("/src/ui.tsx");
+const { parseHash, protocolLabel, targets } = await vite.ssrLoadModule("/src/ui.tsx");
 
 const ecConfig = {
   server_name: "ec-oauth",
@@ -436,6 +440,195 @@ test("暂停时长清空重填或输入小数时保持已保存值对应的单�
   assert.deepEqual(edit(0, "1.5"), [["", 60], [1.5, 60]]);
 });
 
+function channel(id, overrides = {}) {
+  const { connector } = ruleCardProps();
+  const ding = id === "dingtalk";
+  return {
+    ...connector,
+    id,
+    available: ding,
+    config: { enabled: true, mode: "cli", marker: "sample-mode" },
+    binding: { ...connector.binding, agent_name: "agy", agent_status: "running" },
+    takeover_runtime: {
+      effective_mode: ding ? "owner_read_polling_fallback" : "owner_reply_degraded",
+      note: connector.capabilities.takeover_detection_note,
+    },
+    cli: ["dingtalk", "feishu"].includes(id) ? {
+      platform: id,
+      binary: ding ? "dws" : "lark-cli",
+      version: "1.2.3",
+      installed: true,
+      install_status: "installed",
+      install_log_tail: [],
+      auth_status: ding ? "authenticated" : "needs_auth",
+      auth_command: ding ? "dws auth login" : "lark-cli auth login",
+      auth_identities: ding ? [] : ["bot"],
+      connection_status: ding ? "connected" : "disconnected",
+      profiles: ding ? [{ profile: "demo", status: "active" }] : [],
+      selected_profile: ding ? "demo" : null,
+      events_received: 9,
+      pid: 123,
+    } : null,
+    ...overrides,
+  };
+}
+
+test("五款 IM 图标的本地矢量几何不同，未知渠道安全回退", () => {
+  const paths = new Set();
+  for (const connectorId of ["dingtalk", "feishu", "wecom", "simulator", "generic"]) {
+    const html = render(ConnectorIcon, { connectorId });
+    assert.ok(html.includes(`data-connector-icon="${connectorId}"`));
+    assert.match(html, /aria-hidden="true".*<svg viewBox="0 0 40 40" focusable="false"/);
+    assert.doesNotMatch(html, /https?:|\/\/|<img|<image|(?:href|src)=|url\((?!#)/i);
+    const shape = [...html.matchAll(/<path [^>]*\bd="([^"]+)"/g)].map(([, d]) => d).join(" ");
+    assert.ok(shape && !paths.has(shape), connectorId);
+    paths.add(shape);
+  }
+  const fallback = render(ConnectorIcon, { connectorId: "generic" });
+  for (const connectorId of ["", "__proto__", "constructor", "unknown"])
+    assert.equal(render(ConnectorIcon, { connectorId }), fallback);
+  assert.ok(!targets.includes("wecom"));
+});
+
+test("IM 卡片只呈现真实渠道和三行摘要，排序、路由与暂停数独立于模拟器", () => {
+  const feishu = channel("feishu", {
+    binding: { agent_id: null, routable: false },
+    reply_policy: ruleCardProps({ reply_badge_enabled: false, pause_on_owner_takeover: false }).connector.reply_policy,
+  });
+  const html = render(ConnectorsPanel, {
+    ...ruleCardProps(), rev: 0,
+    connectors: [channel("simulator", { active_pauses_count: 12 }), feishu, channel("dingtalk")],
+  });
+  assert.match(html, /重新检测.*IM 渠道 \(2\).*1 个可路由.*2 个会话暂停中.*class="connector-grid"/);
+  assert.doesNotMatch(html, /本地模拟器|simulator|下载并安装 CLI|一键连接并监听消息|静默时长（秒）|保存规则|<select|<input|role="button"/);
+  const cards = [...html.matchAll(/<section class="card connector-card[^>]*>.*?<\/section>/g)].map(([card]) => card);
+  assert.equal(cards.length, 2);
+  for (const card of cards) {
+    assert.equal(card.match(/<button/g).length, 1);
+    assert.match(card, /connector-binding.*connector-rules-summary.*静默时长.*15 秒.*接管暂停.*AI 标签.*connector-footer.*配置<\/button>/);
+    assert.equal(card.match(/<dt>/g).length, 3);
+  }
+  assert.match(cards[0], /data-connector-icon="dingtalk".*钉钉.*官方 CLI · dws · v1.2.3.*已连接监听/);
+  assert.match(cards[0], /data-agent-icon="agy".*ACP.*可路由.*已接收 9 条事件.*5 分钟 · 已读辅助检测.*已开启 · \[AI分身代回\]/);
+  assert.match(cards[1], /data-connector-icon="feishu".*飞书.*官方 CLI · lark-cli.*需本机授权.*未绑定 Agent.*暂不自动代回/);
+  assert.match(cards[1], /仅取消当前批次 · 按本人回复（已读不可用）.*已关闭/);
+});
+
+test("渠道状态按安装、监听、认证和可用性确定，Webhook 与通用 IM 有独立说明", () => {
+  const connector = channel("dingtalk", { available: false });
+  for (const [overrides, label, color, attention = true, connected = false] of [
+    [{ install_status: "installing", installed: false }, "安装中", "purple", false],
+    [{ installed: false }, "未安装 CLI", ""],
+    [{ auth_status: "needs_auth" }, "需本机授权", "amber"],
+    [{ auth_status: "expired" }, "需本机授权", "amber"],
+    [{ auth_status: "authenticated" }, "已授权 · 未连接", "blue"],
+    [{ auth_status: "error" }, "检测异常", "red"],
+    [{ connection_status: "connected", auth_status: "expired" }, "已连接监听", "green", false, true],
+    [{ connection_status: "connecting" }, "连接中", "purple", false],
+    [{ connection_status: "reconnecting" }, "重连中", "orange"],
+    [{ connection_status: "error", auth_status: "expired" }, "连接异常", "red"],
+    [{ auth_status: "uninstalled" }, "未连接", ""],
+  ]) {
+    const cli = { ...connector.cli, connection_status: "disconnected", ...overrides };
+    const result = getConnectorStatus({ ...connector, cli });
+    assert.deepEqual([result.label, result.color, !!result.needsAttention, !!result.dot, !!result.connected],
+      [label, color, attention, connected, connected], label);
+  }
+  const webhook = { ...connector, cli: { ...connector.cli, installed: false, connection_status: "disconnected" }, available: true, config: { mode: "webhook" } };
+  assert.equal(channelTypeLabel(webhook), "Webhook / CLI · dws");
+  assert.equal(getConnectorStatus(webhook).label, "已就绪");
+  const generic = channel("wecom", { config: { enabled: true, mode: "WS" } });
+  assert.equal(channelTypeLabel(generic), "WS");
+  assert.equal(getConnectorStatus(generic).label, "待连接");
+  assert.equal(getConnectorStatus({ ...generic, available: true }).label, "已就绪");
+  assert.equal(getConnectorStatus({ ...generic, config: {} }).label, "未启用");
+  assert.equal(channelTypeLabel({ ...generic, config: {} }), "IM 渠道");
+  assert.match(render(ConnectorCard, { connector: generic }), /企业微信.*WS.*待连接/);
+});
+
+test("整卡与配置按钮各只打开一次，异常和未运行的绑定引导配置", () => {
+  const opened = [];
+  const connector = channel("dingtalk", {
+    binding: { agent_id: "mock", agent_status: "error", routable: false },
+  });
+  const props = { connector, onOpen: (id) => opened.push(id) };
+  const card = ConnectorCard(props);
+  const event = (interactive) => ({
+    target: { closest: () => interactive },
+    currentTarget: { querySelector: () => null },
+  });
+  card.props.onClick(event(false));
+  card.props.onClick(event(true));
+  assert.deepEqual(opened, ["dingtalk"]);
+  const footer = Children.toArray(card.props.children).at(-1);
+  Children.toArray(footer.props.children).find((child) => child.type === "button").props.onClick();
+  assert.deepEqual(opened, ["dingtalk", "dingtalk"]);
+  assert.match(render(ConnectorCard, props), /Agent 异常.*已监听但未路由.*class="primary"/);
+  connector.binding.agent_status = "linked_stopped";
+  connector.cli.last_error = "示例连接错误";
+  assert.match(render(ConnectorCard, props), /Agent 未启动.*已接收 9 条事件.*connector-card-error.*示例连接错误/);
+});
+
+test("IM 配置弹窗同时支持 CLI 与独立规则，高级配置唯一，同屏渐变互不覆盖", () => {
+  for (const [id, name] of [["dingtalk", "钉钉"], ["feishu", "飞书"]]) {
+    const connector = channel(id);
+    const props = { ...ruleCardProps(), connector, onClose() {} };
+    const dialog = render(ConnectorConfigModal, props);
+    assert.match(dialog, /<dialog [^>]*aria-modal="true"/);
+    assert.ok(dialog.includes(`aria-label="配置 · ${name}"`));
+    assert.ok(dialog.includes(`data-connector-icon="${id}"`));
+    assert.match(dialog, /modal-head.*官方 CLI 连接与认证.*重新检测/);
+    assert.match(dialog, id === "dingtalk"
+      ? /钉钉 Profile.*demo.*已接收 9 条事件.*PID 123.*断开连接/
+      : /待授权.*bot.*复制授权命令.*刷新登录态.*一键连接并监听消息/);
+    assert.ok(dialog.includes(`id="owner-${id}"`));
+    assert.match(dialog, /归属 Agent（1:1 绑定）.*解绑.*解除暂停.*独立回复规则.*静默时长.*暂停时长单位.*接管判断方式.*本人已读/);
+    assert.match(dialog, /AI 分身标签.*识别历史标签.*消息预览.*modal-sticky-actions.*保存规则.*恢复默认/s);
+    assert.equal(dialog.match(/高级配置/g).length, 1);
+    assert.equal(dialog.match(/sample-mode/g).length, 1);
+    assert.doesNotMatch(dialog, /查看通道配置|class="card (cli-card|connector-rule-card)"/);
+    const combined = renderToStaticMarkup(createElement("div", null,
+      createElement(ConnectorCard, { connector }),
+      createElement(ConnectorConfigModal, props),
+    ));
+    const paints = [...combined.matchAll(/<linearGradient id="([^"]+)"/g)].map(([, value]) => value);
+    assert.ok(paints.length >= 2);
+    assert.equal(new Set(paints).size, paints.length);
+    assert.deepEqual([...combined.matchAll(/url\(#([^)]+)\)/g)].map(([, value]) => value), paints);
+  }
+});
+
+test("模拟器配置弹窗独立绑定、保存和恢复规则，不展示 CLI", () => {
+  const html = render(ConnectorConfigModal, { ...ruleCardProps(), connector: channel("simulator") });
+  assert.match(html, /aria-label="规则配置 · 本地模拟器".*data-connector-icon="simulator"/);
+  assert.match(html, /id="rules-simulator".*id="owner-simulator".*解除暂停.*独立回复规则.*simulator-pause.*AI 分身标签.*保存规则.*恢复默认/s);
+  assert.doesNotMatch(html, /官方 CLI|cli-embedded|Webhook|安装日志|刷新登录态/);
+});
+
+test("独立模拟器首屏有规则摘要、对话和场景，按当前会话显示接管倒计时及追踪入口", () => {
+  const simulator = channel("simulator", { active_pauses_count: 0 });
+  const history = {
+    items: [{ seq: 7, time: 1, role: "inbound", text: "合成消息", trace_id: "demo",
+      decision_summary: { action: "no_reply", reason_code: "NO_REPLY_CONTEXT_CLOSED" } }],
+    total: 42, now_ms: 10000, pending: null, takeover_pause: null,
+  };
+  const panel = () => render(SimulatorPanel, { ...ruleCardProps(), simulator, history });
+  const html = panel();
+  assert.match(html, /消息模拟器.*规则配置.*sim-status-bar.*归属 · agy · ACP · 运行中.*静默 15 秒.*接管暂停 5 分钟.*标签 · \[AI分身代回\]/);
+  assert.match(html, /模拟会话.*单聊.*群聊 @.*清空会话.*加载更早消息.*合成消息.*查看追踪.*添加图片.*发送/);
+  assert.match(html, /铺垫本人前文.*加入本人前文.*简短确认.*含新提问.*静默窗口.*调整模拟器规则.*模拟本人回复.*模拟本人已读.*撤回/);
+  assert.doesNotMatch(html, /静默时长（秒）|保存规则|owner-simulator|高级配置|<dialog/);
+  history.takeover_pause = { trigger_mode: "owner_read", pause_until_ms: 21500 };
+  assert.match(panel(), /本人已读 · 暂停中（12s）.*takeover-pause-banner.*本人已读 · 接管暂停中.*剩余 12 秒.*解除暂停/);
+  history.takeover_pause = null;
+  simulator.binding.routable = false;
+  simulator.active_pauses_count = 2;
+  assert.match(panel(), /归属 · agy · 未启动.*href="#agents".*前往启动.*2 个会话暂停中/);
+  simulator.binding.agent_id = null;
+  simulator.reply_policy.reply_badge_enabled = false;
+  assert.match(panel(), /未绑定 Agent · 暂停代回.*立即绑定.*AI 标签已关闭/);
+});
+
 test("沟通风格、来源说明和空态指引", () => {
   const habits = ["expression", "pace", "decision", "focus"].map((key, i) => ({
     key,
@@ -762,7 +955,8 @@ test("总览有累计和实时口径，日志先于运行信息，有历史时�
     html,
     /累计接收.*当前等待.*累计代回.*累计取消.*1\/2 可路由.*实时事件.*托管 Agent.*未配置.*展开流程图/,
   );
-  assert.equal(html.match(/href="#connectors\?focus=simulator"/g).length, 1);
+  assert.equal(html.match(/href="#simulator"/g).length, 1);
+  assert.doesNotMatch(html, /#connectors\?focus=simulator/);
   assert.doesNotMatch(html, /class="flow"/);
   health.counts.events = 0;
   assert.match(render(Overview, props), /class="flow"/);
@@ -1003,16 +1197,21 @@ test("运行实例仅在横幅管理，Codex 可见路径、协议、来源和�
   assert.equal(protocolLabel("cli", "oneshot_exec"), "CLI · 单次");
 });
 
-test("哈希路由区分模拟器定位、知识源分区和默认页", () => {
+test("模拟器新旧哈希进入同一独立页，保留其他路由和参数", () => {
   const sim = parseHash("#connectors?focus=simulator");
-  assert.equal(sim.route, "connectors");
+  assert.equal(sim.route, "simulator");
   assert.equal(sim.params.get("focus"), "simulator");
+  assert.equal(parseHash("#simulator").route, "simulator");
+  assert.equal(parseHash("#connectors").route, "connectors");
+  assert.equal(parseHash("#connectors?focus=dingtalk").route, "connectors");
+  assert.equal(parseHash("#connectors?view=test&focus=simulator").params.get("view"), "test");
+  assert.equal(parseHash("#agents?focus=simulator").route, "agents");
   assert.equal(parseHash("#knowledge?section=ec").params.get("section"), "ec");
   for (const value of ["", "#", "#overview"])
     assert.equal(parseHash(value).route, "overview");
 });
 
-test("视觉审计的八组正文和标签配色均满足 WCAG 4.5 比 1", () => {
+test("正文、连接器摘要、状态标签和操作文字配色均满足 WCAG 4.5 比 1", () => {
   const css = readFileSync(
     new URL("../src/style.css", import.meta.url),
     "utf-8",
@@ -1032,9 +1231,15 @@ test("视觉审计的八组正文和标签配色均满足 WCAG 4.5 比 1", () =>
   for (const [fg, bg] of [
     ["gray", "bg-canvas"],
     ["gray", "bg-table-head"],
+    ["gray", "bg-subtle"],
+    ["text-secondary", "bg-surface"],
+    ["ink", "bg-subtle"],
     ["text-nav-group", "bg-surface"],
     ["primary", "bg-surface"],
-    ...["green", "purple", "orange", "red"].map((name) => [
+    ["primary", "bg-hover"],
+    ["primary", "tint"],
+    ["primary", "status-orange-bg"],
+    ...["green", "purple", "orange", "red", "blue", "teal", "neutral"].map((name) => [
       "status-" + name + "-fg",
       "status-" + name + "-bg",
     ]),

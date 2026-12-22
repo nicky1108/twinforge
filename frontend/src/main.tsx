@@ -9,6 +9,7 @@ import {
   ChevronRight,
   ChevronsUpDown,
   Database,
+  FlaskConical,
   LayoutDashboard,
   Menu,
   MessagesSquare,
@@ -34,6 +35,7 @@ import {
 } from "./ui";
 import Dashboard from "./Dashboard";
 import Connectors from "./Connectors";
+import Simulator from "./Simulator";
 import Agents from "./Agents";
 import Graph from "./Graph";
 import Knowledge from "./Knowledge";
@@ -41,12 +43,55 @@ import Registry from "./Registry";
 import "./style.css";
 
 const navigation = [
-  ["overview", "运行总览", LayoutDashboard, Dashboard],
-  ["connectors", "IM 连接器", MessagesSquare, Connectors],
-  ["agents", "Agent 底座", BotMessageSquare, Agents],
-  ["context", "个人图谱", Network, Graph],
-  ["knowledge", "知识源", Database, Knowledge],
-  ["registry", "MCP 与技能", Blocks, Registry],
+  {
+    id: "overview",
+    name: "运行总览",
+    Icon: LayoutDashboard,
+    Page: Dashboard,
+    group: "工作台",
+  },
+  {
+    id: "connectors",
+    name: "IM 连接器",
+    Icon: MessagesSquare,
+    Page: Connectors,
+    group: "工作台",
+  },
+  {
+    id: "simulator",
+    name: "消息模拟器",
+    Icon: FlaskConical,
+    Page: Simulator,
+    group: "工作台",
+  },
+  {
+    id: "agents",
+    name: "Agent 底座",
+    Icon: BotMessageSquare,
+    Page: Agents,
+    group: "工作台",
+  },
+  {
+    id: "context",
+    name: "个人图谱",
+    Icon: Network,
+    Page: Graph,
+    group: "上下文与扩展",
+  },
+  {
+    id: "knowledge",
+    name: "知识源",
+    Icon: Database,
+    Page: Knowledge,
+    group: "上下文与扩展",
+  },
+  {
+    id: "registry",
+    name: "MCP 与技能",
+    Icon: Blocks,
+    Page: Registry,
+    group: "上下文与扩展",
+  },
 ] as const;
 function useEvents() {
   const [connected, set] = useState(false);
@@ -210,13 +255,28 @@ function App() {
       navigating.current = true;
       change(next);
       toggle(false);
-      if (!next.params.get("focus")) window.scrollTo(0, 0);
+      if (next.route === "simulator" || !next.params.get("focus"))
+        window.scrollTo(0, 0);
     }
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
-  const [key, label, , Page] =
-    navigation.find((n) => n[0] === route) || navigation[0];
+  useLayoutEffect(() => {
+    if (route === "simulator" && location.hash.startsWith("#connectors?")) {
+      const query = new URLSearchParams(params);
+      query.delete("focus");
+      history.replaceState(
+        history.state,
+        "",
+        "#simulator" + (query.size ? "?" + query : ""),
+      );
+    }
+  }, [route, params]);
+  const {
+    id: key,
+    name: label,
+    Page,
+  } = navigation.find((n) => n.id === route) || navigation[0];
   return (
     <div
       className={
@@ -248,13 +308,14 @@ function App() {
         </div>
         <Workspaces />
         <nav>
-          {navigation.map(([id, name, Icon], i) => (
+          {navigation.map(({ id, name, Icon, group }, i) => (
             <div key={id}>
-              {(i === 0 || i === 3) && (
-                <small>{i === 0 ? "工作台" : "上下文与扩展"}</small>
+              {(i === 0 || group !== navigation[i - 1].group) && (
+                <small>{group}</small>
               )}
               <a
                 href={"#" + id}
+                aria-current={id === key ? "page" : undefined}
                 className={id === key ? "active" : ""}
                 onClick={() => {
                   navigating.current = true;

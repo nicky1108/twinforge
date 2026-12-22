@@ -42,14 +42,46 @@ function RetryTime({ at }: { at: number }) {
   return <span>{Math.max(0, Math.ceil((at - now) / 1000))} 秒后重试</span>;
 }
 
+export function AdvancedConfig({
+  config,
+  platform,
+  className,
+}: {
+  config: Connector["config"];
+  platform?: CLIConnectorStatus["platform"];
+  className: string;
+}) {
+  return (
+    <details className={className}>
+      <summary>
+        高级配置
+        {platform &&
+          " · " + (platform === "dingtalk" ? "Webhook" : "Webhook / WS")}
+        <ChevronDown size={15} />
+      </summary>
+      {platform && (
+        <p>
+          在工作区 workspace.yaml 中配置并重启服务。连接 CLI
+          会切换当前接入模式。
+        </p>
+      )}
+      <pre>{JSON.stringify(config, null, 2)}</pre>
+    </details>
+  );
+}
+
 export default function CLIConnectorCard({
   connector,
   status: s,
   refresh,
+  embedded = false,
+  hideAdvanced = false,
 }: {
   connector: Connector;
   status: CLIConnectorStatus;
   refresh: () => void;
+  embedded?: boolean;
+  hideAdvanced?: boolean;
 }) {
   const [busy, setBusy] = useState("");
   const [choice, choose] = useState("");
@@ -109,16 +141,28 @@ export default function CLIConnectorCard({
     }
   }
   return (
-    <section className="card cli-card" aria-label={platform + " CLI"}>
-      <header>
-        <div className={"tile " + (ding ? "blue" : "green")}>
-          <Icon size={21} />
-        </div>
+    <section
+      className={embedded ? "config-section cli-embedded" : "card cli-card"}
+      aria-label={platform + " CLI"}
+    >
+      <header className={embedded ? "config-section-head" : undefined}>
+        {!embedded && (
+          <div className={"tile " + (ding ? "blue" : "green")}>
+            <Icon size={21} />
+          </div>
+        )}
         <div className="cli-title">
-          <h2>
-            {platform}
-            <Tag color="blue">CLI 推荐</Tag>
-          </h2>
+          {embedded ? (
+            <h3>
+              <Terminal />
+              官方 CLI 连接与认证
+            </h3>
+          ) : (
+            <h2>
+              {platform}
+              <Tag color="blue">CLI 推荐</Tag>
+            </h2>
+          )}
           <small>
             {s.binary}
             {s.version && " · v" + s.version}
@@ -320,9 +364,19 @@ export default function CLIConnectorCard({
                 ) : (
                   <button
                     className="link"
-                    onClick={() =>
-                      document.getElementById("owner-" + s.platform)?.focus()
-                    }
+                    onClick={() => {
+                      const owner = document.getElementById(
+                        "owner-" + s.platform,
+                      );
+                      owner?.scrollIntoView({
+                        behavior: matchMedia("(prefers-reduced-motion: reduce)")
+                          .matches
+                          ? "auto"
+                          : "smooth",
+                        block: "center",
+                      });
+                      owner?.focus({ preventScroll: true });
+                    }}
                   >
                     立即绑定
                   </button>
@@ -337,17 +391,13 @@ export default function CLIConnectorCard({
           </div>
         )}
       </div>
-      <details className="cli-advanced">
-        <summary>
-          高级配置 · {ding ? "Webhook" : "Webhook / WS"}
-          <ChevronDown size={15} />
-        </summary>
-        <p>
-          在工作区 workspace.yaml 中配置并重启服务。连接 CLI
-          会切换当前接入模式。
-        </p>
-        <pre>{JSON.stringify(connector.config, null, 2)}</pre>
-      </details>
+      {!hideAdvanced && (
+        <AdvancedConfig
+          className="cli-advanced"
+          config={connector.config}
+          platform={s.platform}
+        />
+      )}
     </section>
   );
 }

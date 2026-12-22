@@ -1483,7 +1483,8 @@ summary .tag {
     box-shadow: 0 0 0 6px #15ac7b09;
   }
 }
-.agent-grid {
+.agent-grid,
+.connector-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 18px;
@@ -1508,7 +1509,8 @@ summary .tag {
   min-width: 0;
   overflow-wrap: anywhere;
 }
-.agent-icon {
+.agent-icon,
+.connector-icon {
   display: inline-flex;
   flex: none;
   width: 40px;
@@ -1519,11 +1521,13 @@ summary .tag {
     0 1px 2px #1925530d,
     0 3px 7px #19255306;
 }
-.agent-icon svg {
+.agent-icon svg,
+.connector-icon svg {
   width: 100%;
   height: 100%;
 }
-.modal-head .agent-icon {
+.modal-head .agent-icon,
+.modal-head .connector-icon {
   width: 28px;
   height: 28px;
   border-radius: 8px;
@@ -1629,12 +1633,6 @@ label.quick-owner {
   overflow-wrap: anywhere;
   margin-top: 8px;
 }
-.sim-route {
-  padding: 14px 22px;
-}
-.sim-route .tag {
-  white-space: normal;
-}
 .link-agent select {
   appearance: auto;
 }
@@ -1643,21 +1641,20 @@ label.quick-owner {
   line-height: 1.4;
 }
 @media (max-width: 1200px) {
-  .agent-grid {
+  .agent-grid,
+  .connector-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 @media (max-width: 760px) {
-  .agent-grid {
+  .agent-grid,
+  .connector-grid {
     grid-template-columns: 1fr;
     gap: 14px;
   }
   .agent-card,
   .host-banner {
     padding: 16px;
-  }
-  .sim-route {
-    padding-inline: 16px;
   }
   .host-banner {
     gap: 16px;
@@ -1778,15 +1775,6 @@ label.quick-owner {
   }
 }
 /* Local IM transports */
-.cli-section {
-  display: grid;
-  gap: 12px;
-  min-width: 0;
-  grid-template-columns: minmax(0, 1fr);
-}
-.cli-grid {
-  align-items: stretch;
-}
 .cli-card {
   display: flex;
   flex-direction: column;
@@ -1817,6 +1805,7 @@ label.quick-owner {
   margin-top: auto;
 }
 .cli-card details,
+.cli-embedded .cli-log,
 .vault-panel details {
   margin: 0;
   border: 0;
@@ -1824,16 +1813,21 @@ label.quick-owner {
   color: var(--text-secondary);
 }
 .cli-card summary,
+.cli-embedded summary,
 .vault-panel summary {
   min-height: 36px;
   color: var(--gray);
 }
 .cli-card summary svg:last-child,
+.cli-embedded summary svg:last-child,
+.connector-config-raw summary svg:last-child,
 .vault-panel summary > svg {
   margin-left: auto;
   transition: transform 0.2s;
 }
 .cli-card details[open] summary svg:last-child,
+.cli-embedded details[open] summary svg:last-child,
+.connector-config-raw[open] summary svg:last-child,
 .vault-panel details[open] summary > svg {
   transform: rotate(180deg);
 }
@@ -1844,7 +1838,8 @@ label.quick-owner {
 .cli-card .cli-advanced summary {
   min-height: 44px;
 }
-.cli-card pre {
+.cli-card pre,
+.cli-embedded pre {
   max-height: 180px;
   overflow: auto;
   white-space: pre-wrap;
@@ -1919,11 +1914,6 @@ label.quick-owner {
   }
   .cli-body {
     padding-inline: 14px;
-  }
-}
-@media (max-width: 760px) {
-  .cli-grid {
-    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -2747,23 +2737,9 @@ article:has(.overview-main) {
   }
 }
 
-#simulator-panel {
-  scroll-margin-top: 72px;
-}
 .history {
   overflow-anchor: none;
   overscroll-behavior: contain;
-}
-.focus-ring-pulse {
-  animation: panel-pulse 1.2s ease-out;
-}
-@keyframes panel-pulse {
-  from {
-    box-shadow: 0 0 0 4px var(--primary);
-  }
-  to {
-    box-shadow: var(--shadow-card);
-  }
 }
 .host-danger {
   padding-left: 18px;
@@ -2918,6 +2894,7 @@ article:has(.overview-main) {
     background-clip: padding-box;
   }
   .cli-card summary,
+  .cli-embedded summary,
   .vault-panel summary {
     min-height: 40px;
   }
@@ -2950,16 +2927,16 @@ article:has(.overview-main) {
     padding: 4px 7px;
     gap: 4px;
   }
-  .heading:has(a[href="#connectors?focus=simulator"]) {
+  .heading:has(a[href="#simulator"], + .sim-status-bar, + .connector-section-head) {
     display: grid;
     grid-template-columns: 1fr auto;
     align-items: center;
     gap: 6px;
   }
-  .heading:has(a[href="#connectors?focus=simulator"]) > div:first-child {
+  .heading:has(a[href="#simulator"], + .sim-status-bar, + .connector-section-head) > div:first-child {
     display: contents;
   }
-  .heading:has(a[href="#connectors?focus=simulator"]) p {
+  .heading:has(a[href="#simulator"], + .sim-status-bar, + .connector-section-head) p {
     grid-row: 2;
     grid-column: 1/-1;
     margin: 0;
@@ -3063,7 +3040,8 @@ article:has(.overview-main) {
   .modal-head {
     padding-inline: 14px;
   }
-  .modal-head:has(.agent-icon) {
+  .modal-head:has(.agent-icon),
+  .modal-head:has(.connector-icon) {
     gap: 6px;
   }
   .modal-head h2 {
@@ -3088,7 +3066,7 @@ article:has(.overview-main) {
 }
 
 /* Multi-agent hosting and connector reply policies */
-.running-agents, .connector-rules {
+.running-agents {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 14px;
@@ -3097,7 +3075,7 @@ article:has(.overview-main) {
   flex-wrap: wrap;
   justify-content: space-between;
 }
-.running-agent-grid, .connector-rule-grid {
+.running-agent-grid {
   display: grid;
   gap: 16px;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
@@ -3131,12 +3109,6 @@ article:has(.overview-main) {
 }
 .running-agent-grid .host-banner:only-child .host-running {
   flex: 1 1 260px;
-}
-.connector-rules > p {
-  margin-top: -8px;
-}
-.connector-rule-grid {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
 }
 .connector-rule-card {
   display: flex;
@@ -3175,7 +3147,7 @@ article:has(.overview-main) {
 .rule-owner .link {
   padding-inline: 3px;
 }
-.rule-owner .agent-icon, .sim-route .agent-icon, .ops-instance .agent-icon {
+.rule-owner .agent-icon, .ops-instance .agent-icon {
   width: 28px;
   height: 28px;
   flex-basis: 28px;
@@ -3246,7 +3218,7 @@ article:has(.overview-main) {
   border-top: 1px solid var(--line);
   border-bottom: none;
 }
-fieldset.rule-section:not(.rule-badge) {
+.connector-rule-card fieldset.rule-section:not(.rule-badge) {
   border-bottom: none;
 }
 .rule-badge label .row {
@@ -3393,18 +3365,17 @@ fieldset.rule-section:not(.rule-badge) {
   color: var(--text-secondary);
 }
 .sim-controls {
-  padding: 14px 18px 0;
+  padding: 14px 18px;
   font-size: var(--text-sm);
 }
 .sim-controls select {
+  appearance: auto;
+  padding-inline: 8px;
   width: auto;
   max-width: 100%;
 }
 .sim-controls button {
   margin-left: auto;
-}
-.sim-seed .form {
-  gap: 12px;
 }
 .sim-seed textarea {
   min-height: 72px;
@@ -3415,7 +3386,9 @@ fieldset.rule-section:not(.rule-badge) {
   display: grid;
   gap: 4px;
   white-space: normal;
-  padding: 10px;
+  padding: 10px 6px;
+  font-size: var(--text-xs);
+  background: var(--bg-table-head);
 }
 .sim-decision {
   margin-top: 8px;
@@ -3437,4 +3410,330 @@ fieldset.rule-section:not(.rule-badge) {
   text-decoration: underline;
   text-underline-offset: 3px;
   font-size: inherit;
+}
+
+/* IM channels share the Agent grid, icon sizing and breakpoints. */
+.connector-section-head,
+.connector-header,
+.connector-binding,
+.connector-footer,
+.config-section-head,
+.sim-status-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.connector-section-head {
+  margin-bottom: -5px;
+}
+.connector-section-head h2 {
+  margin-right: auto;
+}
+.connector-grid {
+  align-items: stretch;
+}
+.connector-card {
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 19px 20px 16px;
+  cursor: pointer;
+  transition: border-color 0.15s, box-shadow 0.15s, transform 0.15s;
+}
+.connector-card.connected {
+  border-color: var(--line-green);
+}
+.connector-card:hover {
+  border-color: var(--line-hover);
+  box-shadow: 0 6px 18px #1925530d;
+}
+@media (prefers-reduced-motion: no-preference) and (hover: hover) {
+  .connector-card:hover {
+    transform: translateY(-1px);
+  }
+}
+.connector-card:has(:focus-visible) {
+  border-color: var(--primary);
+}
+.connector-title {
+  flex: 1 1 110px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.connector-title small {
+  margin-top: 2px;
+  line-height: 1.5;
+}
+@container (max-width: 310px) {
+  .connector-header {
+    display: grid;
+    grid-template-columns: 40px minmax(0, 1fr) auto;
+    row-gap: 0;
+  }
+  .connector-header .connector-icon {
+    grid-row: span 2;
+  }
+  .connector-title {
+    display: contents;
+  }
+  .connector-title small {
+    grid-area: 2 / 2 / 3 / -1;
+  }
+}
+.connector-binding {
+  gap: 7px;
+  padding: 9px 11px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  font-size: var(--text-sm);
+}
+.connector-binding .agent-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+}
+.connector-binding b {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  margin-right: auto;
+}
+.connector-activity {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-block: -4px;
+  white-space: nowrap;
+}
+.connector-activity small[title],
+.connector-card-error,
+.connector-rules-summary dd:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.connector-card-error {
+  color: var(--status-red-fg);
+}
+.connector-warning {
+  color: var(--status-orange-fg);
+}
+.connector-rules-summary {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 7px 14px;
+  margin: 0;
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+.connector-rules-summary dt {
+  color: var(--gray);
+}
+.connector-rules-summary dd {
+  margin: 0;
+  color: var(--text-secondary);
+  font-weight: 500;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+@container (max-width: 260px) {
+  .connector-rules-summary {
+    column-gap: 6px;
+  }
+}
+.connector-footer {
+  border-top: 1px solid var(--muted);
+  padding-top: 13px;
+  margin-top: auto;
+  flex-wrap: nowrap;
+  gap: 8px;
+}
+.connector-footer button {
+  flex: none;
+  margin-left: auto;
+}
+
+/* One scroll container keeps the dialog title and rule actions in reach. */
+.modal:has(.connector-config-modal) {
+  width: min(680px, calc(100vw - 32px));
+}
+.connector-config-modal {
+  --modal-inset: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 18px var(--modal-inset) 0;
+  font-size: var(--text-sm);
+}
+.connector-rule-editor {
+  display: contents;
+}
+.config-section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  margin: 0;
+}
+.config-section-head {
+  min-height: 0;
+  padding: 0;
+  border: none;
+  gap: 8px;
+}
+.config-section h3 {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0 auto 0 0;
+  font-size: var(--text-base);
+}
+.config-section h3 svg {
+  width: 16px;
+  height: 16px;
+  color: var(--primary);
+}
+.cli-embedded .cli-title {
+  flex-basis: 160px;
+}
+.cli-embedded .cli-title small,
+.cli-embedded .cli-path code,
+.cli-embedded .tag {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.cli-embedded .cli-body {
+  padding: 0;
+}
+.cli-embedded .cli-account .select {
+  flex-basis: 185px;
+}
+.connector-config-modal .modal-sticky-actions {
+  align-items: center;
+  flex-wrap: wrap;
+  margin-inline: calc(-1 * var(--modal-inset));
+  padding: 12px var(--modal-inset) calc(12px + env(safe-area-inset-bottom));
+  gap: 10px;
+}
+.connector-config-modal .modal-sticky-actions > small {
+  margin-right: auto;
+}
+.connector-config-modal .modal-sticky-actions [role="alert"] {
+  color: var(--status-red-fg);
+  max-height: 15dvh;
+  overflow: auto;
+}
+.connector-config-raw {
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: 0 14px;
+}
+.connector-config-raw summary {
+  min-height: 44px;
+  color: var(--gray);
+}
+.connector-config-raw pre {
+  max-height: 200px;
+  overflow: auto;
+  margin: 4px 0 14px;
+}
+
+/* Conversation simulator */
+.sim-status-bar {
+  gap: 8px 12px;
+  padding: 12px 18px;
+  font-variant-numeric: tabular-nums;
+}
+.sim-status-bar .row {
+  gap: 7px;
+}
+.sim-status-bar .agent-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+}
+.sim-status-bar .tag {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.sim-page .history {
+  height: clamp(300px, 48vh, 560px);
+}
+.sim-page .chatrow > div:last-child {
+  min-width: 0;
+}
+.sim-page .image-preview button {
+  top: 0;
+  right: 0;
+}
+.sim-page .form > .link {
+  align-self: flex-start;
+  padding-inline: 0;
+}
+.sim-page .form > .row {
+  gap: 6px;
+}
+.sim-page .form > .row button {
+  padding-inline: 7px;
+  gap: 5px;
+}
+.sim-page .form {
+  gap: 12px;
+  padding: 18px;
+}
+.sim-page .sim-scenarios {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+:is(.connector-config-modal, .sim-page) button:disabled:not(.toggle, .icon, .link) {
+  opacity: 1;
+  color: var(--gray);
+  background: var(--bg-subtle);
+  border-color: var(--line);
+  box-shadow: none;
+}
+@media (max-width: 960px) {
+  .connector-config-modal :is(input:not([type="radio"]), select),
+  .sim-page :is(input, select) {
+    min-height: 40px;
+  }
+}
+@media (max-width: 760px) {
+  .connector-card,
+  .sim-page .form {
+    padding: 16px;
+  }
+  .sim-status-bar,
+  .sim-controls {
+    padding: 12px 14px;
+    gap: 8px;
+  }
+  .sim-page .history {
+    height: clamp(220px, 38vh, 320px);
+  }
+}
+@media (max-width: 520px) {
+  .modal:has(.connector-config-modal) {
+    width: calc(100vw - 20px);
+  }
+  .connector-config-modal {
+    --modal-inset: 12px;
+    padding-top: 12px;
+    gap: 12px;
+  }
+  .config-section {
+    padding: 14px;
+  }
+  .cli-embedded .config-section-head {
+    gap: 6px;
+  }
+  .sim-controls button {
+    padding-inline: 10px;
+  }
 }

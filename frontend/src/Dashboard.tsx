@@ -975,7 +975,7 @@ export function Overview({
         title="运行总览"
         subtitle="实时查看消息流转、代回决策与服务状态。"
       >
-        <a className="button primary" href="#connectors?focus=simulator">
+        <a className="button primary" href="#simulator">
           <Play fill="currentColor" size={15} />
           打开模拟器
         </a>

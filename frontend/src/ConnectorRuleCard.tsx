@@ -1,9 +1,9 @@
-import { useState } from "react";
-import { ChevronDown, CircleAlert, Timer, Tags } from "lucide-react";
+import { useState, type ReactNode } from "react";
+import { Bot, ChevronDown, CircleAlert, Timer, Tags } from "lucide-react";
 import { AgentIcon } from "./AgentIcon";
 import {
   api,
-  names,
+  displayName,
   notify,
   ProtocolTag,
   statusLabels,
@@ -16,21 +16,28 @@ import {
 
 type Rules = Omit<ConnectorReplyPolicy, "default_badge_text" | "preview">;
 
+export function formatPauseDuration(seconds: number) {
+  return seconds % 60 === 0 ? seconds / 60 + " 分钟" : seconds + " 秒";
+}
+
+export function effectiveTakeoverLabel(c: Connector) {
+  switch (c.takeover_runtime.effective_mode) {
+    case "owner_read_polling_fallback":
+      return "已读辅助检测";
+    case "owner_reply_degraded":
+      return "按本人回复（已读不可用）";
+    case "owner_read":
+      return "本人已读";
+    case "owner_reply":
+      return "本人回复";
+  }
+}
+
 export function ruleSummary(c: Connector) {
   const p = c.reply_policy;
-  const read = p.takeover_detection_mode === "owner_read";
-  const effective = c.takeover_runtime.effective_mode;
-  const mode =
-    effective === "owner_read_polling_fallback"
-      ? "已读辅助检测"
-      : effective === "owner_reply_degraded"
-        ? "已读不可用 · 按本人回复"
-        : read
-          ? "本人已读"
-          : "本人回复";
   return [
     p.silence_seconds + " 秒静默",
-    mode,
+    effectiveTakeoverLabel(c),
     p.reply_badge_enabled ? p.reply_badge_text : "隐藏标签",
   ].join(" · ");
 }
@@ -57,16 +64,27 @@ export async function resume(
   }
 }
 
+export type ConnectorEditorProps = {
+  connector: Connector;
+  agents: AgentList["items"];
+  editor: ReturnType<typeof useBindingEditor>;
+  refresh: () => void;
+};
+
 export default function ConnectorRuleCard({
   connector: c,
   agents,
   editor,
   refresh,
-}: {
-  connector: Connector;
-  agents: AgentList["items"];
-  editor: ReturnType<typeof useBindingEditor>;
-  refresh: () => void;
+  embedded = false,
+  hideRawConfig = false,
+  onSavingChange,
+  children,
+}: ConnectorEditorProps & {
+  embedded?: boolean;
+  hideRawConfig?: boolean;
+  onSavingChange?: (saving: boolean) => void;
+  children?: ReactNode;
 }) {
   const { default_badge_text, preview, ...saved } = c.reply_policy;
   const [changes, edit] = useState<Partial<Rules>>({});
@@ -92,11 +110,12 @@ export default function ConnectorRuleCard({
     p.takeover_detection_mode === "owner_read" &&
     !c.capabilities.supports_read_receipt_event;
   const b = c.binding;
-  const name = names[c.id];
+  const name = displayName(c.id);
   const example = "收到，我看完同步你。";
 
   async function save() {
     setSaving(true);
+    onSavingChange?.(true);
     fail("");
     try {
       await api("connectors/" + c.id + "/reply-policy", "PATCH", changes);
@@ -108,6 +127,7 @@ export default function ConnectorRuleCard({
       fail(e instanceof Error ? e.message : "保存失败");
     } finally {
       setSaving(false);
+      onSavingChange?.(false);
     }
   }
 
@@ -125,19 +145,67 @@ export default function ConnectorRuleCard({
     fail("");
   }
 
+  const sectionClass = embedded
+    ? "rule-section config-section"
+    : "rule-section";
+  const RuleHeading = embedded ? "h3" : "h2";
+  const actions = (
+    <div className={embedded ? "modal-sticky-actions" : "row wrap"}>
+      {error ? (
+        <small role="alert">{error}</small>
+      ) : (
+        embedded && (
+          <small role="status">
+            {saving
+              ? "正在保存…"
+              : invalidBadge || !validTime
+                ? "请检查规则设置"
+                : changed
+                  ? "有未保存的更改"
+                  : "规则已生效"}
+          </small>
+        )
+      )}
+      <button
+        type="button"
+        className="primary"
+        disabled={saving || !changed || invalidBadge || !validTime}
+        onClick={save}
+      >
+        {saving ? "正在保存…" : "保存规则"}
+      </button>
+      <button type="button" disabled={saving} onClick={reset}>
+        恢复默认
+      </button>
+    </div>
+  );
+
   return (
     <section
-      className="card connector-rule-card"
+      className={
+        embedded ? "connector-rule-editor" : "card connector-rule-card"
+      }
       aria-label={name + "回复规则"}
       id={"rules-" + c.id}
     >
-      <header>
-        <h2>{name}</h2>
-        <Tag color={c.available ? "green" : ""}>
-          {c.available ? "已就绪" : c.config.enabled ? "待连接" : "未启用"}
-        </Tag>
-      </header>
-      <div className="rule-section">
+      {!embedded && (
+        <header>
+          <h2>{name}</h2>
+          <Tag color={c.available ? "green" : ""}>
+            {c.available ? "已就绪" : c.config.enabled ? "待连接" : "未启用"}
+          </Tag>
+        </header>
+      )}
+      <div className={sectionClass}>
+        {embedded && (
+          <div className="config-section-head">
+            <h3>
+              <Bot />
+              归属 Agent（1:1 绑定）
+            </h3>
+            <small>切换后立即生效</small>
+          </div>
+        )}
         <div className="row wrap rule-owner">
           {b.agent_id ? <AgentIcon agentId={b.agent_id} /> : null}
           <select
@@ -165,12 +233,20 @@ export default function ConnectorRuleCard({
             <button
               className="link"
               disabled={editor.busy}
-              onClick={() => editor.save(c.id, "", false, b.agent_id!)}
+              onClick={() => editor.save(c.id, "", false)}
             >
               解绑
             </button>
           )}
         </div>
+        {embedded && !agents.some((agent) => agent.linked) && (
+          <small>
+            暂无可绑定的 Agent，请先
+            <a href="#agents" className="link">
+              前往链接底座
+            </a>
+          </small>
+        )}
         <div className="row wrap">
           {b.agent_protocol && <ProtocolTag protocol={b.agent_protocol} />}
           <Tag color={b.routable ? "green" : "orange"}>
@@ -190,11 +266,11 @@ export default function ConnectorRuleCard({
           )}
         </div>
       </div>
-      <fieldset className="rule-section" disabled={saving}>
-        <h2>
+      <fieldset className={sectionClass} disabled={saving}>
+        <RuleHeading>
           <Timer />
-          回复规则
-        </h2>
+          {embedded ? "独立回复规则" : "回复规则"}
+        </RuleHeading>
         <label className="row rule-value">
           静默时长（秒）
           <input
@@ -317,12 +393,12 @@ export default function ConnectorRuleCard({
           </small>
         )}
       </fieldset>
-      <fieldset className="rule-section rule-badge" disabled={saving}>
+      <fieldset className={sectionClass + " rule-badge"} disabled={saving}>
         <div className="rule-line">
-          <h2>
+          <RuleHeading>
             <Tags />
             AI 分身标签
-          </h2>
+          </RuleHeading>
           <small>{p.reply_badge_enabled ? "已显示" : "已隐藏"}</small>
           <button
             className="toggle"
@@ -350,31 +426,28 @@ export default function ConnectorRuleCard({
           />
         </label>
         {invalidBadge && <small role="alert">开启时文案不能为空</small>}
+        <small>
+          修改标签文案后，系统会自动保留并识别历史标签，避免将历史代回误判为本人接管。
+        </small>
         <div className="badge-preview" aria-live="polite">
           <small>消息预览{!p.reply_badge_enabled && "（不拼接标签）"}</small>
           <div>
             {p.reply_badge_enabled && badge ? badge + " " + example : example}
           </div>
         </div>
-        {error && <small role="alert">{error}</small>}
-        <div className="row wrap">
-          <button
-            className="primary"
-            disabled={!changed || !!invalidBadge || !validTime}
-            onClick={save}
-          >
-            {saving ? "正在保存…" : "保存规则"}
-          </button>
-          <button onClick={reset}>恢复默认</button>
-        </div>
-        <details>
-          <summary>
-            查看通道配置
-            <ChevronDown size={15} />
-          </summary>
-          <pre>{JSON.stringify(c.config, null, 2)}</pre>
-        </details>
+        {!embedded && actions}
+        {!hideRawConfig && (
+          <details>
+            <summary>
+              查看通道配置
+              <ChevronDown size={15} />
+            </summary>
+            <pre>{JSON.stringify(c.config, null, 2)}</pre>
+          </details>
+        )}
       </fieldset>
+      {children}
+      {embedded && actions}
     </section>
   );
 }

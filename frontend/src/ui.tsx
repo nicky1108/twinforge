@@ -67,8 +67,13 @@ export function useData<T>(path: string, rev = 0) {
   ] as const;
 }
 export function parseHash(hash = location.hash) {
-  const [route, query] = hash.replace(/^#/, "").split("?", 2);
-  return { route: route || "overview", params: new URLSearchParams(query) };
+  const [raw, query] = hash.replace(/^#/, "").split("?", 2);
+  const params = new URLSearchParams(query);
+  const route =
+    raw === "connectors" && params.get("focus") === "simulator"
+      ? "simulator"
+      : raw || "overview";
+  return { route, params };
 }
 export type RevProps = { rev: number; params?: URLSearchParams };
 export type GraphMode = "local" | "qwenwork_ec";
@@ -256,6 +261,7 @@ export const names: Record<string, string> = {
   simulator: "本地模拟器",
   dingtalk: "钉钉",
   feishu: "飞书",
+  wecom: "企业微信",
   mock: "Mock",
   "qwenwork-ma": "千问办公 MA",
   agy: "agy",
@@ -267,12 +273,21 @@ export const names: Record<string, string> = {
   codebuddy: "CodeBuddy",
   qoder: "Qoder",
 };
+export const displayName = (id: string) =>
+  Object.hasOwn(names, id) ? names[id] : id;
 export const clock = (ms: number) =>
   new Date(ms).toLocaleTimeString("zh-CN", { hour12: false });
 export const query = (s: string) => encodeURIComponent(s);
 export const targets = Object.keys(names).filter(
   (key) =>
-    !["mock", "simulator", "dingtalk", "feishu", "qwenwork-ma"].includes(key),
+    ![
+      "mock",
+      "simulator",
+      "dingtalk",
+      "feishu",
+      "wecom",
+      "qwenwork-ma",
+    ].includes(key),
 );
 export function notify(message: unknown) {
   window.dispatchEvent(
@@ -831,7 +846,9 @@ export function useBindingEditor(refresh: () => void) {
         );
       setConflict(undefined);
       refresh();
-      notify(names[cid] + (aid ? " 已分配给 " + names[aid] : " 已解绑"));
+      notify(
+        displayName(cid) + (aid ? " 已分配给 " + displayName(aid) : " 已解绑"),
+      );
     } catch (e) {
       if (aid && e instanceof ApiError && e.code === "CONNECTOR_ALREADY_BOUND")
         setConflict({
