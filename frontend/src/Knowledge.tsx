@@ -7,10 +7,16 @@ import {
   Search,
   Trash2,
 } from "lucide-react";
+import EnterpriseContextCard from "./EnterpriseContextCard";
+import LiveSpacesCard from "./LiveSpacesCard";
 import {
   api,
+  disclosureScopes as scopes,
   Empty,
+  EnterpriseContextConfig,
+  EnterpriseContextStatus,
   Heading,
+  LiveSpaceList,
   Loading,
   Modal,
   notify,
@@ -18,19 +24,9 @@ import {
   RevProps,
   Select,
   Tag,
+  trustZones as zones,
   useData,
 } from "./ui";
-const scopes = {
-  owner_only: "仅主人",
-  workspace_internal: "工作区内部",
-  external_safe: "对外公开",
-};
-const zones = {
-  owner_self: "主人私聊",
-  internal_dm: "内部单聊",
-  internal_group: "内部群聊",
-  external: "外部联系人",
-};
 const providers: Record<string, string> = {
   dingtalk_doc: "钉钉文档",
   feishu_doc: "飞书文档",
@@ -58,8 +54,20 @@ type Summary = { changed: number; skipped: number; deleted: number };
 export default function Knowledge({ rev }: RevProps) {
   const [data, load] = useData<{
     items: Source[];
-    adapters: { type: string; status: string }[];
+    adapters: { type: string; status: string; available: boolean }[];
   }>("knowledge/sources", rev);
+  const [spaces, loadSpaces] = useData<LiveSpaceList>(
+    "knowledge/live-spaces",
+    rev,
+  );
+  const [ec, loadEC] = useData<EnterpriseContextConfig>(
+    "knowledge/enterprise-context",
+    rev,
+  );
+  const [status, loadStatus] = useData<EnterpriseContextStatus>(
+    "knowledge/enterprise-context/status",
+    rev,
+  );
   const [form, toggle] = useState(false);
   const [scope, change] = useState("owner_only");
   const [zone, select] = useState("owner_self");
@@ -108,7 +116,7 @@ export default function Knowledge({ rev }: RevProps) {
     <>
       <Heading
         title="知识源"
-        subtitle="挂载本地文件或目录，按会话的披露范围检索原文。"
+        subtitle="管理本地索引、钉钉知识库和企业上下文，按会话范围检索资料。"
       >
         <button
           className="primary"
@@ -121,6 +129,23 @@ export default function Knowledge({ rev }: RevProps) {
           挂载本地源
         </button>
       </Heading>
+      {spaces && (
+        <LiveSpacesCard
+          data={spaces}
+          refresh={() => {
+            loadSpaces();
+            load();
+          }}
+        />
+      )}
+      {ec && status && (
+        <EnterpriseContextCard
+          config={ec}
+          status={status}
+          refresh={loadStatus}
+          onSave={loadEC}
+        />
+      )}
       <section className="card">
         <header>
           <h2>本地知识源</h2>
@@ -265,11 +290,11 @@ export default function Knowledge({ rev }: RevProps) {
             在线适配器
           </h2>
         </header>
-        <div className="providers">
+        <div className="providers kb-providers">
           {data.adapters.map((a) => (
             <div key={a.type}>
               {providers[a.type]}
-              <Tag>{a.status}</Tag>
+              <Tag color={a.available ? "green" : ""}>{a.status}</Tag>
             </div>
           ))}
         </div>

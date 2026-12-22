@@ -19,6 +19,10 @@ from twinforge.privacy import redact
 from twinforge.storage import Database, now_ms
 from twinforge.storage.fts import expression, terms
 
+from .enterprise_context import probe_enterprise_context_status as probe_enterprise_context_status
+from .guard import is_sensitive_hr_topic as is_sensitive_hr_topic
+from .live_space import LiveKnowledgeService as LiveKnowledgeService
+
 Scope = Literal["owner_only", "workspace_internal", "external_safe"]
 EXTENSIONS = {
     ".md",

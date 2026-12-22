@@ -681,3 +681,104 @@ export function useBindingEditor(refresh: () => void) {
   );
   return { busy, save, modal };
 }
+
+export type LiveKnowledgeSpace = {
+  id: string;
+  name: string;
+  workspace_url: string;
+  enabled: boolean;
+  disclosure_scope: "owner_only" | "workspace_internal" | "external_safe";
+  max_docs: number;
+  max_read: number;
+  search_timeout_sec: number;
+  read_timeout_sec: number;
+  topic_keywords: string[];
+  dws_profile: string | null;
+};
+export type LiveSpaceList = {
+  twin_id: string;
+  items: LiveKnowledgeSpace[];
+  default_dws_profile: string | null;
+  dws_installed: boolean;
+};
+export type LiveSpaceSearchResponse = {
+  ok: boolean;
+  twin_id: string;
+  triggered: boolean;
+  blocked_reason: string | null;
+  rewritten_query: string;
+  profile_used: string | null;
+  searched_spaces: string[];
+  items: {
+    space_id: string;
+    space_name: string;
+    node_id: string;
+    title: string;
+    url: string;
+    extension: string;
+    excerpt: string;
+    body_loaded: boolean;
+  }[];
+  formatted_block: string;
+  space_errors: { space_id: string; code: string; message: string }[];
+  latency_ms: number;
+};
+export type EnterpriseContextConfig = {
+  enabled: boolean;
+  server_name: string;
+  server_url: string;
+  allowed_mcp_servers: string[];
+  denied_mcp_servers: string[];
+  max_calls_per_reply: number;
+  preferred_tool: string;
+  require_nested_payload_query: boolean;
+  pass_server_in_acp_session: boolean;
+  custom_guidance: string;
+};
+type OAuthState = "missing" | "unknown" | "expired" | "valid";
+export type EnterpriseContextStatus = {
+  twin_id: string;
+  enabled: boolean;
+  status: "disabled" | "not_configured" | "needs_reauth" | "ready";
+  server_name: string;
+  configured_server_url: string;
+  resolved_server_url: string;
+  mcp_config_found: boolean;
+  server_registered_in_agy: boolean;
+  denied_servers_present_locally: string[];
+  token_status: OAuthState;
+  token_expires_at: string | null;
+  token_stores: {
+    store: string;
+    file_exists: boolean;
+    has_entry: boolean;
+    has_refresh_token: boolean;
+    has_access_token: boolean;
+    token_status: OAuthState;
+    expires_at: string | null;
+  }[];
+  active_agent_id: string | null;
+  active_agent_protocol: Protocol | null;
+  ec_supported_by_active_agent: boolean;
+  warnings: string[];
+  reauth_hint: string;
+  checked_at_ms: number;
+};
+
+export const disclosureScopes = {
+  owner_only: "仅主人",
+  workspace_internal: "工作区内部",
+  external_safe: "对外公开",
+};
+export const trustZones = {
+  owner_self: "主人私聊",
+  internal_dm: "内部单聊",
+  internal_group: "内部群聊",
+  external: "外部联系人",
+};
+export function commaList(value: FormDataEntryValue | null) {
+  return String(value || "")
+    .split(/[,，\n]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}

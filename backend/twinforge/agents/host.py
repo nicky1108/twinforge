@@ -8,7 +8,15 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from twinforge.config import MA_BASE_URL, MA_TOKEN_ENV, AgentLinkInput, AgentSettings, ModelRole, digest
+from twinforge.config import (
+    MA_BASE_URL,
+    MA_TOKEN_ENV,
+    AgentLinkInput,
+    AgentSettings,
+    EnterpriseContextConfig,
+    ModelRole,
+    digest,
+)
 from twinforge.storage import HostingError, TwinAgentAlreadyRunningError, now_ms
 
 from .acp import ACPClient, diagnostic_message, finish, probe_acp_initialize
@@ -122,15 +130,37 @@ class AgentHostManager:
         self._model_catalog_cache: dict[str, tuple[str, int, ModelCatalogResult]] = {}
         self._catalog_locks = {aid: asyncio.Lock() for aid in NAMES}
         self._process_factory = process_factory
+        self.enterprise_context = EnterpriseContextConfig()
         self.probe = CapabilityProbe(store.path.parent / "runtime", store, process_factory)
 
     async def startup(self, ws):
+        self.enterprise_context = ws.enterprise_context
         defaults = TEMPLATES.get(ws.agents.primary, {}).get("env_passthrough_defaults", [])
         self.store.bootstrap_from_workspace(ws, defaults)
         activate = self.store.reconcile_on_startup()
         await self.probe.run()
         if activate:
             await self.start("mock")
+
+    async def set_enterprise_context(self, policy: EnterpriseContextConfig):
+        async with self._lifecycle_lock:
+            if policy == self.enterprise_context:
+                return
+            self.enterprise_context = policy
+            for aid, handle in list(self._handles.items()):
+                transport = handle.transport
+                if isinstance(transport, ACPClient):
+                    # Permissions consult the live policy, even during an existing turn.
+                    transport.session = None
+                elif isinstance(transport, CLIBackend):
+                    try:
+                        await transport.sync_mcp_policy(policy)
+                    except (OSError, RuntimeError, ValueError):
+                        reason = "EC 策略已保存，CLI 进程轮换失败，请检查配置后重新启动"
+                        await self._release(aid, error=reason)
+                        self.store.set_state(aid, "error", error=reason)
+                        self._state_event(aid)
+                        raise HostingError(502, "AGENT_START_FAILED", reason, agent_id=aid) from None
 
     def _agent(self, aid):
         if aid not in NAMES:
@@ -572,6 +602,7 @@ class AgentHostManager:
                 discovery_environment(row["env_passthrough"]),
                 settings,
                 name=aid,
+                mcp_policy_provider=lambda: self.enterprise_context,
                 process_factory=self._process_factory,
                 on_worker_failure=worker_failed,
             )
@@ -587,6 +618,7 @@ class AgentHostManager:
                 env_passthrough=row["env_passthrough"],
                 process_factory=self._process_factory,
                 on_rotate=lambda pid: self._rotation(aid, pid),
+                mcp_policy_provider=lambda: self.enterprise_context,
                 on_worker_failure=worker_failed,
             )
         await transport.start()

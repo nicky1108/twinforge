@@ -8,7 +8,8 @@ from datetime import datetime, time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import yaml
@@ -198,7 +199,8 @@ class AgentLinkInput(Config):
     @classmethod
     def safe_arguments(cls, args):
         forbidden = re.compile(
-            r"(?i)(?:^|\s)(?:-c|-m|--(?:model|continue|remote-control|dangerously-skip-permissions|"
+            r"(?i)(?:^|\s)(?:-c|-m|--?(?:model|continue|remote-control|dangerously-skip-permissions|"
+            r"settings|mode|sandbox|permission-mode|allowedTools|disallowedTools|mcp-config|"
             r"[\w-]*(?:token|api[-_]?key|password|secret|cookie|authorization))|bearer)(?:[=\s]|$)"
         )
         for arg in args:
@@ -327,7 +329,7 @@ def _no_secret_profile(value: str) -> str:
     if (
         redact(value) != value
         or any(secret in value for secret in credential_values().values())
-        or re.match(r"(?i)^(?:gh[pousr]_|github_pat_|eyJ[\w-]+\.)", value)
+        or re.match(r"(?i)^(?:sk-|xox[bp]-|gh[pousr]_|github_pat_|eyJ[\w-]+\.)", value)
     ):
         raise ValueError("Profile 标识不能包含凭据")
     return value
@@ -336,6 +338,164 @@ def _no_secret_profile(value: str) -> str:
 DwsProfileId = Annotated[
     str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"), AfterValidator(_no_secret_profile)
 ]
+
+
+McpServerName = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")]
+McpToolName = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$")]
+DisclosureScope = Literal["owner_only", "workspace_internal", "external_safe"]
+
+
+def _reject_secret(value: str, label: str = "配置项") -> str:
+    if (
+        "\x00" in value
+        or redact(value) != value
+        or any(secret in value for secret in credential_values().values())
+        or re.search(r"(?i)(?:^|\s)(?:sk-|gh[pousr]_|github_pat_|xox[bp]-|eyJ[\w-]+\.)", value)
+    ):
+        raise ValueError(f"{label}不能包含凭据或非法字符")
+    return value
+
+
+def normalize_live_workspace_ref(value: str) -> str:
+    raw = _reject_secret(value.strip(), "知识库地址或 ID")
+    if not raw or raw.startswith("-") or re.search(r"[\s\\\x00-\x1f]", raw):
+        raise ValueError("知识库地址或 ID 格式无效")
+    if "://" not in raw:
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{3,127}", raw):
+            raise ValueError("知识库 ID 仅允许字母、数字、下划线和连字符")
+        return raw
+    _reject_secret(unquote(raw), "知识库地址")
+    parsed = urlsplit(raw)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.port == 0
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ValueError("知识库地址必须为不含凭据的 HTTPS 链接")
+    # 剥离 query 与 fragment 追踪参数
+    clean_path = parsed.path.rstrip("/") or "/"
+    return f"https://{parsed.netloc}{clean_path}"
+
+
+def normalize_mcp_server_url(value: str) -> str:
+    raw = value.strip()
+    if not raw:
+        return ""
+    _reject_secret(raw, "MCP 服务地址")
+    _reject_secret(unquote(raw), "MCP 服务地址")
+    return validate_mcp_endpoint(raw)
+
+
+def validate_mcp_endpoint(raw: str) -> str:
+    """Validate public endpoint metadata without resolving local credentials."""
+    parsed = urlsplit(raw)
+    local = re.fullmatch(
+        r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?", parsed.netloc, re.IGNORECASE
+    )
+    if (
+        not parsed.hostname
+        or parsed.port == 0
+        or (parsed.scheme != "https" and not (local and parsed.scheme == "http"))
+        or parsed.username is not None
+        or parsed.password is not None
+        or re.search(r"[?#\s\\\x00-\x1f\ud800-\udfff]", raw)
+        or redact(unquote(raw)) != unquote(raw)
+    ):
+        raise ValueError("MCP 服务地址无效，须使用不含查询参数与凭据的 HTTPS 或本机回环地址")
+    return raw.rstrip("/")
+
+
+class LiveKnowledgeSpace(Config):
+    id: Slug = Field(default_factory=lambda: uuid4().hex[:12])
+    name: str = Field(min_length=1, max_length=120)
+    workspace_url: str = Field(min_length=1, max_length=512)
+    enabled: bool = True
+    disclosure_scope: DisclosureScope = "external_safe"
+    max_docs: int = Field(5, ge=1, le=20)
+    max_read: int = Field(2, ge=0, le=5)
+    search_timeout_sec: float = Field(8.0, ge=1.0, le=30.0)
+    read_timeout_sec: float = Field(8.0, ge=1.0, le=30.0)
+    topic_keywords: list[str] = Field(default_factory=list, max_length=100)
+    dws_profile: DwsProfileId | None = None
+
+    @field_validator("id")
+    @classmethod
+    def valid_id(cls, value: str) -> str:
+        return _reject_secret(value, "空间 ID")
+
+    @field_validator("name")
+    @classmethod
+    def valid_name(cls, value: str) -> str:
+        cleaned = _reject_secret(value.strip(), "空间名称")
+        if not cleaned or re.search(r"[\r\n]", cleaned):
+            raise ValueError("空间名称不能为空或包含换行")
+        return cleaned
+
+    @field_validator("workspace_url")
+    @classmethod
+    def valid_workspace_url(cls, value: str) -> str:
+        return normalize_live_workspace_ref(value)
+
+    @field_validator("topic_keywords")
+    @classmethod
+    def valid_keywords(cls, items: list[str]) -> list[str]:
+        out, seen = [], set()
+        for item in items:
+            cleaned = _reject_secret(item.strip(), "话题关键词")
+            if not cleaned or len(cleaned) > 64 or re.search(r"[\r\n]", cleaned):
+                continue
+            key = cleaned.lower()
+            if key not in seen:
+                seen.add(key)
+                out.append(cleaned)
+        return out
+
+
+class EnterpriseContextConfig(Config):
+    enabled: bool = False
+    server_name: McpServerName = "ec-oauth"
+    server_url: str = Field("", max_length=512)
+    allowed_mcp_servers: list[McpServerName] = Field(default_factory=lambda: ["ec-oauth"])
+    denied_mcp_servers: list[McpServerName] = Field(default_factory=lambda: ["contextui"])
+    max_calls_per_reply: int = Field(2, ge=1, le=5)
+    preferred_tool: McpToolName = "context_graph_ask"
+    require_nested_payload_query: bool = True
+    pass_server_in_acp_session: bool = True
+    custom_guidance: str = Field("", max_length=2000)
+
+    @field_validator("server_name", "preferred_tool")
+    @classmethod
+    def valid_identifier(cls, value: str) -> str:
+        return _reject_secret(value, "服务或工具名称")
+
+    @field_validator("server_url")
+    @classmethod
+    def valid_server_url(cls, value: str) -> str:
+        return normalize_mcp_server_url(value)
+
+    @field_validator("custom_guidance")
+    @classmethod
+    def valid_guidance(cls, value: str) -> str:
+        return _reject_secret(value.strip(), "自定义引导")
+
+    @field_validator("allowed_mcp_servers", "denied_mcp_servers")
+    @classmethod
+    def dedup_servers(cls, items: list[str]) -> list[str]:
+        for item in items:
+            _reject_secret(item, "MCP 服务名")
+        return list(dict.fromkeys(items))
+
+    @model_validator(mode="after")
+    def validate_policy(self):
+        if set(self.allowed_mcp_servers) & set(self.denied_mcp_servers):
+            raise ValueError("MCP 白名单与黑名单不能重叠")
+        if self.server_name in self.denied_mcp_servers:
+            raise ValueError("主 EC 服务不能出现在黑名单中")
+        if self.enabled and self.server_name not in self.allowed_mcp_servers:
+            raise ValueError("启用 EC 时主服务名必须包含在允许列表中")
+        return self
 
 
 class DingConfig(PlatformConfig):
@@ -375,6 +535,16 @@ class Workspace(Config):
     feishu: FeishuConfig = FeishuConfig()
     predicates: list[str] = []
     simulator_window_sec: float = Field(5, ge=2, le=10)
+
+    live_knowledge_spaces: list[LiveKnowledgeSpace] = Field(default_factory=list, max_length=20)
+    enterprise_context: EnterpriseContextConfig = Field(default_factory=EnterpriseContextConfig)
+
+    @field_validator("live_knowledge_spaces")
+    @classmethod
+    def unique_live_space_ids(cls, spaces: list[LiveKnowledgeSpace]) -> list[LiveKnowledgeSpace]:
+        if len({s.id for s in spaces}) != len(spaces):
+            raise ValueError("知识库空间 ID 不能重复")
+        return spaces
 
     @model_validator(mode="after")
     def absolute_vault(self):

@@ -96,8 +96,16 @@ elif "acp" in args or "--acp" in args:
             else:
                 result(i,{})
         elif method=="session/prompt":
-            emit({"id":99,"method":"session/request_permission"})
-            assert json.loads(sys.stdin.readline())["result"]["outcome"]["outcome"]=="cancelled"
+            if scenario.get("prompt_error"):
+                emit({"id":i,"error":{"code":-32000,"message":scenario["prompt_error"]}})
+                continue
+            if "permissions" in scenario:
+                for idx, params in enumerate(scenario["permissions"]):
+                    emit({"id":100+idx,"method":"session/request_permission","params":params})
+                    log(permission=json.loads(sys.stdin.readline())["result"]["outcome"])
+            else:
+                emit({"id":99,"method":"session/request_permission"})
+                assert json.loads(sys.stdin.readline())["result"]["outcome"]["outcome"]=="cancelled"
             emit({"id":98,"method":"fs/write_text_file"})
             assert json.loads(sys.stdin.readline())["error"]["code"]==-32601
             for text in scenario.get("chunks", ['{"action":"reply",','"reply_text":"verified"}']):

@@ -9,7 +9,8 @@ import time
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 
-from twinforge.config import AgentSettings
+from twinforge.config import AgentSettings, digest
+from twinforge.knowledge.enterprise_context import build_acp_mcp_servers, evaluate_acp_permission
 from twinforge.privacy import redact
 
 from .base import WorkerClosedError, decode
@@ -196,13 +197,24 @@ class ACPHandshakeResult:
 
 class ACPClient:
     def __init__(
-        self, argv, cwd, env, settings=None, *, name="", process_factory=None, on_worker_failure=None
+        self,
+        argv,
+        cwd,
+        env,
+        settings=None,
+        *,
+        name="",
+        process_factory=None,
+        on_worker_failure=None,
+        mcp_policy_provider=None,
     ):
         self.argv, self.cwd, self.env = argv, cwd, env
         self.settings = settings or AgentSettings()
         self.name = name
         self.factory = process_factory
         self.on_worker_failure = on_worker_failure
+        self.mcp_policy_provider = mcp_policy_provider
+        self._reset_mcp_turn()
         self.worker = None
         self.lock = asyncio.Lock()
         self.tail = bytearray()
@@ -272,6 +284,26 @@ class ACPClient:
         await self._write(id=self.sequence, method=method, params=params)
         return await self._response(self.sequence, chunks)
 
+    def _reset_mcp_turn(self):
+        self._private_prompt = False
+        self._turn_mcp_policy = None
+        self._turn_mcp_calls = self._turn_mcp_denied = 0
+        self._turn_mcp_servers = set()
+
+    def _permission(self, params, prompting):
+        policy = self._turn_mcp_policy if prompting else None
+        if (self.mcp_policy_provider and policy != self.mcp_policy_provider()) or (
+            isinstance(params, dict) and params.get("sessionId", self.session_id) != self.session_id
+        ):
+            policy = None
+        outcome, granted = evaluate_acp_permission(params, policy, self._turn_mcp_calls)
+        if granted:
+            self._turn_mcp_calls += 1
+            self._turn_mcp_servers.add(granted)
+        elif prompting:
+            self._turn_mcp_denied += 1
+        return outcome
+
     async def _response(self, expected, chunks=None):
         banners = 0
         size = 0
@@ -288,7 +320,8 @@ class ACPClient:
             if method := frame.get("method"):
                 if "id" in frame:
                     if method == "session/request_permission":
-                        await self._write(id=frame["id"], result={"outcome": {"outcome": "cancelled"}})
+                        outcome = self._permission(frame.get("params"), chunks is not None)
+                        await self._write(id=frame["id"], result=outcome)
                     else:
                         await self._write(
                             id=frame["id"],
@@ -314,6 +347,9 @@ class ACPClient:
                     raise RuntimeError("ACP 错误响应格式异常")
                 if error.get("code") == -32601:
                     raise ACPMethodUnsupported("ACP 不支持该方法")
+                if chunks is not None and self._private_prompt:
+                    # A provider can echo document text or links in a plain-text error.
+                    raise RuntimeError("ACP 代回请求失败，请检查底座与检索权限")
                 detail = diagnostic_message(error.get("message"), self.env)
                 raise RuntimeError("ACP 请求失败 · " + (detail or "协议错误"))
             if isinstance(frame.get("result"), dict):
@@ -321,8 +357,10 @@ class ACPClient:
             raise RuntimeError("ACP 响应格式错误")
         raise BrokenPipeError("ACP 进程退出")
 
-    async def new_session(self):
-        result = await self._call("session/new", {"cwd": str(self.cwd), "mcpServers": []})
+    async def new_session(self, mcp_servers=None):
+        result = await self._call(
+            "session/new", {"cwd": str(self.cwd), "mcpServers": mcp_servers or []}
+        )
         self.session_models = _metadata(
             {
                 k: result[k]
@@ -370,13 +408,14 @@ class ACPClient:
             elif any(declares(c, "setModel", "set_model", "session/set_model") for c in caps):
                 await self._call("session/set_model", {**params, "modelId": model})
 
-    async def _session(self, key):
+    async def _session(self, key, mcp_servers):
         if self.session_id and self.session == key and self.turns < self.settings.max_turns:
             return
         if self.session_id and self.capabilities.get("sessionCapabilities", {}).get("close"):
             await self._call("session/close", {"sessionId": self.session_id})
         self.session = None
-        self.session_id = await self.new_session()
+        self.session_id = None
+        self.session_id = await self.new_session(mcp_servers)
         if not self.session_id:
             raise RuntimeError("ACP 未返回会话 ID")
         if key[1]:
@@ -398,11 +437,28 @@ class ACPClient:
         async with self.lock:
             if self.worker is None or self.worker.returncode is not None:
                 raise WorkerClosedError("ACP 托管进程已关闭")
+            if self.mcp_policy_provider:
+                request = request.restrict_mcp(self.mcp_policy_provider())
+            policy = request.effective_mcp_policy
+            mcp_key = digest(policy.model_dump_json()) if policy else ""
+            servers = build_acp_mcp_servers(policy)
             chunks = []
             prompting = False
             try:
                 async with asyncio.timeout(self.settings.timeout_sec):
-                    await self._session((request.session, model))
+                    try:
+                        await self._session((request.session, model, mcp_key), servers)
+                    except RuntimeError:
+                        if not servers:
+                            raise
+                        # A server rejected at session creation must not prevent a tool-free reply.
+                        policy = None
+                        request = request.restrict_mcp(None)
+                        await self._session((request.session, model, ""), [])
+                    self._turn_mcp_policy = policy
+                    self._private_prompt = policy is not None or any(
+                        block.get("layer") == "live_kb" for block in request.context_blocks
+                    )
                     prompting = True
                     response = await self._call(
                         "session/prompt",
@@ -413,6 +469,11 @@ class ACPClient:
                         },
                         chunks,
                     )
+                    stats = {
+                        "mcp_calls_allowed": self._turn_mcp_calls,
+                        "mcp_calls_denied": self._turn_mcp_denied,
+                        "mcp_servers_used": sorted(self._turn_mcp_servers),
+                    }
             except (TimeoutError, asyncio.CancelledError) as exc:
                 if prompting:
                     await finish(self._cancel())
@@ -421,6 +482,8 @@ class ACPClient:
                 if isinstance(exc, TimeoutError) and self.worker is None and self.on_worker_failure:
                     self.on_worker_failure(exc)
                 raise
+            finally:
+                self._reset_mcp_turn()
             if response.get("stopReason", "end_turn") != "end_turn":
                 raise RuntimeError("ACP 轮次未正常结束")
             self.turns += 1
@@ -428,7 +491,9 @@ class ACPClient:
             result = decode(text)
             if not result:
                 raise ValueError("缺少结构化结果")
-            return result.record_model(request, self.name, "acp", model)
+            result.record_model(request, self.name, "acp", model)
+            result.diagnostics.update(stats)
+            return result
 
 
 async def probe_acp_initialize(argv, cwd, env, timeout=5.0, process_factory=None, *, on_ready=None):

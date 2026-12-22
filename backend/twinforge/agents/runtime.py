@@ -4,13 +4,14 @@ import time
 from collections import defaultdict
 
 from twinforge.config import AgentSettings
+from twinforge.knowledge.enterprise_context import build_agy_mcp_settings, write_agy_mcp_settings
 
 from .acp import spawn, stop_process
 from .base import MockBackend, WorkerClosedError, decode
 from .probe import BINARIES, TEMPLATES, CapabilityProbe, discovery_environment
 
 
-def command(name, settings, stream=False):
+def command(name, settings, stream=False, settings_path=None):
     args = [BINARIES[name]]
     model, effort = "--model", "--effort"
     if name == "agy":
@@ -25,6 +26,8 @@ def command(name, settings, stream=False):
         ]
         if stream:
             args += ["--input-format", "stream-json"]
+        if settings_path:
+            args += ["--settings", str(settings_path)]
         args += ["--print"]
     elif name == "claude-code":
         args += [
@@ -82,6 +85,7 @@ class CLIBackend:
         process_factory=None,
         on_rotate=None,
         on_worker_failure=None,
+        mcp_policy_provider=None,
     ):
         self.name = name
         self.settings = settings
@@ -96,6 +100,9 @@ class CLIBackend:
         self.factory = process_factory
         self.on_rotate = on_rotate
         self.on_worker_failure = on_worker_failure
+        self.mcp_policy_provider = mcp_policy_provider
+        self.mcp_policy = mcp_policy_provider() if mcp_policy_provider else None
+        self.worker_settings_key = self._settings(self.mcp_policy, True)
         self.lock = asyncio.Lock()
         self.worker = None
         self.worker_model = ""
@@ -112,8 +119,30 @@ class CLIBackend:
     async def wait_exit(self):
         return await self.worker.wait()
 
-    async def spawn(self, prompt, model, *, stream=False):
-        args = command(self.name, self.settings.model_copy(update={"model": model}), stream)
+    def _settings(self, policy, allow_tools):
+        if self.name == "agy":
+            return build_agy_mcp_settings(policy, allow_tools)
+        return None
+
+    def _turn_settings(self, request):
+        if self.name != "agy":
+            return request.restrict_mcp(None), None
+        current = self.mcp_policy_provider() if self.mcp_policy_provider else self.mcp_policy
+        if self.mcp_policy_provider or current is not None:
+            request = request.restrict_mcp(current)
+        policy = request.effective_mcp_policy
+        return request, self._settings(policy or current, policy is not None)
+
+    async def spawn(self, prompt, model, *, stream=False, permissions=None):
+        settings_path = None
+        if self.name == "agy":
+            directory = self.folder.parent if self.folder.name == "im_reply" else self.folder
+            settings_path = write_agy_mcp_settings(
+                directory, permissions or self._settings(self.mcp_policy, False)
+            )
+        args = command(
+            self.name, self.settings.model_copy(update={"model": model}), stream, settings_path
+        )
         args[0] = self.binary_path
         pos = -1 if self.name == "codex" else len(args)
         args[pos:pos] = self.command_args
@@ -132,7 +161,10 @@ class CLIBackend:
         if not self.stream:
             return
         self.worker_model = self.settings.model
-        self.worker, _ = await self.spawn("", self.worker_model, stream=True)
+        self.worker_settings_key = self._settings(self.mcp_policy, True)
+        self.worker, _ = await self.spawn(
+            "", self.worker_model, stream=True, permissions=self.worker_settings_key
+        )
         self.session = None
         self.turns = 0
         try:
@@ -152,8 +184,8 @@ class CLIBackend:
             self._close_worker(), *(stop_process(p, graceful=False) for p in self.active_subprocesses)
         )
 
-    async def oneshot(self, prompt, model):
-        proc, arg = await self.spawn(prompt, model)
+    async def oneshot(self, prompt, model, permissions=None):
+        proc, arg = await self.spawn(prompt, model, permissions=permissions)
         self.active_subprocesses.add(proc)
         try:
             out, _ = await proc.communicate(None if arg else prompt.encode())
@@ -184,6 +216,13 @@ class CLIBackend:
             self.settings.model = model
             if self.stream and model != self.worker_model:
                 await self.rotate()
+
+    async def sync_mcp_policy(self, policy):
+        async with self.lock:
+            if self.name == "agy" and self.mcp_policy != policy:
+                self.mcp_policy = policy
+                if self.stream:
+                    await self.rotate()
 
     async def invoke(self, request):
         prompt = request.prompt()
@@ -239,10 +278,16 @@ class CLIBackend:
 
     async def generate(self, request):
         model = request.effective_model(self.settings.model)
-        if self.stream and model == self.settings.model:
+        request, turn_settings_key = self._turn_settings(request)
+        if (
+            self.stream
+            and model == self.settings.model
+            and turn_settings_key == self.worker_settings_key
+        ):
             async with self.lock:
-                # A queued request can straddle a controlled model rotation.
-                if model == self.settings.model:
+                # A queued request can straddle either a model or a permissions rotation.
+                request, turn_settings_key = self._turn_settings(request)
+                if model == self.settings.model and turn_settings_key == self.worker_settings_key:
                     self._check_hosted_worker()
                     result = await self._generate_stream(request)
                     return result.record_model(request, self.name, "cli", self.worker_model)
@@ -250,7 +295,7 @@ class CLIBackend:
         # Independent children may run across rotation, but not after worker failure.
         self._check_hosted_worker()
         async with asyncio.timeout(self.settings.timeout_sec):
-            result = await self.oneshot(request.prompt(), model)
+            result = await self.oneshot(request.prompt(), model, turn_settings_key)
         return result.record_model(request, self.name, "cli", model)
 
 

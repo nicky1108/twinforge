@@ -89,7 +89,17 @@ $TWINFORGE_HOME/
 - 11 个默认谓词为认识、同事、上级、下级、客户、合作、同一部门、同一项目、参与、源自、涉及。工作区 `predicates` 可追加词表。
 - 使用 SQLite FTS5 与中文单双字索引，发送人精确匹配优先，再检索正文和一跳邻居。热规则、图谱、资料分别受预算约束。`tokens` 使用 UTF-8 字节数作保守估计，按完整字符截断，预算只针对装配的上下文文本。
 - 本地知识源支持 UTF-8 文本、Markdown、Python、TS/JS、JSON、YAML 等。跳过隐藏文件、符号链接、常见产物、目录内 `.gitignore` 规则命中的文件、二进制和大于 8 MiB 的单文件。挂载后立即索引，后续点击增量索引或执行 `twinforge index`。按 SHA-256 跳过未变文件，清理已删除文档，保留原路径、章节、分块序号及字符偏移。
-- 检索在 SQL 内限定披露范围。`owner_only` 仅主人可查，`workspace_internal` 对内部单聊与内部群可见，`external_safe` 才能用于外部代回。知识源默认仅主人可见。图谱页默认内部可见，草稿仅主人可查，可在 Frontmatter 中指定 `disclosure_scope`。真实 IM 默认按外部处理，只对完全可信的内部连接器设置 `internal: true`。
+- 检索在 SQL 内限定披露范围。`owner_only` 仅主人可查，`workspace_internal` 对内部单聊与内部群可见，`external_safe` 才能用于外部代回。本地知识源默认仅主人可见。图谱页默认内部可见，草稿仅主人可查，可在 Frontmatter 中指定 `disclosure_scope`。真实 IM 默认按外部处理，只对完全可信的内部连接器设置 `internal: true`。
+
+### 在知识源页面配置询时检索与企业上下文
+
+新工作区没有实时空间，企业上下文默认停用。两项配置分别保存在工作区的 `live_knowledge_spaces` 和 `enterprise_context` 字段。只在部署环境填写空间、账号和服务信息，凭据由本机工具管理。
+
+1. 在「钉钉知识库」添加已授权的空间 ID 或 HTTPS 地址。**新空间默认允许对外引用**，内部资料请在保存前收紧披露级别。账号依次采用试搜请求、空间、工作区配置的 Profile，均留空时使用 dws 当前账号。
+2. 用「询时试搜」核对改写词、命中文档和链接。勾选「验证业务触发判定」可复现代回的触发条件。静默期并行检索本地和实时资料，最多合并 10 条、读取 4 篇文字文档。实时摘要只供本次请求使用，TwinForge 不将它写入本地索引或审计。
+3. 在「Enterprise Context」配置主服务和白黑名单。代回优先依据本地图谱处理人物关系，优先用实时文档回答业务问题。仅在需要补充企业知识时使用 EC。敏感人事问题不触发实时检索或 EC 授权，分身婉拒代答。
+4. ACP 逐次检查只读工具与调用上限。agy CLI 通过工作区私有的 `--settings` 文件隔离服务，单轮次数由提示词约束。请只允许已确认只提供只读工具的服务。图谱梳理、知识召回及敏感轮次均关闭 EC。修改策略后，常驻 agy CLI 会自动轮换。
+5. 「刷新状态」只检查本机配置和 OAuth 元数据。过期或缺失时，在本机终端完成授权后刷新。状态页不会代为登录、刷新或复制凭据。
 
 ### 使用个人图谱工作台
 
@@ -151,7 +161,7 @@ orchestration:
 - **飞书 Webhook 与 SDK**。`POST /api/webhooks/feishu` 支持 v2、URL 验证、Verification Token 和[签名验证](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/receive-and-handle-callbacks)。配置 Encrypt Key 时填写 `signing_secret_ref`，否则保留默认 `null`。使用应用机器人 Open ID 匹配群 @。配置主人 Open ID 及读取权限后，通过历史发言和撤回事件复检，普通会话不假设有本人已读能力。发送走消息回复接口。可提供访问令牌，也可设置 `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET` 自动获取应用令牌。可选[官方 SDK 长连接](https://open.feishu.cn/document/server-side-sdk/python--sdk/handle-events)使用 `.venv/bin/pip install -e ".[feishu]"`，设置上述两个环境变量和 `mode: ws`。
 - **媒体**。可给 `media.voice_to_text` 和 `media.image_to_text` 分别配置受信任本机可执行文件的绝对路径。处理器接收一个临时文件路径，向标准输出写 UTF-8 转写或摘要。支持含媒体句柄的 dws 和飞书消息，默认超时 20 秒，未配置时保守跳过。仓库不捆绑 ASR 或视觉模型。
 - **本地 Agent**。在「Agent 底座」选择 ACP 或 CLI。常规能力探针使用隔离的 `HOME`，依据版本、帮助输出与 ACP `initialize` 握手识别能力。CLI 的常驻模式需要支持双向 `stream-json`。托管进程默认在工作区的独立目录运行，复用运行 TwinForge 的系统账号的登录配置。额外环境变量按 Agent 配置的白名单透传。仅配置受信任的可执行文件与工作目录。
-- **模板与扩展**。`opencode/hermes/dsh/codebuddy/qoder` 使用[声明式模板](backend/twinforge/agents/templates.yaml)，需针对本机版本验证参数与权限。注册表支持全局和工作区声明，同名工作区声明优先。`env_refs` 格式如 `{"API_KEY":"${MY_API_KEY}"}`。控制台生成配置与技能文件预览，保留凭据引用，不执行 MCP 服务、不修改宿主 CLI 全局配置。在线文档四类适配器为预留接口，当前不联网同步。
+- **模板与扩展**。`opencode/hermes/dsh/codebuddy/qoder` 使用[声明式模板](backend/twinforge/agents/templates.yaml)，需针对本机版本验证参数与权限。注册表支持全局和工作区声明，同名工作区声明优先。`env_refs` 格式如 `{"API_KEY":"${MY_API_KEY}"}`。控制台生成配置与技能文件预览，保留凭据引用，不执行 MCP 服务、不修改宿主 CLI 全局配置。钉钉文档支持按需检索，其余在线适配器为预留接口。
 
 ### 托管与连接器归属
 
@@ -219,6 +229,9 @@ curl -fsS "$base/api/audit"
 | `GET /api/agents`、`GET /api/agents/{id}`、`POST /api/agents/probe` | 查询全部或单个底座、重新探测。最近调用见 `GET /api/health` 中的 `active_agent.last_models_used` |
 | `GET /api/agents/{id}/models?refresh=true` | 强制重新获取模型、来源、状态与推荐值。省略参数时可使用有效内存缓存 |
 | `PATCH /api/agents/{id}/models` | 设置 `reply_model` 或 `graph_model`，可同时修改。传空串重置，省略的槽位保持不变 |
+| `GET/POST /api/knowledge/live-spaces`、`PUT/PATCH/DELETE /api/knowledge/live-spaces/{space_id}` | 查询、新增、替换、局部更新或删除空间配置 |
+| `POST /api/knowledge/live-spaces/search` | 提交 `query` 试搜，可指定 `space_ids`、`dws_profile`、`zone`、`bypass_trigger` 与 `read_body`。敏感人事拦截始终生效 |
+| `GET/PUT /api/knowledge/enterprise-context`、`GET /api/knowledge/enterprise-context/status` | 获取和替换 EC 策略或读取本机授权状态 |
 | `POST /api/knowledge/recall` | 传 `{"query":"试点","zone":"owner_self","limit":5}`，返回回答、引用、片段与模型诊断 |
 | `GET /api/connectors/cli/status` | 查询两种 CLI 的状态，`refresh=true` 重新探测 |
 | `POST /api/connectors/{platform}/cli/{action}` | 平台使用 `dingtalk` 或 `feishu`，操作使用 `install`、`connect`、`disconnect`。连接时可传 `profile` 或 `identity` |
@@ -230,7 +243,7 @@ curl -fsS "$base/api/audit"
 | `GET/PUT/DELETE /api/connectors/{cid}/binding` | 查询、分配或解除归属。冲突返回 409 `CONNECTOR_ALREADY_BOUND`，确认换绑时在 `agent_id` 外加 `"reassign":true` |
 | `GET/POST /api/agents/{id}/connectors`、`DELETE /api/agents/{id}/connectors/{cid}` | 查询受管连接器、按 `connector_ids` 原子批量绑定或逐项解绑 |
 
-`/ws/events` 按工作区推送审计变更及 `agent_state`、`agent_models_updated`、`connector_binding`、`agent_action_required`、`cli_connector_status`、`graph_config_updated`、`graph_curation_updated`。`POST /api/simulator/reply`、`/read`、`/recall` 与入站接口使用相同的会话标识。API 调用 `GET /api/registry/projection?target=codex` 可查看投影。
+`/ws/events` 按工作区推送审计变更及 `agent_state`、`agent_models_updated`、`connector_binding`、`agent_action_required`、`cli_connector_status`、`graph_config_updated`、`graph_curation_updated`、`live_spaces_updated`、`enterprise_context_updated`。`POST /api/simulator/reply`、`/read`、`/recall` 与入站接口使用相同的会话标识。API 调用 `GET /api/registry/projection?target=codex` 可查看投影。
 
 ```bash
 .venv/bin/pytest -q

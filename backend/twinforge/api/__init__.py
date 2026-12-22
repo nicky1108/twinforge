@@ -17,6 +17,8 @@ from twinforge.config import (
     AgentName,
     Config,
     DwsProfileId,
+    EnterpriseContextConfig,
+    LiveKnowledgeSpace,
     Routing,
     Settings,
     Slug,
@@ -59,6 +61,15 @@ class RecallInput(Config):
     query: str = Field(min_length=1, max_length=4000, pattern=r"\S")
     zone: TrustZone = TrustZone.OWNER_SELF
     limit: int = Field(5, ge=1, le=20)
+
+
+class LiveSpaceSearchInput(Config):
+    query: str = Field(min_length=1, max_length=4000, pattern=r"\S")
+    space_ids: list[Slug] | None = Field(None, max_length=20)
+    dws_profile: DwsProfileId | None = None
+    zone: TrustZone = TrustZone.OWNER_SELF
+    bypass_trigger: bool = True
+    read_body: bool = True
 
 
 class CurationInput(Config):
@@ -503,9 +514,50 @@ def create_app(home: Path | None = None):
     ):
         return r.graph.assemble_context(q, sender, max_tokens, knowledge=r.knowledge.search(q))
 
+    @app.get("/api/knowledge/live-spaces")
+    def live_spaces(r: Local):
+        return r.live_spaces()
+
+    @app.post("/api/knowledge/live-spaces", status_code=201)
+    async def add_space(r: Local, body: LiveKnowledgeSpace):
+        return await r.add_live_space(body)
+
+    @app.put("/api/knowledge/live-spaces/{space_id}")
+    async def replace_space(r: Local, space_id: Slug, body: LiveKnowledgeSpace):
+        return await r.update_live_space(space_id, body.model_dump(exclude_unset=True), replace=True)
+
+    @app.patch("/api/knowledge/live-spaces/{space_id}")
+    async def patch_space(r: Local, space_id: Slug, body: dict):
+        return await r.update_live_space(space_id, body)
+
+    @app.delete("/api/knowledge/live-spaces/{space_id}")
+    async def remove_space(r: Local, space_id: Slug):
+        return await r.update_live_space(space_id, None)
+
+    @app.post("/api/knowledge/live-spaces/search")
+    async def search_spaces(r: Local, body: LiveSpaceSearchInput):
+        return await r.search_live_spaces(body)
+
+    @app.get("/api/knowledge/enterprise-context")
+    async def enterprise_context(r: Local):
+        return r.ws.enterprise_context
+
+    @app.put("/api/knowledge/enterprise-context")
+    async def save_enterprise_context(r: Local, body: EnterpriseContextConfig):
+        return await r.set_enterprise_context(body)
+
+    @app.get("/api/knowledge/enterprise-context/status")
+    def enterprise_context_status(r: Local):
+        return r.enterprise_context_status()
+
     @app.get("/api/knowledge/sources")
     def sources(r: Local):
-        return {"items": r.knowledge.list(), "adapters": [a.health_check() for a in ONLINE.values()]}
+        adapters = [a.health_check() for a in ONLINE.values()]
+        if any(s.enabled for s in r.ws.live_knowledge_spaces):
+            for adapter in adapters:
+                if adapter["type"] == "dingtalk_doc":
+                    adapter.update(available=True, status="已接入 · 询时检索")
+        return {"items": r.knowledge.list(), "adapters": adapters}
 
     @app.post("/api/knowledge/sources", status_code=201)
     def mount(r: Local, source: KnowledgeSource):

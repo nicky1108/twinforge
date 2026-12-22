@@ -6,9 +6,9 @@ import yaml
 
 from twinforge.agents import AgentHostManager, AgentRequest, AgentRouter
 from twinforge.agents.acp import finish
-from twinforge.config import Settings, Workspace
+from twinforge.config import EnterpriseContextConfig, LiveKnowledgeSpace, Settings, Workspace
 from twinforge.connectors import ConnectorRegistry, EventEnvelope
-from twinforge.connectors.cli_manager import CLIConnectorManager
+from twinforge.connectors.cli_manager import CLIConnectorManager, resolve_cli_binary
 from twinforge.connectors.dingtalk import DingTalkConnector
 from twinforge.connectors.feishu import FeishuConnector
 from twinforge.connectors.simulator import Simulator
@@ -21,7 +21,7 @@ from twinforge.context.vault_paths import (
     writable,
 )
 from twinforge.context.vault_writer import GraphVaultWriter, load_summary
-from twinforge.knowledge import KnowledgeIndex
+from twinforge.knowledge import KnowledgeIndex, LiveKnowledgeService, probe_enterprise_context_status
 from twinforge.privacy import redact
 from twinforge.registry import Registry
 from twinforge.silence import SilenceScheduler
@@ -40,6 +40,8 @@ class Runtime:
         )
         self.graph = ContextEngine(self.folder / "context_index.db", ws.vault_path, ws.predicates)
         self.knowledge = KnowledgeIndex(self.folder / "knowledge.db")
+        self.live_kb = LiveKnowledgeService(ws)
+        self._knowledge_config_lock = asyncio.Lock()
         self.registry = Registry(settings.home, self.folder)
         self.hosting_store = HostingStore(self.folder, ws.workspace_id)
         self.simulator = Simulator(ws.workspace_id)
@@ -58,7 +60,14 @@ class Runtime:
         self.curation_status = load_summary(ws.vault_path)
         self.router = AgentRouter(self.folder / "runtime", ws.agents, self.hosting)
         self.scheduler = SilenceScheduler(
-            ws, self.audit, self.connectors, self.router, self.graph, self.knowledge, self.hosting
+            ws,
+            self.audit,
+            self.connectors,
+            self.router,
+            self.graph,
+            self.knowledge,
+            self.hosting,
+            self.live_kb,
         )
         self.index_status = {}
         self.cli_manager = CLIConnectorManager(self)
@@ -100,6 +109,73 @@ class Runtime:
         await self.scheduler.shutdown()
         await self.hosting.shutdown()
         await self.router.close()
+
+    def live_spaces(self):
+        return {
+            "twin_id": self.ws.workspace_id,
+            "items": self.ws.live_knowledge_spaces,
+            "default_dws_profile": self.ws.dingtalk.dws_profile,
+            "dws_installed": bool(resolve_cli_binary("dws")),
+        }
+
+    def _save_spaces(self, spaces):
+        updated = Workspace.model_validate({**self.ws.model_dump(), "live_knowledge_spaces": spaces})
+        self.settings.save(updated)
+        self.ws.live_knowledge_spaces = updated.live_knowledge_spaces
+        self.publish(
+            {"type": "live_spaces_updated", "twin_id": self.ws.workspace_id, "count": len(spaces)}
+        )
+
+    async def add_live_space(self, space: LiveKnowledgeSpace):
+        async with self._knowledge_config_lock:
+            if any(s.id == space.id for s in self.ws.live_knowledge_spaces):
+                raise HostingError(409, "SPACE_EXISTS", "知识库空间 ID 已存在")
+            self._save_spaces([*self.ws.live_knowledge_spaces, space])
+            return space
+
+    async def update_live_space(self, space_id, changes, *, replace=False):
+        async with self._knowledge_config_lock:
+            spaces = self.ws.live_knowledge_spaces.copy()
+            for index, current in enumerate(spaces):
+                if current.id != space_id:
+                    continue
+                if changes is None:
+                    spaces.pop(index)
+                    self._save_spaces(spaces)
+                    return {"ok": True, "id": space_id}
+                if changes.get("id", space_id) != space_id:
+                    raise HostingError(422, "SPACE_ID_MISMATCH", "空间 ID 不可修改")
+                data = {} if replace else current.model_dump()
+                space = LiveKnowledgeSpace.model_validate({**data, **changes, "id": space_id})
+                spaces[index] = space
+                self._save_spaces(spaces)
+                return space
+            raise HostingError(404, "UNKNOWN_SPACE", "未知知识库空间")
+
+    async def search_live_spaces(self, body):
+        if body.space_ids and set(body.space_ids) - {s.id for s in self.ws.live_knowledge_spaces}:
+            raise HostingError(422, "UNKNOWN_SPACE", "未知知识库空间")
+        return await self.live_kb.search(**body.model_dump())
+
+    async def set_enterprise_context(self, policy: EnterpriseContextConfig):
+        async with self._knowledge_config_lock:
+            self.settings.save(self.ws.model_copy(update={"enterprise_context": policy}))
+            self.ws.enterprise_context = policy
+            try:
+                await finish(self.hosting.set_enterprise_context(policy))
+            finally:
+                self.publish(
+                    {
+                        "type": "enterprise_context_updated",
+                        "twin_id": self.ws.workspace_id,
+                        "enabled": policy.enabled,
+                    }
+                )
+            return policy
+
+    def enterprise_context_status(self):
+        # active_agent() also checks MA credentials, which this probe must never resolve.
+        return probe_enterprise_context_status(self.ws, self.hosting_store.running())
 
     async def recall_knowledge(self, query, zone="owner_self", limit=5):
         query = redact(query)[:4000]

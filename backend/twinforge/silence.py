@@ -9,6 +9,9 @@ from twinforge.agents import AgentRequest
 from twinforge.config import digest
 from twinforge.connectors.base import BADGE, OutboundMessage, filter_reason
 from twinforge.connectors.media import prepare
+from twinforge.knowledge import is_sensitive_hr_topic
+from twinforge.knowledge.enterprise_context import supports_ec
+from twinforge.knowledge.guard import SENSITIVE_HR_REPLY
 from twinforge.privacy import redact
 from twinforge.storage import now_ms
 
@@ -24,7 +27,7 @@ class Batch:
 
 
 class SilenceScheduler:
-    def __init__(self, ws, audit, connectors, router, graph, knowledge, hosting):
+    def __init__(self, ws, audit, connectors, router, graph, knowledge, hosting, live_kb=None):
         self.hosting = hosting
         self.ws = ws
         self.audit = audit
@@ -32,6 +35,7 @@ class SilenceScheduler:
         self.router = router
         self.graph = graph
         self.knowledge = knowledge
+        self.live_kb = live_kb
         self.pending = {}
         self.tasks = set()
         self.cooldowns = {}
@@ -188,7 +192,7 @@ class SilenceScheduler:
         events = b.events.copy()
         event = events[-1]
         conn = self.connectors.get(key[0])
-        prefetch = None
+        prefetch = live_kb_task = None
 
         def current():
             return self.pending.get(key) is b and b.task is asyncio.current_task()
@@ -212,9 +216,26 @@ class SilenceScheduler:
                 self._decision(b, "SKIPPED", "MEDIA_UNAVAILABLE")
                 return
             b.stage = "silence"
-            prefetch = asyncio.create_task(asyncio.to_thread(self._prefetch, events))
+            text = redact("\n".join(e.text for e in events))
+            sensitive = is_sensitive_hr_topic(text)
+            spaces = self.ws.live_knowledge_spaces
+            profile = self.ws.dingtalk.dws_profile
+            if not sensitive:
+                prefetch = asyncio.create_task(asyncio.to_thread(self._prefetch, events))
+                if self.live_kb and any(s.enabled for s in spaces):
+                    live_kb_task = asyncio.create_task(self.live_kb.prefetch(text, event.trust_zone))
             await asyncio.sleep(max(0, b.deadline - time.monotonic()))
-            context = await asyncio.wait_for(prefetch, 1.5)
+            live_deadline = time.monotonic() + 2.0
+            context = await asyncio.wait_for(prefetch, 1.5) if prefetch else {"blocks": []}
+            live_text = None
+            if live_kb_task:
+                done, _ = await asyncio.wait(
+                    [live_kb_task], timeout=max(0, live_deadline - time.monotonic())
+                )
+                if not done:
+                    live_kb_task.cancel()
+                elif not live_kb_task.cancelled() and live_kb_task.exception() is None:
+                    live_text = live_kb_task.result()
             if not await guard("silence_expire"):
                 return
             self._decision(b, "PROCEED", "NO_TAKEOVER")
@@ -222,14 +243,30 @@ class SilenceScheduler:
             if not route["routable"]:
                 return
             b.stage = "generate"
+            blocks = list(context["blocks"])
+            if spaces != self.ws.live_knowledge_spaces or profile != self.ws.dingtalk.dws_profile:
+                live_text = None
+            if live_text:
+                blocks.append({"id": "live_kb", "layer": "live_kb", "text": live_text[:4500]})
+            policy = self.ws.enterprise_context
+            allow_tools = (
+                policy.enabled
+                and not sensitive
+                and supports_ec(route["agent_id"], route["agent_protocol"])
+            )
             request = AgentRequest(
                 trace_id=event.trace_id,
                 model_role="reply",
                 agent_id=route["agent_id"],
                 workspace_id=event.workspace_id,
-                session=self.audit.hash(digest(*key, event.trust_zone)),
-                context_blocks=context["blocks"],
-                user_payload=redact("\n".join(e.text for e in events)),
+                # A subsequent turn must not inherit cloud excerpts via Agent history.
+                session=self.audit.hash(
+                    event.trace_id if live_text else digest(*key, event.trust_zone)
+                ),
+                context_blocks=blocks,
+                user_payload=text,
+                tool_policy="read_only" if allow_tools else "none",
+                mcp_policy=policy if allow_tools else None,
             )
             answer = await self.router.generate(request)
             if not current():
@@ -246,6 +283,8 @@ class SilenceScheduler:
             if answer.action != "reply":
                 self._decision(b, "SKIPPED", "AGENT_DECLINED")
                 return
+            if sensitive:
+                answer.reply_text = SENSITIVE_HR_REPLY
             if not await guard("pre_send"):
                 return
             current_route = self._route(event, b.id)
@@ -253,6 +292,12 @@ class SilenceScheduler:
                 return
             if current_route["agent_id"] != request.agent_id:
                 self._decision(b, "SKIPPED", "ROUTE_CHANGED")
+                return
+            if (
+                live_text
+                and (spaces != self.ws.live_knowledge_spaces or profile != self.ws.dingtalk.dws_profile)
+            ) or (allow_tools and policy != self.ws.enterprise_context):
+                self._decision(b, "SKIPPED", "KNOWLEDGE_CONFIG_CHANGED")
                 return
             if not self.policy.work_hours.active():
                 self._decision(b, "SKIPPED", "WORK_HOURS_OFF")
@@ -298,10 +343,14 @@ class SilenceScheduler:
                     }.get(b.stage, "CHECK_FAILED"),
                 )
         finally:
-            if prefetch and not prefetch.done():
-                prefetch.cancel()
+            tasks = [t for t in (prefetch, live_kb_task) if t]
+            for task in tasks:
+                if not task.done() and not task.cancelling():
+                    task.cancel()
             if current():
                 self.pending.pop(key)
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     async def shutdown(self):
         for batch in self.pending.values():
