@@ -54,6 +54,15 @@ def test_preferences_never_change_other_role_prompts(role, monkeypatch):
     assert "【本人沟通风格】" not in r.prompt()
 
 
+async def test_default_profile_does_not_reintroduce_reply_template(runtime):
+    runtime.router.generate = AsyncMock(return_value=AgentResponse(reply_text="几点？"))
+    await runtime.scheduler.inbound(runtime.simulator.make("周末一起吃饭吗？"), 0.01)
+    await asyncio.gather(*runtime.scheduler.tasks)
+    request = runtime.router.generate.await_args.args[0]
+    assert any(block["id"] == "boundaries" for block in request.context_blocks)
+    assert "请本人确认" not in request.prompt()
+
+
 async def test_scoped_sender_and_style_in_prefetch(runtime, tmp_path):
     vault = tmp_path / "vault"
     (vault / "people").mkdir(parents=True)

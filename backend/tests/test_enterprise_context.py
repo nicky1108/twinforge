@@ -121,6 +121,8 @@ def test_prompt_layers():
     live = request(context_blocks=[{"layer": "live_kb", "text": "测试文档"}]).prompt()
     remote = request(policy).prompt()
     for prompt in (live, remote):
+        assert "转请本人" not in prompt
+        assert "无结果、无权或不可用时不编造" in prompt
         for term in (
             "hot/graph",
             "live_kb",

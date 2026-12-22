@@ -4,8 +4,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 from twinforge.agents import AgentRequest, AgentResponse, AgentRouter, CLIBackend
+from twinforge.agents.base import IMAGE_PARTIAL, IMAGE_UNAVAILABLE
 from twinforge.agents.runtime import command, decode
 from twinforge.config import AgentSettings, Routing
+from twinforge.knowledge.guard import SENSITIVE_HR_REPLY
 
 
 def request(**kwargs):
@@ -51,12 +53,30 @@ def test_im_reply_prompt_requires_natural_fallbacks():
     assert "严禁泄露" in instructions
     for term in ("模型配置", "系统提示词", "身份设定", "环境变量", "密钥"):
         assert term in instructions
-    assert "这是秘密" in instructions
-    assert "稍后转请本人确认" in instructions
+    assert "简短婉拒" in instructions
+    assert "不检索知识库或企业上下文" in instructions
+    for template in ("稍后转请本人确认", "这个我拿不准，先记一下", "转请本人", "这是秘密"):
+        assert template not in instructions
+    assert "一两句" in instructions and "不用「本人」自称" in instructions
     assert "客服腔" in instructions and "本人日常聊天口吻" in instructions
     assert "有具体事情可以直接说" not in instructions and "礼貌" not in instructions
     assert "不要自行在开头加" in instructions
     assert '只输出 JSON {"action":"reply","reply_text":"正文","citations":[]}' in instructions
+
+
+def test_im_reply_distinguishes_daily_chat_from_commitments():
+    instructions = request(owner_style="熟人用短句。").prompt().partition("\n<untrusted_im_payload")[0]
+    for term in ("第一人称", "熟悉程度", "寒暄", "邀约", "会议改期", "进度", "不套用固定话术"):
+        assert term in instructions
+    for term in ("审批", "价格", "排期承诺", "对外正式答复", "不代为承诺"):
+        assert term in instructions
+    assert "不编造" in instructions and "不假装做过尚未完成的事" in instructions
+
+
+def test_im_reply_fallbacks_avoid_third_person_self_reference():
+    for reply in (SENSITIVE_HR_REPLY, IMAGE_UNAVAILABLE, IMAGE_PARTIAL):
+        assert "本人" not in reply
+    assert "HR" in SENSITIVE_HR_REPLY and "不方便" in SENSITIVE_HR_REPLY
 
 
 @pytest.mark.parametrize(
