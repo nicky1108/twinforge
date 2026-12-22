@@ -2338,3 +2338,55 @@ label.quick-owner {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+.image-previews,
+.attachment-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.image-previews {
+  margin: 0 0 12px;
+  gap: 12px;
+}
+.image-preview {
+  position: relative;
+  width: 72px;
+  background: var(--muted);
+  border-radius: 9px;
+  text-align: center;
+}
+.image-preview img {
+  display: block;
+  width: 100%;
+  height: 60px;
+  object-fit: contain;
+  border-radius: 9px;
+}
+.image-preview button {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  padding: 3px;
+  border-radius: 50%;
+  box-shadow: 0 1px 5px #19213525;
+}
+.attachment {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 7px;
+  padding: 4px 8px;
+  background: var(--tint);
+  color: var(--accent);
+  font-size: 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.attachment-badges {
+  margin-block: 3px;
+  max-width: 340px;
+}
+.media-summary {
+  margin-top: 4px;
+}

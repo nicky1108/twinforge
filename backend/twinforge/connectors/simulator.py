@@ -1,9 +1,15 @@
+import asyncio
+import base64
+import binascii
+import re
+import time
 from collections import deque
 from uuid import uuid4
 
 from twinforge.storage import now_ms
 
 from .base import (
+    AttachmentMeta,
     ConnectorCapabilities,
     ContentBlock,
     DeliveryReceipt,
@@ -11,6 +17,30 @@ from .base import (
     IMConnector,
     TrustZone,
 )
+from .images import ImageError, inspect_image, write_private
+
+
+def _decode_image(value, config):
+    match = re.match(r"data:image/[a-z0-9.+-]+;base64,", value, re.IGNORECASE)
+    if match:
+        value = value[match.end() :]
+    if len(value) > ((config.max_image_bytes + 2) // 3) * 4:
+        raise ValueError("图片超过单张大小上限")
+    try:
+        data = base64.b64decode(value, validate=True)
+    except (ValueError, binascii.Error):
+        raise ValueError("图片 Base64 编码无效") from None
+    try:
+        mime, width, height = inspect_image(data, config)
+    except ImageError as exc:
+        raise ValueError(
+            {
+                "EMPTY_FILE": "图片不能为空",
+                "TOO_LARGE": "图片超过单张大小上限",
+                "PIXEL_BOMB": "图片尺寸或像素数超出上限",
+            }.get(exc.code, "图片格式不支持或文件已损坏")
+        ) from None
+    return data, mime, width, height
 
 
 class Simulator(IMConnector):
@@ -18,10 +48,82 @@ class Simulator(IMConnector):
         super().__init__(workspace_id)
         self.history = deque(maxlen=300)
         self.connected = True
+        self._staged_media = {}
+
+    def stage_images(self, images, config):
+        if len(images) > config.max_images_per_message:
+            raise ValueError(f"每条消息最多附带 {config.max_images_per_message} 张图片")
+        staged, blocks = {}, []
+        for image in images:
+            key = uuid4().hex
+            meta = AttachmentMeta(source="simulator", media_ref=key, ref_type="simulator")
+            if not image.simulate_download_failure:
+                data, mime, w, h = _decode_image(image.data_base64, config)
+                meta.mime_type, meta.width, meta.height, meta.size_bytes = mime, w, h, len(data)
+                staged[key] = data
+            blocks.append(ContentBlock(kind="image", media_ref=key, attachment=meta))
+        loop = asyncio.get_running_loop()
+        for key, data in staged.items():
+            while len(self._staged_media) >= 64:
+                self._release(next(iter(self._staged_media)))
+            self._staged_media[key] = (
+                data,
+                time.monotonic() + 900,
+                loop.call_later(900, self._release, key),
+            )
+        return blocks
+
+    def _release(self, key):
+        entry = self._staged_media.pop(key, None)
+        if entry:
+            entry[2].cancel()
+
+    def release_media(self, events):
+        for event in events:
+            for block in event.image_blocks:
+                self._release(block.media_ref)
+
+    async def shutdown(self):
+        for key in list(self._staged_media):
+            self._release(key)
+        await super().shutdown()
+
+    async def download_media(self, event, block, directory):
+        entry = self._staged_media.get(block.media_ref)
+        if not entry or time.monotonic() >= entry[1]:
+            raise ImageError("DOWNLOAD_FAILED")
+        return write_private(directory, entry[0])
+
+    async def download_message_images(
+        self,
+        message_id,
+        conversation_id,
+        blocks,
+        directory,
+        *,
+        timeout_sec=20,
+        max_bytes=5 * 1024 * 1024,
+    ):
+        files = []
+        for block in blocks:
+            try:
+                files.append(await self.download_media(None, block, directory))
+            except ImageError as error:
+                files.append(error)
+        return files
+
+    def update_media(self, event):
+        for item in reversed(self.history):
+            if item["role"] == "inbound" and item["trace_id"] == event.trace_id:
+                item["attachments"] = event.media_summary()["items"]
+                break
 
     def capabilities(self):
         return ConnectorCapabilities(
-            personal_identity=True, supports_read_status=True, supports_unread_safe_history=True
+            personal_identity=True,
+            supports_media_download=True,
+            supports_read_status=True,
+            supports_unread_safe_history=True,
         )
 
     def make(
@@ -35,6 +137,7 @@ class Simulator(IMConnector):
         mention=True,
         action="inbound",
         is_read=False,
+        images=(),
     ):
         eid = event_id or uuid4().hex
         target = next(
@@ -64,7 +167,7 @@ class Simulator(IMConnector):
                 action, "message_received"
             ),
             trust_zone=TrustZone.INTERNAL_DM if conversation_type == "dm" else TrustZone.INTERNAL_GROUP,
-            blocks=[ContentBlock(text=text)] if text else [],
+            blocks=([ContentBlock(text=text)] if text else []) + list(images),
         )
 
     def observe(self, e):
@@ -78,6 +181,7 @@ class Simulator(IMConnector):
                 "conversation_id": e.conversation_id,
                 "message_id": e.message_id,
                 "text": e.text,
+                "attachments": e.media_summary()["items"],
                 "time": now_ms(),
                 "trace_id": e.trace_id,
             }

@@ -27,6 +27,11 @@ const { default: EnterpriseContextCard } = await vite.ssrLoadModule(
   "/src/EnterpriseContextCard.tsx",
 );
 
+const { ImageComposer, MediaSummary, checkImages, imageInput } = await vite.ssrLoadModule(
+  "/src/ImageAttachments.tsx",
+);
+const { reasons } = await vite.ssrLoadModule("/src/Dashboard.tsx");
+
 function cli(overrides) {
   const status = {
     platform: "dingtalk",
@@ -267,4 +272,66 @@ test("企业上下文回显策略与 OAuth 目录元数据，隐藏凭据", () =
     if (key === "needs_reauth")
       assert.match(html, /已过期.*请在本机终端重新授权/);
   }
+});
+
+test("模拟器可选多图，纯图片启用发送，空消息、超限和 SVG 受限", () => {
+  const props = { busy: false, group: false, send: async () => true };
+  const empty = render(ImageComposer, props);
+  assert.match(empty, /type="file".*image\/png.*multiple=""[\s\S]*添加图片/);
+  assert.match(empty, /button disabled="" class="primary"/);
+  const file = { type: "image/png", size: 2048 };
+  const preview = render(ImageComposer, { ...props, initialFiles: [file] });
+  assert.match(preview, /image-preview.*2 KB.*移除图片 1/);
+  assert.match(preview, /<button class="primary">/);
+  assert.doesNotThrow(() => checkImages([file]));
+  assert.throws(() => checkImages(Array(5).fill(file)), /最多/);
+  assert.throws(() => checkImages([{ ...file, size: 6 * 1024 ** 2 }]), /5 MB/);
+  assert.throws(() => checkImages([{ ...file, type: "image/svg+xml" }]), /请选择/);
+});
+
+test("模拟器仅在 MIME 为空时根据 HEIC 和 HEIF 扩展名补全上传类型", async () => {
+  const previous = globalThis.FileReader;
+  globalThis.FileReader = class {
+    async readAsDataURL(blob) {
+      const bytes = Buffer.from(await blob.arrayBuffer());
+      this.result = `data:${blob.type};base64,${bytes.toString("base64")}`;
+      this.onload();
+    }
+  };
+  try {
+    const bytes = Buffer.alloc(36);
+    bytes.writeUInt32BE(16, 0);
+    bytes.write("ftypheic", 4);
+    bytes.writeUInt32BE(20, 16);
+    bytes.write("ispe", 20);
+    bytes.writeUInt32BE(1, 28);
+    bytes.writeUInt32BE(1, 32);
+    for (const ext of ["HEIC", "heif"]) {
+      const file = new File([bytes], "sample." + ext);
+      assert.doesNotThrow(() => checkImages([file]));
+      const mime = "image/" + ext.toLowerCase();
+      assert.deepEqual(await imageInput(file), {
+        mime_type: mime,
+        data_base64: `data:${mime};base64,${bytes.toString("base64")}`,
+      });
+    }
+    assert.throws(() => checkImages([new File([bytes], "other.png")]), /请选择/);
+    const wrong = new File([bytes], "other.heic", { type: "image/svg+xml" });
+    assert.throws(() => checkImages([wrong]), /请选择/);
+  } finally {
+    if (previous === undefined) delete globalThis.FileReader;
+    else globalThis.FileReader = previous;
+  }
+});
+
+test("审计图片摘要只展示元信息与降级原因", () => {
+  const html = render(MediaSummary, { json: JSON.stringify({
+    items: [{ mime_type: "image/png", width: 8, height: 8, size_bytes: 500,
+      status: "ready", data_base64: "private-data", media_ref: "private-ref" }],
+  }) });
+  assert.match(html, /1 张图片.*image\/png.*1 KB.*8×8.*已就绪/);
+  assert.doesNotMatch(html, /base64|private-/);
+  assert.equal(render(MediaSummary, { json: "invalid" }), "");
+  assert.match(reasons.MEDIA_PARTIAL, /部分图片/);
+  assert.match(reasons.MEDIA_DEGRADED, /图片未能读取/);
 });

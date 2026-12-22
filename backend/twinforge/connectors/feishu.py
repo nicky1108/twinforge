@@ -4,6 +4,7 @@ import hmac
 import importlib.util
 import json
 import os
+import secrets
 import sys
 from urllib.parse import quote
 
@@ -15,21 +16,30 @@ from twinforge.config import FeishuConfig
 
 from .base import (
     ConnectorCapabilities,
-    ContentBlock,
     DeliveryReceipt,
     EventEnvelope,
     IMConnector,
     fresh,
     timestamp,
 )
-from .cli_manager import cli_subprocess_env, real_user_home, resolve_cli_binary, run_cli_json
+from .cli_manager import (
+    AUTH_FAILURE,
+    cli_subprocess_env,
+    download_auth_failed,
+    real_user_home,
+    resolve_cli_binary,
+    run_cli_json,
+)
+from .image_content import feishu_blocks
+from .images import ImageError, downloaded_images, read_private
 
 API = "https://open.feishu.cn/open-apis"
 
 
 class FeishuConnector(IMConnector):
-    def __init__(self, workspace_id="default", config=None):
+    def __init__(self, workspace_id="default", config=None, *, media=None):
         super().__init__(workspace_id, config or FeishuConfig())
+        self.media = media
 
         self.set_cli_runtime()
 
@@ -39,13 +49,13 @@ class FeishuConnector(IMConnector):
         self._cli_identities = tuple(identities)
         self._cli_identity = identity
 
-    async def _run_cli(self, *args, cwd=None):
+    async def _run_cli(self, *args, cwd=None, timeout=15):
         exe = self._binary_path or resolve_cli_binary("lark-cli") or "lark-cli"
         as_args = ["--as", self._cli_identity] if self._cli_identity in ("bot", "user") else []
         return await run_cli_json(
             [exe, *args, *as_args, "--format", "json"],
             self._env or cli_subprocess_env(real_user_home()),
-            timeout=15,
+            timeout=timeout,
             cwd=cwd,
         )
 
@@ -56,7 +66,7 @@ class FeishuConnector(IMConnector):
                 bot_identity="bot" in self._cli_identities or not self._cli_identities,
                 supports_unread_safe_history=True,
                 supports_quote_reply=True,
-                supports_media_download=False,
+                supports_media_download=True,
             )
         return ConnectorCapabilities(
             supports_unread_safe_history=bool(self.config.get("owner_id")), supports_media_download=True
@@ -109,16 +119,14 @@ class FeishuConnector(IMConnector):
         sender = event.get("sender", {})
         sid = sender.get("sender_id", {}).get("open_id") or ("operator" if recall else "")
         raw = m.get("content") or {}
-        content = json.loads(raw) if isinstance(raw, str) else raw
-        text = content.get("text", "")
+        blocks = feishu_blocks(
+            raw, m.get("message_type") or "", m["message_id"], self.config.mode == "cli"
+        )
+        text = " ".join(b.text for b in blocks)
         mentions = m.get("mentions") or []
         ids = {self.config.get("owner_id"), self.config.get("bot_id")} - {""}
         at = any(i.get("id", {}).get("open_id") in ids for i in mentions)
         group = m.get("chat_type") == "group"
-        block_type = {"text": "text", "image": "image", "audio": "voice"}.get(
-            m.get("message_type"), "unsupported"
-        )
-        media_key = content.get("image_key") if block_type == "image" else content.get("file_key")
         return EventEnvelope(
             platform="feishu",
             connector_id="feishu",
@@ -137,7 +145,7 @@ class FeishuConnector(IMConnector):
             trust_zone=("internal_group" if group else "internal_dm")
             if self.config.internal
             else "external",
-            blocks=[ContentBlock(kind=block_type, text=text, media_ref=media_key)],
+            blocks=blocks,
         )
 
     def parse_cli(self, line):
@@ -154,19 +162,14 @@ class FeishuConnector(IMConnector):
         sid = open_id(data.get("sender_id") or sender.get("id") or sender.get("sender_id"))
         mid = data.get("message_id") or data.get("id")
         raw = data.get("content") or (data.get("body") or {}).get("content") or ""
-        if isinstance(raw, str) and raw.lstrip().startswith("{"):
-            try:
-                raw = json.loads(raw)
-            except ValueError:
-                pass
-        text = raw.get("text", "") if isinstance(raw, dict) else str(raw)
+        blocks = feishu_blocks(
+            raw, data.get("message_type") or data.get("msg_type") or "text", mid, True
+        )
+        text = " ".join(b.text for b in blocks)
         mentions = {open_id(m.get("id")) for m in data.get("mentions") or []}
         owner = self.config.get("owner_id")
         ids = {owner, self.config.get("bot_id")} - {""}
         group = data.get("chat_type") == "group"
-        kind = {"text": "text", "post": "text", "image": "image", "audio": "voice"}.get(
-            data.get("message_type") or data.get("msg_type") or "text", "unsupported"
-        )
         return EventEnvelope(
             platform="feishu",
             connector_id="feishu",
@@ -181,7 +184,7 @@ class FeishuConnector(IMConnector):
             is_bot=(data.get("sender_type") or sender.get("sender_type")) in ("app", "bot"),
             is_mention_owner=bool(ids & mentions),
             is_mention_all="@_all" in text or "@_all" in mentions or "all" in mentions,
-            blocks=[ContentBlock(kind=kind, text=text)],
+            blocks=blocks,
             occurred_at_ms=timestamp(data.get("create_time"), data.get("timestamp")),
             trust_zone=("internal_group" if group else "internal_dm")
             if self.config.internal
@@ -281,19 +284,40 @@ class FeishuConnector(IMConnector):
                 for item in items
             ]
 
-    async def download_media(self, event, block, directory):
-        if self.config.mode == "cli":
-            raise ValueError("飞书 CLI 不支持下载媒体")
+    async def _cli_download(self, *args, directory, timeout):
+        try:
+            result = await self._run_cli("im", *args, cwd=directory, timeout=timeout)
+        except FileNotFoundError:
+            raise ImageError("CLI_UNAVAILABLE") from None
+        except RuntimeError as exc:
+            if AUTH_FAILURE.search(str(exc)):
+                raise ImageError("AUTH_REQUIRED") from None
+            raise ImageError("DOWNLOAD_FAILED") from None
+        if isinstance(result, dict):
+            if download_auth_failed(result):
+                raise ImageError("AUTH_REQUIRED")
+            if (
+                result.get("error")
+                or result.get("code") not in (None, 0, "0")
+                or result.get("success") is False
+            ):
+                raise ImageError("DOWNLOAD_FAILED")
+            return result.get("data") or result
+        return {}
+
+    async def _download_openapi(self, message_id, block, directory, max_bytes, timeout):
+        if not block.media_ref:
+            raise ImageError("DOWNLOAD_FAILED")
         uri = (
             API
             + "/im/v1/messages/"
-            + quote(event.message_id, safe="")
+            + quote(message_id, safe="")
             + "/resources/"
             + quote(block.media_ref, safe="")
         )
-        target = directory / ("input.opus" if block.kind == "voice" else "input.img")
+        target = directory / (secrets.token_hex(8) + (".opus" if block.kind == "voice" else ".img"))
         async with (
-            httpx.AsyncClient(timeout=10) as client,
+            httpx.AsyncClient(timeout=timeout) as client,
             client.stream(
                 "GET",
                 uri,
@@ -301,13 +325,127 @@ class FeishuConnector(IMConnector):
                 params={"type": "file" if block.kind == "voice" else "image"},
             ) as res,
         ):
+            if res.status_code in (401, 403):
+                raise ImageError("AUTH_REQUIRED")
             res.raise_for_status()
-            with target.open("xb") as handle:
+            with os.fdopen(
+                os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb"
+            ) as handle:
                 async for chunk in res.aiter_bytes():
-                    if handle.tell() + len(chunk) > 8 * 1024 * 1024:
-                        raise ValueError("媒体过大")
+                    if handle.tell() + len(chunk) > max_bytes:
+                        raise ImageError("TOO_LARGE")
                     handle.write(chunk)
         return target
+
+    async def download_media(self, event, block, directory, *, max_bytes=8 * 1024 * 1024):
+        if self.config.mode != "cli":
+            return await self._download_openapi(event.message_id, block, directory, max_bytes, 10)
+        if block.kind == "image":
+            paths = await self.download_message_images(
+                event.message_id, event.conversation_id, [block], directory, max_bytes=max_bytes
+            )
+            return paths[0]
+        await self._cli_download(
+            "+messages-resources-download",
+            "--message-id",
+            event.message_id,
+            "--file-key",
+            block.media_ref,
+            "--type",
+            "file",
+            "--output",
+            "./input.opus",
+            directory=directory,
+            timeout=15,
+        )
+        return directory / "input.opus"
+
+    async def download_message_images(
+        self,
+        message_id,
+        conversation_id,
+        blocks,
+        directory,
+        *,
+        timeout_sec=20,
+        max_bytes=5 * 1024 * 1024,
+    ):
+        paths = []
+        if self.config.mode != "cli":
+            for block in blocks:
+                try:
+                    paths.append(
+                        await self._download_openapi(
+                            message_id, block, directory, max_bytes, timeout_sec
+                        )
+                    )
+                except ImageError as error:
+                    paths.append(error)
+                except PermissionError:
+                    paths.append(ImageError("AUTH_REQUIRED"))
+                except httpx.TimeoutException:
+                    paths.append(ImageError("TIMEOUT"))
+                except (OSError, httpx.HTTPError, KeyError, ValueError):
+                    paths.append(ImageError("DOWNLOAD_FAILED"))
+            return paths
+
+        if all(b.media_ref for b in blocks):
+            (directory / "downloads").mkdir(mode=0o700)
+            for i, block in enumerate(blocks):
+                output = f"./downloads/img-{i}.bin"
+                try:
+                    data = await self._cli_download(
+                        "+messages-resources-download",
+                        "--message-id",
+                        message_id,
+                        "--file-key",
+                        block.media_ref,
+                        "--type",
+                        "image",
+                        "--output",
+                        output,
+                        directory=directory,
+                        timeout=timeout_sec,
+                    )
+                    saved = data.get("saved_path") if isinstance(data, dict) else None
+                    found = downloaded_images(
+                        directory,
+                        "downloads",
+                        max_bytes,
+                        saved=saved or output,
+                        limits=self.media,
+                        exclude=paths,
+                    )
+                    paths.append(found[0])
+                except (ValueError, RuntimeError, OSError) as exc:
+                    if isinstance(exc, ImageError) and exc.code in ("AUTH_REQUIRED", "CLI_UNAVAILABLE"):
+                        raise
+                    paths.append(ImageError("DOWNLOAD_FAILED"))
+            if not any(isinstance(p, ImageError) for p in paths):
+                return paths
+        try:
+            await self._cli_download(
+                "+messages-mget",
+                "--message-ids",
+                message_id,
+                "--download-resources",
+                directory=directory,
+                timeout=timeout_sec,
+            )
+            recovered = downloaded_images(directory, "lark-im-resources", max_bytes, limits=self.media)
+            if paths:
+                # Keep direct successes at their original indices even when mget returns a subset.
+                def fingerprint(path):
+                    return hashlib.sha256(read_private(path, directory, max_bytes)).digest()
+
+                known = {fingerprint(p) for p in paths if not isinstance(p, ImageError)}
+                missing = iter(p for p in recovered if fingerprint(p) not in known)
+                return [next(missing, p) if isinstance(p, ImageError) else p for p in paths]
+            return recovered
+        except (OSError, RuntimeError, ValueError):
+            if paths and any(not isinstance(p, ImageError) for p in paths):
+                return paths
+            raise
 
     async def send_reply(self, message):
         if self.config.mode == "cli":

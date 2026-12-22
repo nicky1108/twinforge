@@ -1,19 +1,28 @@
 """A single event loop owns the batch map. No await between the last guard and dispatch."""
 
 import asyncio
+import re
 import time
 from dataclasses import dataclass, field
 from uuid import uuid4
 
 from twinforge.agents import AgentRequest
+from twinforge.agents.base import IMAGE_PARTIAL, IMAGE_UNAVAILABLE
 from twinforge.config import digest
 from twinforge.connectors.base import BADGE, OutboundMessage, filter_reason
-from twinforge.connectors.media import prepare
+from twinforge.connectors.media import prepare_images, prepare_voice
 from twinforge.knowledge import is_sensitive_hr_topic
 from twinforge.knowledge.enterprise_context import supports_ec
 from twinforge.knowledge.guard import SENSITIVE_HR_REPLY
 from twinforge.privacy import redact
 from twinforge.storage import now_ms
+
+# Match the image signatures used on the wire (PNG, JPEG, GIF87a/89a and RIFF/WebP).
+# Long document URLs and filesystem paths alone are not evidence of a payload echo.
+_IMAGE_ECHO = re.compile(
+    r"\.media-scratch|(?<![A-Za-z0-9/_-])[0-9a-f]{16}\.(?:jpg|png|gif|webp)\b|(?i:data:image/)"
+    r"|(?:iVBORw0KGgo|(?<![A-Za-z0-9._/-])/9j/|R0lGOD[dl]h|UklGR[A-Za-z0-9+/]{6}XRUJQ)[A-Za-z0-9+/]{16}"
+)
 
 
 @dataclass
@@ -54,6 +63,7 @@ class SilenceScheduler:
 
     def cancel_conversation(self, key, reason):
         if batch := self.pending.pop(key, None):
+            self.connectors.get(key[0]).release_media(batch.events)
             if batch.task and batch.task is not asyncio.current_task():
                 batch.task.cancel()
             self._decision(
@@ -78,6 +88,7 @@ class SilenceScheduler:
             if event.message_id != mid:
                 continue
             self.audit.decision(event, b.stage, "ABORTED_RECALLED", "RECALLED", b.id)
+            self.connectors.get(key[0]).release_media([event])
             b.events.remove(event)
             b.task.cancel()
             if not b.events:
@@ -188,6 +199,53 @@ class SilenceScheduler:
             text, last.sender_display_name, zone=last.trust_zone, knowledge=chunks
         )
 
+    def _update_media(self, conn, events):
+        for event in events:
+            if event.has_images:
+                self.audit.update_event_media(event)
+                if event.platform == "simulator":
+                    conn.update_media(event)
+
+    def _image_reply(self, b, conn, batch, answer, text):
+        images = batch.context
+        degraded = not images.ready_count
+        partial = bool(images.failed_count or images.truncated_count)
+        if len(batch.summaries) < images.ready_count and answer.diagnostics.get("image_delivery") in (
+            "degraded",
+            "degraded_unsupported",
+            "text_summary",
+        ):
+            # Duplicate attachments share an index and the same validated summary.
+            degraded = not batch.summaries
+            for _, block in batch.entries:
+                meta = block.attachment
+                if (
+                    meta.status in ("ready", "converted")
+                    and batch.indices.get(meta.attachment_id) not in batch.summaries
+                ):
+                    meta.status = "unsupported"
+                    meta.error_code = "BACKEND_NO_IMAGE_SUPPORT"
+            self._update_media(conn, b.events)
+            if degraded or not partial:
+                reason = "MEDIA_DEGRADED" if degraded else "MEDIA_PARTIAL"
+                self.audit.decision(b.events[-1], "media", "PROCEED", reason, b.id)
+            partial = not degraded
+        # Never relay an echoed transport payload or a scratch filename, even from a model.
+        reply = answer.reply_text
+        if _IMAGE_ECHO.search(reply):
+            return IMAGE_UNAVAILABLE
+        # A provider can overlook the instruction to mention unreadable pictures.
+        if not (degraded or partial):
+            return reply
+        if degraded and not text.strip():
+            return IMAGE_UNAVAILABLE
+        if re.search(r"重发|重新发|文字|描述", reply) and re.search(
+            r"没能|未能|无法|没看|未读|看不|未看", reply
+        ):
+            return reply
+        hint = IMAGE_UNAVAILABLE if degraded else IMAGE_PARTIAL
+        return reply[: 7999 - len(hint)] + " " + hint
+
     async def _run(self, key, b):
         events = b.events.copy()
         event = events[-1]
@@ -212,7 +270,11 @@ class SilenceScheduler:
                 return
             self._decision(b, "QUEUED", "WINDOW_RESET" if len(events) > 1 else "WINDOW_STARTED")
             b.stage = "media"
-            if not await prepare(events, conn, self.ws.media, self.audit.folder):
+            try:
+                voice_ready = await prepare_voice(events, conn, self.ws.media, self.audit.folder)
+            except (OSError, ValueError, RuntimeError):
+                voice_ready = False
+            if not voice_ready:
                 self._decision(b, "SKIPPED", "MEDIA_UNAVAILABLE")
                 return
             b.stage = "silence"
@@ -222,7 +284,7 @@ class SilenceScheduler:
             profile = self.ws.dingtalk.dws_profile
             if not sensitive:
                 prefetch = asyncio.create_task(asyncio.to_thread(self._prefetch, events))
-                if self.live_kb and any(s.enabled for s in spaces):
+                if text.strip() and self.live_kb and any(s.enabled for s in spaces):
                     live_kb_task = asyncio.create_task(self.live_kb.prefetch(text, event.trust_zone))
             await asyncio.sleep(max(0, b.deadline - time.monotonic()))
             live_deadline = time.monotonic() + 2.0
@@ -242,33 +304,72 @@ class SilenceScheduler:
             route = self._route(event, b.id)
             if not route["routable"]:
                 return
-            b.stage = "generate"
-            blocks = list(context["blocks"])
-            if spaces != self.ws.live_knowledge_spaces or profile != self.ws.dingtalk.dws_profile:
-                live_text = None
-            if live_text:
-                blocks.append({"id": "live_kb", "layer": "live_kb", "text": live_text[:4500]})
-            policy = self.ws.enterprise_context
-            allow_tools = (
-                policy.enabled
-                and not sensitive
-                and supports_ec(route["agent_id"], route["agent_protocol"])
-            )
-            request = AgentRequest(
-                trace_id=event.trace_id,
-                model_role="reply",
-                agent_id=route["agent_id"],
-                workspace_id=event.workspace_id,
-                # A subsequent turn must not inherit cloud excerpts via Agent history.
-                session=self.audit.hash(
-                    event.trace_id if live_text else digest(*key, event.trust_zone)
-                ),
-                context_blocks=blocks,
-                user_payload=text,
-                tool_policy="read_only" if allow_tools else "none",
-                mcp_policy=policy if allow_tools else None,
-            )
-            answer = await self.router.generate(request)
+            b.stage = "media"
+            async with prepare_images(
+                [] if sensitive else events, conn, self.ws.media, self.audit.folder
+            ) as batch:
+                if (
+                    batch.images
+                    and self.ws.media.image_to_text
+                    and not self.hosting.supports_image_prompt(route["agent_id"])
+                ):
+                    await batch.summarize(self.ws.media)
+                if not current():
+                    return
+                if batch.entries:
+                    # Both binding and retrieval policy can change during a download.
+                    active = self._route(event, b.id)
+                    if not active["routable"]:
+                        return
+                    if active["agent_id"] != route["agent_id"]:
+                        self._decision(b, "SKIPPED", "ROUTE_CHANGED")
+                        return
+                    sensitive = sensitive or any(
+                        is_sensitive_hr_topic(t) for t in batch.summaries.values()
+                    )
+                blocks = [] if sensitive else list(context["blocks"])
+                if (
+                    sensitive
+                    or spaces != self.ws.live_knowledge_spaces
+                    or profile != self.ws.dingtalk.dws_profile
+                ):
+                    live_text = None
+                if live_text:
+                    blocks.append({"id": "live_kb", "layer": "live_kb", "text": live_text[:4500]})
+                policy = self.ws.enterprise_context
+                allow_tools = (
+                    policy.enabled
+                    and not sensitive
+                    and supports_ec(route["agent_id"], route["agent_protocol"])
+                )
+                images = batch.context
+                if images:
+                    self._update_media(conn, events)
+                    if not images.ready_count:
+                        self._decision(b, "PROCEED", "MEDIA_DEGRADED")
+                    elif images.failed_count or images.truncated_count:
+                        self._decision(b, "PROCEED", "MEDIA_PARTIAL")
+                b.stage = "generate"
+                request = AgentRequest(
+                    trace_id=event.trace_id,
+                    model_role="reply",
+                    agent_id=route["agent_id"],
+                    workspace_id=event.workspace_id,
+                    # A subsequent turn must not inherit cloud excerpts, pixels or temporary paths.
+                    session=self.audit.hash(
+                        event.trace_id
+                        if live_text or any(e.has_images for e in events)
+                        else digest(*key, event.trust_zone)
+                    ),
+                    context_blocks=blocks,
+                    user_payload=batch.payload(events) if images and not sensitive else text,
+                    tool_policy="read_only" if allow_tools else "none",
+                    mcp_policy=policy if allow_tools else None,
+                    images=[] if sensitive else batch.images,
+                    image_context=None if sensitive else images,
+                    scratch_ttl_sec=self.ws.media.scratch_ttl_sec,
+                )
+                answer = await self.router.generate(request)
             if not current():
                 return
             if request.agent_id == "qwenwork-ma" and answer.reason_code in (
@@ -285,6 +386,8 @@ class SilenceScheduler:
                 return
             if sensitive:
                 answer.reply_text = SENSITIVE_HR_REPLY
+            elif images:
+                answer.reply_text = self._image_reply(b, conn, batch, answer, text)
             if not await guard("pre_send"):
                 return
             current_route = self._route(event, b.id)
@@ -304,6 +407,7 @@ class SilenceScheduler:
                 return
             # Dispatch is deliberately outside the cancellable queue. Persist the key first.
             self.pending.pop(key)
+            conn.release_media(events)
             idem = digest("out", b.id, "1")
             if not self.audit.reserve(event, b.id, idem, answer):
                 return
@@ -348,12 +452,14 @@ class SilenceScheduler:
                 if not task.done() and not task.cancelling():
                     task.cancel()
             if current():
+                conn.release_media(events)
                 self.pending.pop(key)
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
     async def shutdown(self):
-        for batch in self.pending.values():
+        for key, batch in self.pending.items():
+            self.connectors.get(key[0]).release_media(batch.events)
             self._decision(batch, "SKIPPED", "SHUTDOWN")
         for task in self.tasks:
             task.cancel()

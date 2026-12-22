@@ -17,7 +17,16 @@ from .base import (
     fresh,
     timestamp,
 )
-from .cli_manager import cli_subprocess_env, real_user_home, resolve_cli_binary, run_cli_json
+from .cli_manager import (
+    AUTH_FAILURE,
+    cli_subprocess_env,
+    download_auth_failed,
+    real_user_home,
+    resolve_cli_binary,
+    run_cli_json,
+)
+from .image_content import ding_blocks
+from .images import ImageError, downloaded_images
 
 UNREAD_LIMIT = 100
 
@@ -72,8 +81,9 @@ class DingTalkConnector(IMConnector):
     # The conversation list can lag an incoming event. Explicit signals still apply immediately.
     read_status_delay_ms = 2_000
 
-    def __init__(self, workspace_id="default", config=None):
+    def __init__(self, workspace_id="default", config=None, *, media=None):
         super().__init__(workspace_id, config or DingConfig())
+        self.media = media
         self.set_cli_runtime()
 
     def set_cli_runtime(self, binary_path=None, env=None):
@@ -157,31 +167,24 @@ class DingTalkConnector(IMConnector):
             or data.get("eventId")
             or (mid if action == "message_received" else f"{action}:{mid}")
         )
-        typ = str(
-            data.get("msgtype") or data.get("message_type") or data.get("msgType") or "text"
-        ).lower()
-        media_id = data.get("media_id") or data.get("mediaId")
-        if isinstance(data.get("content"), dict):
-            media_id = media_id or data["content"].get("mediaId")
-        block_kind = {"voice": "voice", "audio": "voice", "picture": "image", "image": "image"}.get(typ)
-        if not media_id or self.config.mode != "dws":
-            block_kind = None
-        blocks = [
-            ContentBlock(
-                kind=block_kind or ("text" if typ in ("text", "markdown", "1") else "unsupported"),
-                text="" if block_kind else content(data),
-                media_ref=media_id if block_kind else None,
-                raw_type=typ,
-            )
-        ]
+        dws = self.config.mode == "dws"
+        blocks = ding_blocks(data, mid, dws)
         if quote := data.get("quoted_message"):
+            qid = quote.get("message_id") or quote.get("messageId")
+            parts = ding_blocks(quote, qid, dws, "quote")
+            caption = "".join(p.text for p in parts)
             blocks.append(
                 ContentBlock(
                     kind="quote",
-                    text="[引用] " + content(quote),
-                    quoted_message_id=quote.get("message_id"),
+                    text="[引用] "
+                    + (
+                        caption or "[图片]" if any(p.kind == "image" for p in parts) else content(quote)
+                    ),
+                    quoted_message_id=qid,
                 )
             )
+            if not self.media or self.media.include_quoted_images:
+                blocks.extend(p for p in parts if p.kind == "image" and (qid or p.media_ref))
         if items := data.get("forward_messages"):
             blocks.append(
                 ContentBlock(
@@ -190,6 +193,12 @@ class DingTalkConnector(IMConnector):
                     forward_items=items,
                 )
             )
+            if self.media and self.media.include_forward_images:
+                for item in items:
+                    if fid := item.get("message_id"):
+                        blocks.extend(
+                            p for p in ding_blocks(item, fid, dws, "forward") if p.kind == "image"
+                        )
         return EventEnvelope(
             platform="dingtalk",
             connector_id="dingtalk",
@@ -244,10 +253,12 @@ class DingTalkConnector(IMConnector):
         if self.config.enabled and self.config.mode == "webhook":
             self.connected = bool(self.config.get("signing_secret"))
 
-    async def _run(self, *args, cwd=None):
+    async def _run(self, *args, cwd=None, timeout=10):
         result = await run_cli_json(
-            self.command("chat", *args, "-f", "json"), self._cli_env(), timeout=10, cwd=cwd
+            self.command("chat", *args, "-f", "json"), self._cli_env(), timeout=timeout, cwd=cwd
         )
+        if cwd is not None and download_auth_failed(result):
+            raise RuntimeError("未登录")
         if not isinstance(result, dict) or result.get("success") is False or result.get("error"):
             raise RuntimeError("dws 返回错误")
         return result.get("data", result)
@@ -305,6 +316,68 @@ class DingTalkConnector(IMConnector):
         if len(files) != 1:
             raise ValueError("无法确定媒体文件")
         return files[0]
+
+    async def download_message_images(
+        self,
+        message_id,
+        conversation_id,
+        blocks,
+        directory,
+        *,
+        timeout_sec=20,
+        max_bytes=5 * 1024 * 1024,
+    ):
+        if self.config.mode != "dws":
+            raise NotImplementedError
+
+        async def download(*args):
+            try:
+                await self._run(*args, cwd=directory, timeout=timeout_sec)
+            except FileNotFoundError:
+                raise ImageError("CLI_UNAVAILABLE") from None
+            except RuntimeError as exc:
+                if AUTH_FAILURE.search(str(exc)):
+                    raise ImageError("AUTH_REQUIRED") from None
+                raise
+
+        output = "downloads"
+        if len(blocks) == 1 and blocks[0].media_ref:
+            try:
+                await download(
+                    "+messages-resource-download",
+                    "--type",
+                    "mediaId",
+                    "--resource-id",
+                    blocks[0].media_ref,
+                    "--message-id",
+                    message_id,
+                    "--open-conversation-id",
+                    conversation_id,
+                    "--output",
+                    "./downloads/",
+                )
+                return downloaded_images(directory, output, max_bytes, limits=self.media)
+            except (OSError, RuntimeError, ValueError) as exc:
+                if isinstance(exc, ImageError) and exc.code in (
+                    "TOO_LARGE",
+                    "PIXEL_BOMB",
+                    "AUTH_REQUIRED",
+                    "CLI_UNAVAILABLE",
+                ):
+                    raise
+                output = "downloads-fallback"
+        await download(
+            "+messages-mget",
+            "--msg-ids",
+            message_id,
+            "--download-resources",
+            "--output-dir",
+            "./" + output,
+            "--overwrite",
+            "--no-reactions",
+            "--no-threads",
+        )
+        return downloaded_images(directory, output, max_bytes, limits=self.media)
 
     async def send_reply(self, message):
         e = message.event

@@ -39,7 +39,10 @@ import {
   useData,
 } from "./ui";
 
+import { MediaSummary } from "./ImageAttachments";
+
 type Row = {
+  media_meta_json?: string | null;
   id: number;
   trace_id: string;
   created_at_ms: number;
@@ -79,7 +82,9 @@ const statuses: Record<string, string> = {
   needs_improvement: "需改进",
   edited: "已修改",
 };
-const reasons: Record<string, string> = {
+export const reasons: Record<string, string> = {
+  MEDIA_PARTIAL: "部分图片读取失败（已降级处理）",
+  MEDIA_DEGRADED: "图片未能读取（已降级礼貌回复）",
   UNBOUND_CONNECTOR: "连接器未绑定 Agent",
   BOUND_AGENT_NOT_RUNNING: "绑定 Agent 未启动",
   MA_ACTION_REQUIRED: "千问办公 MA 请求人工确认（未自动外发）",
@@ -236,6 +241,7 @@ function AuditLog({ data, refresh }: { data: Audit; refresh: () => void }) {
                         : tab === "decisions"
                           ? reasons[r.reason_code] || r.reason_code
                           : names[r.agent_profile] || "回复反馈"}
+                      {tab === "events" && <MediaSummary json={r.media_meta_json} />}
                     </td>
                     <td>
                       <Tag
@@ -282,6 +288,7 @@ function AuditLog({ data, refresh }: { data: Audit; refresh: () => void }) {
               <Copy size={15} />
               {row.trace_id}
             </button>
+            <MediaSummary json={data.events.find((e) => e.trace_id === row.trace_id)?.media_meta_json} />
             {data.decisions
               .filter(
                 (d) =>

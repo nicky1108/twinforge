@@ -651,7 +651,7 @@ async def test_lark_messages(tmp_path, monkeypatch):
     monkeypatch.setenv("FEISHU_OWNER_ID", "me")
     conn = FeishuConnector(config=FeishuConfig(mode="cli"))
     conn.set_cli_runtime(identities=["user"])
-    assert conn.capabilities().personal_identity and not conn.capabilities().supports_media_download
+    assert conn.capabilities().personal_identity and conn.capabilities().supports_media_download
     for mid in ("me", {"open_id": "me"}):
         e = conn.parse_cli(
             {**MESSAGE, "chat_type": "group", "mentions": [{"id": mid}], "content": '{"text":"测试"}'}

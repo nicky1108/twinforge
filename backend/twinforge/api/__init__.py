@@ -41,7 +41,15 @@ class WorkspaceInput(Config):
     vault_path: Path | None = None
 
 
+class SimulatorImageInput(Config):
+    data_base64: str = Field("", max_length=12_000_000, repr=False, exclude=True)
+    mime_type: str | None = Field(None, max_length=64)
+    filename: str = Field("", max_length=128)
+    simulate_download_failure: bool = False
+
+
 class Simulation(Config):
+    images: list[SimulatorImageInput] = Field(default_factory=list, max_length=8)
     conversation_id: str = Field("demo-dm", min_length=1, max_length=128)
     conversation_type: Literal["dm", "group"] = "dm"
     sender_id: str = Field("guest", min_length=1, max_length=128)
@@ -159,6 +167,19 @@ def create_app(home: Path | None = None):
     async def protect(request: Request, call_next):
         if not same_host(request):
             return JSONResponse({"detail": "仅允许同源访问"}, 403)
+        if request.url.path.startswith("/api/simulator/"):
+            limit = 20 * 1024 * 1024
+            length = request.headers.get("content-length", "0")
+            if not length.isdecimal() or len(length) > 12 or int(length) > limit:
+                return JSONResponse({"detail": "模拟器请求不能超过 20 MiB"}, 413)
+            chunks, size = [], 0
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > limit:
+                    return JSONResponse({"detail": "模拟器请求不能超过 20 MiB"}, 413)
+                chunks.append(chunk)
+            # BaseHTTPMiddleware replays the cached body to FastAPI, including chunked uploads.
+            request._body = b"".join(chunks)
         if (
             request.method in ("POST", "PUT", "PATCH")
             and request.headers.get("content-type", "").split(";")[0] != "application/json"
@@ -174,6 +195,10 @@ def create_app(home: Path | None = None):
     @app.exception_handler(RequestValidationError)
     @app.exception_handler(ValidationError)
     async def validation(request, exc):
+        if request.url.path.startswith("/api/simulator/") and any(
+            "images" in error["loc"] for error in exc.errors()
+        ):
+            return JSONResponse({"detail": "请检查图片数量、编码和大小"}, 400)
         return JSONResponse({"detail": "参数格式不正确，请检查输入及凭据引用"}, 422)
 
     @app.exception_handler(HostingError)
@@ -352,10 +377,19 @@ def create_app(home: Path | None = None):
     async def simulate(
         action: Literal["inbound", "reply", "read", "recall"], body: Simulation, r: Local
     ):
-        if action == "inbound" and not body.text.strip():
-            raise ValueError("请输入消息")
-        e = r.simulator.make(**body.model_dump(exclude={"silence_sec"}), action=action)
-        return await r.scheduler.inbound(e, body.silence_sec)
+        if action == "inbound" and not body.text.strip() and not body.images:
+            raise ValueError("请输入消息或附带图片")
+        if action != "inbound" and body.images:
+            raise ValueError("仅入站消息可以附带图片")
+        e = r.simulator.make(**body.model_dump(exclude={"silence_sec", "images"}), action=action)
+        e.blocks.extend(r.simulator.stage_images(body.images, r.ws.media))
+        result = None
+        try:
+            result = await r.scheduler.inbound(e, body.silence_sec)
+            return result
+        finally:
+            if not result or result["status"] != "pending":
+                r.simulator.release_media([e])
 
     @app.get("/api/simulator/history")
     async def history(r: Local, conversation_id: str = "demo-dm"):

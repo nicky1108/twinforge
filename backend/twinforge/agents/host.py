@@ -891,6 +891,10 @@ class AgentHostManager:
             self._set_error(aid, "")
         return result
 
+    def supports_image_prompt(self, aid):
+        handle = self._handles.get(aid)
+        return bool(handle and getattr(handle.transport, "supports_image_prompt", False))
+
     def resolve_route(self, cid, bindings=None):
         self._connector(cid)
         row = (bindings if bindings is not None else self.store.bindings()).get(cid, {})

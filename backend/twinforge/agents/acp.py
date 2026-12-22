@@ -1,6 +1,7 @@
 """ACP JSON-RPC over stdio and shared POSIX child process lifetime helpers."""
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -56,7 +57,7 @@ async def finish(coro):
         raise
 
 
-async def spawn(argv, cwd, env, *, stdin=PIPE, stderr=PIPE, factory=None):
+async def spawn(argv, cwd, env, *, stdin=PIPE, stderr=PIPE, factory=None, private_files=False):
     create = factory or asyncio.create_subprocess_exec
     task = asyncio.create_task(
         create(
@@ -68,6 +69,7 @@ async def spawn(argv, cwd, env, *, stdin=PIPE, stderr=PIPE, factory=None):
             stderr=stderr,
             start_new_session=True,
             limit=2**20,
+            **({"umask": 0o077} if private_files else {}),
         )
     )
     try:
@@ -432,6 +434,44 @@ class ACPClient:
             await self.close()
         self.session = None
 
+    @property
+    def supports_image_prompt(self):
+        prompts = self.capabilities.get("promptCapabilities")
+        return isinstance(prompts, dict) and declares(prompts, "image")
+
+    async def _prompt(self, request, model, chunks):
+        params = {"sessionId": self.session_id, **({"model": model} if model else {})}
+        if request.has_images and request.images and self.supports_image_prompt:
+            try:
+                images = [
+                    {
+                        "type": "image",
+                        "data": base64.b64encode(img.read()).decode("ascii"),
+                        "mimeType": img.mime_type,
+                    }
+                    for img in request.images
+                ]
+            except (OSError, ValueError):
+                images = []
+            if images:
+                prompt = [
+                    {"type": "text", "text": request.prompt(image_delivery="acp_inline")},
+                    *images,
+                ]
+                try:
+                    result = await self._call("session/prompt", {**params, "prompt": prompt}, chunks)
+                    return result, "acp_inline"
+                except RuntimeError as exc:
+                    if (
+                        chunks
+                        or isinstance(exc, WorkerClosedError)
+                        or self.worker.returncode is not None
+                    ):
+                        raise
+                    # One text-only retry on rejection. Preserve the same MCP turn budget.
+        prompt = [{"type": "text", "text": request.prompt(image_delivery="unavailable")}]
+        return await self._call("session/prompt", {**params, "prompt": prompt}, chunks), "degraded"
+
     async def generate(self, request):
         model = request.effective_model(self.settings.model)
         async with self.lock:
@@ -456,19 +496,13 @@ class ACPClient:
                         request = request.restrict_mcp(None)
                         await self._session((request.session, model, ""), [])
                     self._turn_mcp_policy = policy
-                    self._private_prompt = policy is not None or any(
-                        block.get("layer") == "live_kb" for block in request.context_blocks
+                    self._private_prompt = (
+                        request.has_images
+                        or policy is not None
+                        or any(block.get("layer") == "live_kb" for block in request.context_blocks)
                     )
                     prompting = True
-                    response = await self._call(
-                        "session/prompt",
-                        {
-                            "sessionId": self.session_id,
-                            **({"model": model} if model else {}),
-                            "prompt": [{"type": "text", "text": request.prompt()}],
-                        },
-                        chunks,
-                    )
+                    response, delivery = await self._prompt(request, model, chunks)
                     stats = {
                         "mcp_calls_allowed": self._turn_mcp_calls,
                         "mcp_calls_denied": self._turn_mcp_denied,
@@ -492,6 +526,7 @@ class ACPClient:
             if not result:
                 raise ValueError("缺少结构化结果")
             result.record_model(request, self.name, "acp", model)
+            result.record_images(request, delivery)
             result.diagnostics.update(stats)
             return result
 

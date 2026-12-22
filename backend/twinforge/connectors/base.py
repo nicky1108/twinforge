@@ -6,6 +6,7 @@ from collections import deque
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Literal
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field, computed_field
@@ -23,13 +24,67 @@ class TrustZone(StrEnum):
     EXTERNAL = "external"
 
 
+AttachmentSource = Literal[
+    "dws_mget",
+    "dws_resource",
+    "lark_resource",
+    "lark_mget",
+    "feishu_openapi",
+    "simulator",
+    "unknown",
+]
+AttachmentRefType = Literal["mediaId", "image", "file_key", "message_mget", "simulator"]
+AttachmentStatus = Literal[
+    "pending",
+    "ready",
+    "converted",
+    "failed",
+    "skipped_limit",
+    "unsupported",
+]
+
+
+class AttachmentMeta(BaseModel):
+    """仅保存可审计元信息，绝不包含原始字节、base64、本地路径或凭据。"""
+
+    attachment_id: str = Field(default_factory=lambda: uuid4().hex[:12])
+    kind: Literal["image", "voice"] = "image"
+    source: AttachmentSource = "unknown"
+    media_ref: str | None = Field(None, exclude=True, repr=False)
+    ref_type: AttachmentRefType | None = None
+    mime_type: str | None = None
+    size_bytes: int | None = None
+    width: int | None = None
+    height: int | None = None
+    status: AttachmentStatus = "pending"
+    error_code: str | None = None
+    origin: Literal["body", "quote", "forward"] = "body"
+    message_id: str | None = None
+
+    def public(self):
+        return self.model_dump(
+            include={
+                "kind",
+                "mime_type",
+                "size_bytes",
+                "width",
+                "height",
+                "status",
+                "origin",
+                "error_code",
+            },
+            exclude_none=True,
+        )
+
+
 class ContentBlock(BaseModel):
     kind: Literal["text", "quote", "forward", "voice", "image", "unsupported"] = "text"
     text: str = ""
-    media_ref: str | None = None
+    media_ref: str | None = Field(None, exclude=True, repr=False)
     quoted_message_id: str | None = None
     forward_items: list[dict] = []
     raw_type: str | None = None
+    attachment: AttachmentMeta | None = None
 
 
 class EventEnvelope(BaseModel):
@@ -63,6 +118,30 @@ class EventEnvelope(BaseModel):
     @property
     def text(self):
         return "\n".join(block.text for block in self.blocks if block.text).strip()
+
+    @property
+    def image_blocks(self):
+        return [b for b in self.blocks if b.kind == "image"]
+
+    @property
+    def has_images(self):
+        return any(b.kind == "image" for b in self.blocks)
+
+    @property
+    def msg_kind(self):
+        if self.has_images:
+            return "text+image" if self.text else "image"
+        return self.blocks[0].kind if self.blocks else "signal"
+
+    def media_summary(self):
+        items = [(b.attachment or AttachmentMeta()).public() for b in self.image_blocks]
+        return {
+            "image_count": len(items),
+            "ready_count": sum(i["status"] in ("ready", "converted") for i in items),
+            "failed_count": sum(i["status"] in ("failed", "unsupported") for i in items),
+            "truncated_count": sum(i["status"] == "skipped_limit" for i in items),
+            "items": items,
+        }
 
 
 class ConnectorCapabilities(BaseModel):
@@ -137,7 +216,11 @@ def filter_reason(e: EventEnvelope, policy: Policy, hash_id):
         return "NOT_DIRECTED"
     if (
         e.event_kind != "message_received"
-        or (not e.text and not any(b.media_ref for b in e.blocks))
+        or (
+            not e.text
+            and not e.has_images
+            and not any(b.kind == "voice" and b.media_ref for b in e.blocks)
+        )
         or any(b.kind == "unsupported" for b in e.blocks)
     ):
         return "UNSUPPORTED_TYPE"
@@ -221,6 +304,21 @@ class IMConnector(ABC):
 
     async def download_media(self, event, block, directory):
         raise NotImplementedError("当前连接器未启用媒体下载")
+
+    async def download_message_images(
+        self,
+        message_id,
+        conversation_id,
+        blocks,
+        directory,
+        *,
+        timeout_sec=20,
+        max_bytes=5 * 1024 * 1024,
+    ):
+        raise NotImplementedError("当前连接器未启用图片下载")
+
+    def release_media(self, events):
+        """Release in-memory resources once a message leaves the queue."""
 
     @abstractmethod
     async def send_reply(self, message: OutboundMessage) -> DeliveryReceipt: ...

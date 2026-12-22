@@ -2,8 +2,10 @@ import asyncio
 import json
 import time
 from collections import defaultdict
+from contextlib import ExitStack, contextmanager
 
 from twinforge.config import AgentSettings
+from twinforge.connectors.images import EXTENSIONS, ImageError, scratch_dir, write_private
 from twinforge.knowledge.enterprise_context import build_agy_mcp_settings, write_agy_mcp_settings
 
 from .acp import spawn, stop_process
@@ -224,8 +226,32 @@ class CLIBackend:
                 if self.stream:
                     await self.rotate()
 
-    async def invoke(self, request):
-        prompt = request.prompt()
+    @property
+    def supports_image_prompt(self):
+        return self.name in ("agy", "codex")
+
+    @contextmanager
+    def _prompt(self, request):
+        with ExitStack() as stack:
+            paths = []
+            if request.has_images and request.images and self.supports_image_prompt:
+                try:
+                    directory = stack.enter_context(
+                        scratch_dir(self.cwd, "turn", request.scratch_ttl_sec)
+                    )
+                    for image in request.images:
+                        data = image.read()
+                        path = write_private(directory, data, EXTENSIONS[image.mime_type])
+                        paths.append(str(path.relative_to(self.cwd.resolve())))
+                except (OSError, ImageError):
+                    paths = []
+            delivery = "cli_paths" if paths else "unavailable"
+            yield (
+                request.prompt(image_delivery=delivery, image_paths=paths),
+                "cli_paths" if paths else "degraded",
+            )
+
+    async def invoke(self, request, prompt):
         if (
             not self.worker
             or self.turns >= self.settings.max_turns
@@ -243,16 +269,16 @@ class CLIBackend:
                 return answer
         raise BrokenPipeError
 
-    async def _generate_stream(self, request):
+    async def _generate_stream(self, request, prompt):
         try:
             async with asyncio.timeout(self.settings.timeout_sec):
                 try:
-                    return await self.invoke(request)
+                    return await self.invoke(request, prompt)
                 except (BrokenPipeError, ConnectionResetError):
                     if self.on_rotate:
                         raise
                     await self._close_worker()
-                    return await self.invoke(request)
+                    return await self.invoke(request, prompt)
         except asyncio.CancelledError:
             # A human takeover cancels just this turn. A new worker must
             # not read the abandoned response as the next IM reply.
@@ -289,14 +315,18 @@ class CLIBackend:
                 request, turn_settings_key = self._turn_settings(request)
                 if model == self.settings.model and turn_settings_key == self.worker_settings_key:
                     self._check_hosted_worker()
-                    result = await self._generate_stream(request)
-                    return result.record_model(request, self.name, "cli", self.worker_model)
+                    with self._prompt(request) as (prompt, delivery):
+                        result = await self._generate_stream(request, prompt)
+                    return result.record_model(
+                        request, self.name, "cli", self.worker_model
+                    ).record_images(request, delivery)
 
         # Independent children may run across rotation, but not after worker failure.
         self._check_hosted_worker()
         async with asyncio.timeout(self.settings.timeout_sec):
-            result = await self.oneshot(request.prompt(), model, turn_settings_key)
-        return result.record_model(request, self.name, "cli", model)
+            with self._prompt(request) as (prompt, delivery):
+                result = await self.oneshot(prompt, model, turn_settings_key)
+        return result.record_model(request, self.name, "cli", model).record_images(request, delivery)
 
 
 class AgentRouter:

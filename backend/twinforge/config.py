@@ -521,6 +521,26 @@ class MediaConfig(Config):
     voice_to_text: Path | None = None
     image_to_text: Path | None = None
     timeout_sec: float = Field(20, gt=0, le=120)
+    image_enabled: bool = True
+    max_images_per_message: int = Field(4, ge=1, le=8)
+    max_images_per_batch: int = Field(4, ge=1, le=8)
+    max_image_bytes: int = Field(5 * 1024 * 1024, ge=65536, le=20 * 1024 * 1024)
+    max_total_image_bytes: int = Field(12 * 1024 * 1024, ge=65536, le=40 * 1024 * 1024)
+    max_image_pixels: int = Field(25_000_000, ge=100_000, le=100_000_000)
+    max_image_dimension: int = Field(16384, ge=256, le=32768)
+    acp_inline_max_bytes: int = Field(3 * 1024 * 1024, ge=65536, le=10 * 1024 * 1024)
+    max_acp_image_dimension: int = Field(2048, ge=512, le=8192)
+    include_quoted_images: bool = True
+    include_forward_images: bool = False
+    scratch_ttl_sec: int = Field(3600, ge=60, le=86400)
+
+    @model_validator(mode="after")
+    def valid_limits(self):
+        if self.max_images_per_batch < self.max_images_per_message:
+            raise ValueError("单批最大图片数不能小于单条消息最大图片数")
+        if self.max_total_image_bytes < self.max_image_bytes:
+            raise ValueError("单批总图片大小上限不能小于单张图片上限")
+        return self
 
 
 class Workspace(Config):

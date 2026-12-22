@@ -178,7 +178,8 @@ async def _bounded(reader, limit):
 
 
 async def _run(argv, env, *, timeout=8, cwd=None, limit=65536, error_limit=65536):
-    proc = await spawn(argv, cwd, env, stdin=asyncio.subprocess.DEVNULL)
+    # Downloads can materialize intermediate files and ledgers before we inspect them.
+    proc = await spawn(argv, cwd, env, stdin=asyncio.subprocess.DEVNULL, private_files=cwd is not None)
     try:
         async with asyncio.timeout(timeout):
             out, err, code = await asyncio.gather(
@@ -198,9 +199,22 @@ def _cli_filters(env):
 
 async def run_cli_json(argv, env, *, timeout, cwd=None):
     code, out, err = await _run(argv, env, timeout=timeout, cwd=cwd, limit=2**22, error_limit=4096)
+    if cwd is not None and (AUTH_FAILURE.search(err) or (code and AUTH_FAILURE.search(out))):
+        # Map structured CLI failures before redaction drops the JSON and nested status.
+        raise RuntimeError("未登录")
     if code:
         raise RuntimeError(diagnostic_message(err, _cli_filters(env)) or "CLI 请求失败")
     return json.loads(out)
+
+
+def download_auth_failed(result):
+    """Some CLIs return a structured authentication failure with exit code zero."""
+    return isinstance(result, dict) and any(
+        AUTH_FAILURE.search(str(part.get(key, "")))
+        for part in (result, result.get("data"))
+        if isinstance(part, dict)
+        for key in ("error", "msg", "message", "code", "status")
+    )
 
 
 def _projection_filter(data, env):

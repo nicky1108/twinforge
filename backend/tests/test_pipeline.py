@@ -169,8 +169,7 @@ async def test_official_and_loop_filters(runtime):
     assert (await inbound(r, sender_id="user"))["reason"] == "BLOCKED_CONVERSATION"
 
 
-@pytest.mark.parametrize("kind,label", [("voice", "语音转写"), ("image", "图片摘要")])
-async def test_media_pipeline_and_cleanup(runtime, tmp_path, kind, label):
+async def test_voice_pipeline_and_cleanup(runtime, tmp_path):
     import sys
 
     from twinforge.connectors.base import ContentBlock
@@ -181,7 +180,7 @@ async def test_media_pipeline_and_cleanup(runtime, tmp_path, kind, label):
         f"#!{sys.executable}\nfrom pathlib import Path\nimport sys\nprint(Path(sys.argv[1]).read_text())"
     )
     tool.chmod(0o700)
-    setattr(r.ws.media, kind + "_to_text", tool)
+    r.ws.media.voice_to_text = tool
     paths = []
 
     async def fake_download(e, block, directory):
@@ -192,19 +191,19 @@ async def test_media_pipeline_and_cleanup(runtime, tmp_path, kind, label):
 
     r.simulator.download_media = fake_download
     event = r.simulator.make()
-    event.blocks = [ContentBlock(kind=kind, media_ref="handle")]
+    event.blocks = [ContentBlock(kind="voice", media_ref="handle")]
     await r.scheduler.inbound(event, 0.04)
     await settle(r)
     assert paths and not paths[0].parent.exists()
-    assert label in r.simulator.history[-1]["text"]
+    assert "语音转写" in r.simulator.history[-1]["text"]
     assert r.audit.counts()["sent"] == 1
 
 
-async def test_media_skip_without_processor(runtime):
+async def test_voice_skip_without_processor(runtime):
     from twinforge.connectors.base import ContentBlock
 
     event = runtime.simulator.make()
-    event.blocks = [ContentBlock(kind="image", media_ref="handle")]
+    event.blocks = [ContentBlock(kind="voice", media_ref="handle")]
     await runtime.scheduler.inbound(event, 0.01)
     await settle(runtime)
     assert not runtime.audit.counts()["sent"]

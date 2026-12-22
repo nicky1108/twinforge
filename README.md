@@ -157,9 +157,13 @@ orchestration:
   - 引擎要求 `mark_as_read=False`，通过只读 `+chat-messages` 复检主人发言与可用的 `readStatus`。明确的已读信号立即生效。
   - 最新消息到达 2 秒后的复检还会查询 `+unread-chats --count 100`。会话未读数明确为零，或完整列表中没有该会话时，停止代回。会话在列表中但缺少计数时仍视为未读。查询失败、结果异常或满 100 条时，不凭会话缺失推断已读。
 - **钉钉机器人模式**。`mode: webhook` 在 `POST /api/webhooks/dingtalk` 校验机器人回调时间戳与签名，经 OpenAPI 发送文本。该模式无法主动查询本人已读状态，可见的真人介入信息取决于平台推送范围。
-- **飞书 CLI**。`mode: cli` 使用 `lark-cli event consume im.message.receive_v1` 监听事件，支持只读历史和引用回复，暂不下载媒体。
+- **飞书 CLI**。`mode: cli` 使用 `lark-cli event consume im.message.receive_v1` 监听事件，支持只读历史、引用回复和图片下载。以连接器当前身份下载图片，找不到资源标识时尝试按消息取回。
 - **飞书 Webhook 与 SDK**。`POST /api/webhooks/feishu` 支持 v2、URL 验证、Verification Token 和[签名验证](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/receive-and-handle-callbacks)。配置 Encrypt Key 时填写 `signing_secret_ref`，否则保留默认 `null`。使用应用机器人 Open ID 匹配群 @。配置主人 Open ID 及读取权限后，通过历史发言和撤回事件复检，普通会话不假设有本人已读能力。发送走消息回复接口。可提供访问令牌，也可设置 `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET` 自动获取应用令牌。可选[官方 SDK 长连接](https://open.feishu.cn/document/server-side-sdk/python--sdk/handle-events)使用 `.venv/bin/pip install -e ".[feishu]"`，设置上述两个环境变量和 `mode: ws`。
-- **媒体**。可给 `media.voice_to_text` 和 `media.image_to_text` 分别配置受信任本机可执行文件的绝对路径。处理器接收一个临时文件路径，向标准输出写 UTF-8 转写或摘要。支持含媒体句柄的 dws 和飞书消息，默认超时 20 秒，未配置时保守跳过。仓库不捆绑 ASR 或视觉模型。
+- **图片消息**。在本地模拟器可选择或粘贴图片，支持纯图和图文。钉钉 dws、飞书 CLI、Webhook 和 SDK 能识别图片和富文本。通过静默复检后才从消息平台下载，忽略正文中的外部图片链接。钉钉机器人 Webhook 无下载能力。未读到图片时请对方用文字补充或重发。
+  - 默认每条消息、每个静默批次各最多 4 张，单张 5 MiB、整批 12 MiB，单张最多 2500 万像素。可在工作区的 `media` 段调整限制。引用图默认开启，合并转发图默认关闭。设 `image_enabled: false` 可关闭图片下载。
+  - 支持图片的 ACP 底座会收到图片内容。agy 和 Codex CLI 通过本轮工作目录的临时副本读图。Mock 仅演示数量和类型。图片可能随底座请求发送给模型提供方，请只使用获准处理的图片。临时文件用后即删，审计只保存图片元信息。
+  - PNG、JPEG、GIF、WebP 的校验使用标准库。已安装 Pillow 时可处理 BMP 和缩放大图。HEIC 在 macOS 上尝试用系统自带的 sips 转为 JPEG。可给 `media.image_to_text` 配置受信任的本地摘要程序绝对路径，在底座无法原生看图时补充文字摘要。
+- **语音**。给 `media.voice_to_text` 配置受信任本机转写程序的绝对路径。转写、摘要程序接收一个已暂存的文件路径，向标准输出写 UTF-8 文字，默认超时 20 秒。语音未配置转写时保守跳过。
 - **本地 Agent**。在「Agent 底座」选择 ACP 或 CLI。常规能力探针使用隔离的 `HOME`，依据版本、帮助输出与 ACP `initialize` 握手识别能力。CLI 的常驻模式需要支持双向 `stream-json`。托管进程默认在工作区的独立目录运行，复用运行 TwinForge 的系统账号的登录配置。额外环境变量按 Agent 配置的白名单透传。仅配置受信任的可执行文件与工作目录。
 - **模板与扩展**。`opencode/hermes/dsh/codebuddy/qoder` 使用[声明式模板](backend/twinforge/agents/templates.yaml)，需针对本机版本验证参数与权限。注册表支持全局和工作区声明，同名工作区声明优先。`env_refs` 格式如 `{"API_KEY":"${MY_API_KEY}"}`。控制台生成配置与技能文件预览，保留凭据引用，不执行 MCP 服务、不修改宿主 CLI 全局配置。钉钉文档支持按需检索，其余在线适配器为预留接口。
 

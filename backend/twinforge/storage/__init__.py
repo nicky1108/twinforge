@@ -49,7 +49,7 @@ CREATE TABLE IF NOT EXISTS events (
  dedup_hash TEXT UNIQUE NOT NULL, workspace_id TEXT, connector_id TEXT,
  conv_hash TEXT NOT NULL, msg_hash TEXT NOT NULL, sender_hash TEXT NOT NULL,
  conv_type TEXT, trust_zone TEXT, event_kind TEXT, msg_kind TEXT,
- preview_text TEXT, occurred_at_ms INTEGER, created_at_ms INTEGER,
+ preview_text TEXT, media_meta_json TEXT, occurred_at_ms INTEGER, created_at_ms INTEGER,
  UNIQUE(connector_id,event_hash)
 );
 CREATE INDEX IF NOT EXISTS events_time ON events(created_at_ms DESC);
@@ -74,6 +74,11 @@ CREATE TABLE IF NOT EXISTS feedback (
 class Audit(Database):
     def __init__(self, folder: Path, salt: str, publish=lambda event: None):
         super().__init__(folder / "audit.db", SCHEMA)
+        with self.connect(write=True) as db:
+            if "media_meta_json" not in {
+                row["name"] for row in db.execute("PRAGMA table_info(events)")
+            }:
+                db.execute("ALTER TABLE events ADD COLUMN media_meta_json TEXT")
         self.salt = salt
         self.publish = publish
         self.folder = folder
@@ -104,8 +109,15 @@ class Audit(Database):
                 self._emit(table, dict(row))
             return row["id"]
 
+    @staticmethod
+    def _preview(e):
+        preview = f"{len(e.text)} 字"
+        if e.has_images:
+            return (preview + " · " if e.text else "") + f"{len(e.image_blocks)} 张图片"
+        return preview
+
     def inbound(self, e):
-        # Audit records contain length metadata only. Even arbitrary IDs embedded in text stay in memory.
+        summary = json.dumps(e.media_summary()) if e.has_images else None
         return self._add(
             "events",
             trace_id=e.trace_id,
@@ -119,9 +131,24 @@ class Audit(Database):
             conv_type=e.conversation_type,
             trust_zone=e.trust_zone,
             event_kind=e.event_kind,
-            msg_kind=e.blocks[0].kind if e.blocks else "signal",
-            preview_text=f"{len(e.text)} 字",
+            msg_kind=e.msg_kind,
+            preview_text=self._preview(e),
+            media_meta_json=summary,
             occurred_at_ms=e.occurred_at_ms,
+        )
+
+    def update_event_media(self, event):
+        # The event projection never includes a provider ID, filesystem path or image data.
+        summary = json.dumps(event.media_summary())
+        preview = self._preview(event)
+        with self.connect(write=True) as db:
+            db.execute(
+                "UPDATE events SET media_meta_json=?, preview_text=? WHERE trace_id=?",
+                (summary, preview, event.trace_id),
+            )
+        self._emit(
+            "event_media",
+            {"trace_id": event.trace_id, "media_meta_json": summary, "preview_text": preview},
         )
 
     def decision(self, e, stage, outcome, reason, batch=None):

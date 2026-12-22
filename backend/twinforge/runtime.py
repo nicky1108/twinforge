@@ -11,6 +11,7 @@ from twinforge.connectors import ConnectorRegistry, EventEnvelope
 from twinforge.connectors.cli_manager import CLIConnectorManager, resolve_cli_binary
 from twinforge.connectors.dingtalk import DingTalkConnector
 from twinforge.connectors.feishu import FeishuConnector
+from twinforge.connectors.images import cleanup_workspace
 from twinforge.connectors.simulator import Simulator
 from twinforge.context import ContextEngine
 from twinforge.context.curation import CurationStatus, GraphCurator
@@ -47,8 +48,10 @@ class Runtime:
         self.simulator = Simulator(ws.workspace_id)
         self.connectors = ConnectorRegistry()
         self.connectors.register("simulator", self.simulator)
-        self.connectors.register("dingtalk", DingTalkConnector(ws.workspace_id, ws.dingtalk))
-        self.connectors.register("feishu", FeishuConnector(ws.workspace_id, ws.feishu))
+        self.connectors.register(
+            "dingtalk", DingTalkConnector(ws.workspace_id, ws.dingtalk, media=ws.media)
+        )
+        self.connectors.register("feishu", FeishuConnector(ws.workspace_id, ws.feishu, media=ws.media))
         self.hosting = AgentHostManager(
             self.hosting_store, self.connectors, self.publish, on_agent_started=self._on_agent_started
         )
@@ -78,8 +81,17 @@ class Runtime:
                 queue.get_nowait()
             queue.put_nowait(event)
 
+    def _cleanup_media(self):
+        workdirs = {
+            row["workdir"]
+            for row in self.hosting_store.configs().values()
+            if row["linked_at"] is not None and row["protocol"] == "cli" and row["workdir"]
+        }
+        cleanup_workspace(self.folder, workdirs)
+
     async def start(self, *, new_workspace=False):
         self._stopping = False
+        self._cleanup_media()
         self.index_status = await asyncio.to_thread(self.graph.rebuild_index)
         # Registering a workspace is read-only for its existing vault. The implicit
         # demo bootstrap during registration must not seed it with synthetic pages.
@@ -109,6 +121,7 @@ class Runtime:
         await self.scheduler.shutdown()
         await self.hosting.shutdown()
         await self.router.close()
+        self._cleanup_media()
 
     def live_spaces(self):
         return {

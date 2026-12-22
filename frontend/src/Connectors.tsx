@@ -6,7 +6,6 @@ import {
   MessageSquareReply,
   MessagesSquare,
   Radio,
-  Send,
   Timer,
   Undo2,
   UserRound,
@@ -32,9 +31,10 @@ import {
 } from "./ui";
 
 import CLIConnectorCard from "./CLIConnectorCard";
+import { Attachment, AttachmentBadges, ImageComposer, imageInput } from "./ImageAttachments";
 
 type History = {
-  items: { role: string; text: string; time: number; trace_id: string }[];
+  items: { role: string; text: string; time: number; trace_id: string; attachments?: Attachment[] }[];
   pending: null | { count: number; deadline_ms: number; stage: string };
   now_ms: number;
 };
@@ -140,7 +140,6 @@ export default function Connectors({ rev }: RevProps) {
     rev,
   );
   const pending = history?.pending;
-  const [text, setText] = useState("");
   const [duration, adjust] = useState(5);
   const [now, tick] = useState(Date.now());
   const [busy, setBusy] = useState(false);
@@ -161,7 +160,7 @@ export default function Connectors({ rev }: RevProps) {
       clearInterval(poll);
     };
   }, [history, pending, reload]);
-  async function act(action: string, content = "") {
+  async function act(action: string, content = "", files: File[] = []) {
     setBusy(true);
     try {
       const result = await api<{
@@ -172,6 +171,7 @@ export default function Connectors({ rev }: RevProps) {
         conversation_id: id,
         conversation_type: group ? "group" : "dm",
         text: content,
+        images: await Promise.all(files.map(imageInput)),
         silence_sec: duration,
       });
       if (
@@ -182,10 +182,11 @@ export default function Connectors({ rev }: RevProps) {
         notify(new Error(result.message));
         refresh();
       }
-      if (action === "inbound") setText("");
       reload();
+      return true;
     } catch (e) {
       notify(e);
+      return false;
     } finally {
       setBusy(false);
     }
@@ -288,6 +289,7 @@ export default function Connectors({ rev }: RevProps) {
                     <div className="bubble">
                       {m.role === "inbound" && group ? "@我 " : ""}
                       {m.text}
+                      <AttachmentBadges items={m.attachments} />
                     </div>
                   </div>
                 </div>
@@ -306,26 +308,12 @@ export default function Connectors({ rev }: RevProps) {
                 </button>
               ))}
             </div>
-            <form
-              className="row"
-              onSubmit={(e) => {
-                e.preventDefault();
-                act("inbound", text);
-              }}
-            >
-              <input
-                value={text}
-                onChange={(e) => setText(e.target.value)}
-                placeholder={
-                  group ? "输入群聊消息，将自动 @ 我" : "输入消息或连续追问…"
-                }
-                maxLength={4000}
-              />
-              <button disabled={!text.trim() || busy} className="primary">
-                <Send size={15} />
-                发送
-              </button>
-            </form>
+            <ImageComposer
+              key={id}
+              group={group}
+              busy={busy}
+              send={(content, files) => act("inbound", content, files)}
+            />
           </div>
         </section>
         <div className="stack">

@@ -662,13 +662,15 @@ class MAOpenAPIClient(_Transport):
             active = None
             try:
                 async with asyncio.timeout(self.timeout_sec):
-                    state, turn = await self._submit(key, request.prompt())
+                    state, turn = await self._submit(key, request.prompt(image_delivery="unavailable"))
                     active = (state.session_id, turn.turn_id)
                     self._active_turns.add(active)
                     answer = await self._read(state, turn, request.trace_id)
                     if not answer.reason_code:
                         self._active_turns.discard(active)
-                    return answer.record_model(request, MA_ID, "ma_openapi", request.model_override)
+                    return answer.record_model(
+                        request, MA_ID, "ma_openapi", request.model_override
+                    ).record_images(request, "degraded_unsupported")
             except (MAOpenAPIError, TimeoutError) as exc:
                 if self.on_error:
                     reason = "Agent 生成超时" if isinstance(exc, TimeoutError) else str(exc)
