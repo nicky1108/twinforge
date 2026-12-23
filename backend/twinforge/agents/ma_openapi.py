@@ -107,12 +107,19 @@ def _failure(response, auth):
         data = {}
     if not isinstance(data, dict):
         data = {}
-    code = auth.safe(data.get("code"))
-    reason = (
-        "远端 Agent 已归档"
-        if code == "AGENT_ARCHIVED"
-        else f"千问办公 MA 请求失败（HTTP {response.status_code}）"
-    )
+    code = " ".join(auth.safe(data.get("code")).split())
+    if code == "AGENT_ARCHIVED":
+        reason = "远端 Agent 已归档"
+    else:
+        info = f"HTTP {response.status_code}"
+        if 400 <= response.status_code < 600:
+            message = data.get("message")
+            # Redact before shortening so a token crossing the limit cannot leak a prefix.
+            summary = " ".join(auth.safe(message).split())[:160] if isinstance(message, str) else ""
+            detail = "：".join(part for part in (code[:80], summary) if part)
+            if detail:
+                info += f"，{detail}"
+        reason = f"千问办公 MA 请求失败（{info}）"
     return MAOpenAPIError(reason, "http", response.status_code, code, auth.safe(data.get("trace_id")))
 
 
@@ -342,6 +349,7 @@ class MASessionState:
     cursor: int = 0
     turns: int = 0
     last_turn_id: str = ""
+    mode: str = ""
 
 
 @dataclass
@@ -381,8 +389,9 @@ class _Turn:
         content = update.get("content", {})
         if content.get("type", "text") != "text" or not isinstance(content.get("text"), str):
             return
-        mid = event["id"]
         seq = event.get("seq_ids") or [event.get("seq_id")]
+        # A merged chunk can replace a partial update identified only by its first sequence.
+        mid = event.get("id") or f"seq:{seq[0]}"
         if len(seq) == 1 and (mid, seq[0]) in self.seen:
             return
         self.seen.update((mid, i) for i in seq)
@@ -503,10 +512,17 @@ class MAOpenAPIClient(_Transport):
             raise MAOpenAPIError("MA 事件续读游标无效")
         return value
 
+    async def _session_status(self, state):
+        status = await self.request("GET", f"/sessions/{state.session_id}")
+        mode = status.get("mode")
+        if isinstance(mode, str) and mode.isprintable() and self.credentials.safe(mode) == mode:
+            state.mode = mode.strip()
+        return status
+
     async def _submit(self, key, prompt):
         state = self._sessions.get(key)
         if state and state.turns < self.max_turns:
-            current = await self.request("GET", f"/sessions/{state.session_id}")
+            current = await self._session_status(state)
             if current.get("status") == "action_required":
                 # Never queue another prompt behind an outstanding question.
                 pending = current.get("pending_action") or {}
@@ -538,7 +554,6 @@ class MAOpenAPIClient(_Transport):
                     "agent_id": self.remote_agent_id,
                     "locale": "zh-CN",
                     "timezone": "Asia/Shanghai",
-                    **({"model": {"mode": key[1]}} if key[1] else {}),
                     "initial_prompt": {"text": prompt},
                 },
             )
@@ -685,7 +700,7 @@ class MAOpenAPIClient(_Transport):
         path = f"/sessions/{state.session_id}"
         if turn.pending_action is not None:
             return self._action(turn, turn.pending_action, trace_id)
-        status = await self.request("GET", path)
+        status = await self._session_status(state)
         while True:
             if status["status"] == "action_required":
                 return self._action(turn, status.get("pending_action") or {}, trace_id)
@@ -697,7 +712,7 @@ class MAOpenAPIClient(_Transport):
                 if turn.blocked:
                     return AgentResponse(action="skip", reason_code="MA_CONTENT_BLOCKED")
                 if resume == "action_required":
-                    status = await self.request("GET", path)
+                    status = await self._session_status(state)
                     if status["status"] != "action_required":
                         status = {"status": "action_required"}
                     continue
@@ -707,7 +722,7 @@ class MAOpenAPIClient(_Transport):
             if not turn.finished:
                 await asyncio.sleep(delay)
                 delay = min(1.0, delay * 1.5)
-            status = await self.request("GET", path)
+            status = await self._session_status(state)
             if turn.finished and status["status"] not in ("action_required", "terminated"):
                 if await self._completed(path, turn, status):
                     result = turn.answer()
@@ -732,7 +747,8 @@ class MAOpenAPIClient(_Transport):
         await self._cancel(turn.session_id, turn.turn_id)
 
     async def _run(self, request):
-        key = (request.session, request.model_override)
+        # MA pins the model to the remote Agent version and rejects session overrides.
+        key = request.session
         async with self._locks[key]:
             if self._closed:
                 raise MAOpenAPIError("MA 托管已停止")
@@ -746,7 +762,7 @@ class MAOpenAPIClient(_Transport):
                     if not answer.reason_code:
                         self._active_turns.discard(active)
                     return answer.record_model(
-                        request, MA_ID, "ma_openapi", request.model_override
+                        request, MA_ID, "ma_openapi", request.model_override, actual=state.mode
                     ).record_images(request, "degraded_unsupported")
             except (MAOpenAPIError, TimeoutError) as exc:
                 if self.on_error:

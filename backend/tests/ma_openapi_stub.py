@@ -35,6 +35,7 @@ class MAStub:
         self.submit_delay = 0
         self.turn_status = "completed"
         self.mode = "reply"
+        self.message_id = "answer"
         self.noop = False
         self.cancel_status = 202
         self.conflict = ""
@@ -143,7 +144,18 @@ class MAStub:
                         "trace_id": self.token,
                     }
                 return 200, agent
-        if path == "/sessions":
+        if method == "POST" and path == "/sessions":
+            for field in ("model", "model_mode", "mode"):
+                if field in body:
+                    return 422, {
+                        "code": "VALIDATION_ERROR",
+                        "message": (
+                            "must be omitted: the model is determined by the Agent version"
+                            if field == "mode"
+                            else f"unknown field {field} (this surface rejects unrecognised fields)"
+                        ),
+                        "detail": {"field": "mode" if field == "mode" else ""},
+                    }
             if self.conflict:
                 code, self.conflict = self.conflict, ""
                 return 409, {"code": code}
@@ -151,13 +163,9 @@ class MAStub:
                 return 422, {}
             sid = str(uuid4())
             tid = str(uuid4())
-            self.sessions[sid] = {"turn_id": tid, "n": 1, "checks": 0}
+            self.sessions[sid] = {"turn_id": tid, "n": 1, "checks": 0, "mode": self.agent_mode}
             time.sleep(self.submit_delay)
-            return 202, {
-                "session_id": sid,
-                "first_turn_id": tid,
-                "runtime_notice": "creation_unconfirmed",
-            }
+            return 202, {"session_id": sid, "first_turn_id": tid, "status": "starting"}
         parts = path.split("/")
         if len(parts) < 3 or parts[2] not in self.sessions:
             return 404, {}
@@ -173,18 +181,39 @@ class MAStub:
         if path.endswith("/question-response"):
             return 202, {}
         if path.endswith("/cancel"):
-            return (200, {"noop": True}) if self.noop else (self.cancel_status, {})
+            if self.noop:
+                return 200, {"status": "noop", "reason": "no_active_turn"}
+            return self.cancel_status, {}
+        base = 5 * (state["n"] - 1)
+        text = self.token if self.mode == "echo" else f"第{state['n']}轮"
+        answer = json.dumps({"action": "reply", "reply_text": text})
         if path.endswith("/turns"):
             return 200, {
-                "items": [{"turn_id": tid, "status": self.turn_status, "final_message": "truncated"}]
+                "items": [
+                    {
+                        "turn_id": tid,
+                        "status": self.turn_status,
+                        "stop_reason": "end_turn",
+                        "final_message": answer,
+                    }
+                ]
             }
         if len(parts) == 3:
+            session = {
+                "current_turn": None,
+                "pending_action": None,
+                "error": None,
+                "cursor": base + 5,
+            }
+            if state["mode"] is not None:
+                session["mode"] = state["mode"]
             if state.get("terminated"):
-                return 200, {"status": "terminated"}
+                return 200, {**session, "status": "terminated"}
             self.received.set()
             state["checks"] += 1
             if self.mode == "action":
                 return 200, {
+                    **session,
                     "status": "action_required",
                     "pending_action": {
                         "tool_call_id": "confirm",
@@ -194,34 +223,28 @@ class MAStub:
             status = {"slow": "running", "terminated": "terminated"}.get(self.mode, "idle")
             if self.mode == "starting":
                 status = ["starting", "running", "idle"][min(2, state["checks"] - 1)]
-            return 200, {"status": status}
-        base = 10 * (state["n"] - 1)
-        common = {
-            "session_id": sid,
-            "turn_id": tid,
-            "type": "notification",
-            "method": "session/update",
-            "sub_type": "agent_message_chunk",
-            "id": "answer",
-        }
+            return 200, {**session, "status": status}
+        common = {"session_id": sid, "turn_id": tid, "type": "method"}
 
-        def chunk(text, seqs):
+        def chunk(text, seqs, subtype="agent_message_chunk"):
+            update = {"sessionUpdate": subtype, "content": {"type": "text", "text": text}}
             return {
                 **common,
+                **({"id": self.message_id} if self.message_id is not None else {}),
+                "method": "session/update",
+                "sub_type": subtype,
                 "seq_ids": seqs,
                 "seq_id": seqs[-1],
-                "raw": {"params": {"update": {"content": {"type": "text", "text": text}}}},
+                "raw": {"params": {"update": update}},
             }
 
-        answer = json.dumps({"action": "reply", "reply_text": f"第{state['n']}轮"})
-        if self.mode == "echo":
-            answer = json.dumps({"action": "reply", "reply_text": self.token})
+        partial = chunk(answer[:10], [base + 3])
         if path.endswith("/events/stream"):
 
             def frame(kind, data):
                 return f"event: {kind}\ndata: {json.dumps(data)}\n\n"
 
-            frames = f"id: {base + 1}\n" + frame("session_event", chunk("partial", [base + 1]))
+            frames = f"id: {base + 3}\n" + frame("session_event", partial)
             if self.mode == "blocked":
                 return 200, frames + frame("content_blocked", {"session_id": sid, "turn_id": tid})
             return 200, frames + frame(
@@ -229,35 +252,48 @@ class MAStub:
                 {
                     "code": "resync_required",
                     "poll_url": PREFIX + f"/sessions/{sid}/events",
-                    "resume_from": base + 1,
+                    "resume_from": base + 3,
                 },
             )
         if path.endswith("/events"):
             if self.mode == "slow":
                 return 200, {"items": [], "next_cursor": 0, "has_more": False}
-            if int(params["cursor"]) < base + 2:
+            cursor = int(params["cursor"])
+            if cursor < base + 3:
                 return 200, {
                     "items": [
-                        chunk("partial", [base + 1]),
                         {**chunk("ignore", [base]), "id": "other", "turn_id": "other"},
-                        {**chunk("tool", [base]), "id": "tool", "sub_type": "tool_call"},
+                        {**chunk("tool", [base], "tool_call"), "id": "tool"},
+                        {
+                            **common,
+                            "method": "session/prompt",
+                            "sub_type": None,
+                            "seq_id": base + 1,
+                            "seq_ids": [base + 1],
+                        },
+                        {**chunk("thought", [base + 2], "agent_thought_chunk"), "id": "thought"},
+                        partial,
                     ],
                     "has_more": True,
-                    "next_cursor": base + 2,
+                    "next_cursor": base + 3,
                 }
+            if cursor >= base + 5:
+                return 200, {"items": [], "next_cursor": cursor, "has_more": False}
             return 200, {
                 "items": [
-                    chunk(answer, [base + 1, base + 2]),
+                    chunk(answer, [base + 3, base + 4]),
                     {
                         **common,
                         "id": "done",
                         "type": "result",
                         "method": None,
                         "sub_type": "prompt_response",
-                        "raw": {"result": {"stopReason": "end_turn"}},
+                        "seq_id": base + 5,
+                        "seq_ids": [base + 5],
+                        "raw": {"result": {"stopReason": "end_turn", "final_message": answer}},
                     },
                 ],
                 "has_more": False,
-                "next_cursor": 0,
+                "next_cursor": base + 5,
             }
         return 404, {}

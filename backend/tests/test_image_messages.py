@@ -21,6 +21,7 @@ from test_enterprise_context import URL, ec, launch, permission
 from test_live_kb import space
 from twinforge.agents import AgentRequest, AgentResponse, CLIBackend, MAOpenAPIClient, MockBackend
 from twinforge.agents.base import IMAGE_PARTIAL, IMAGE_UNAVAILABLE
+from twinforge.agents.ma_openapi import MASessionState
 from twinforge.api import SimulatorImageInput
 from twinforge.config import (
     AgentLinkInput,
@@ -725,7 +726,7 @@ async def test_ma_image_text_fallback(runtime, summary_tool, summary):
     if summary == "failed":
         summary_tool.unlink()
     ma = MAOpenAPIClient("https://example.org", "demo", "remote")
-    ma._submit = AsyncMock(return_value=(SimpleNamespace(session_id="s"), SimpleNamespace(turn_id="t")))
+    ma._submit = AsyncMock(return_value=(MASessionState("s"), SimpleNamespace(turn_id="t")))
     answer = AgentResponse(reply_text="ok")
     ma._read = AsyncMock(return_value=answer)
     r.router.generate = ma.generate

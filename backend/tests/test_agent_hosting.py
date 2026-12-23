@@ -801,10 +801,90 @@ async def test_ma_sessions_and_cursors(runtime, ma, sse, monkeypatch):
     assert (await runtime.hosting.generate(MA_ID, req())).reply_text == "第2轮"
     assert len(ma.sessions) == 1 and len(ma.matching("/prompt")) == 1
     events = next(c for c in ma.calls[before:] if "/events" in c["path"])
-    assert events["params"]["cursor"] == "2"
+    assert events["params"]["cursor"] == "5"
     assert bool(ma.matching("/events/stream")) == sse
     assert (await runtime.hosting.generate(MA_ID, req())).reply_text == "第1轮"
     assert len(ma.sessions) == 2 and not ma.matching("/cancel")
+
+
+async def test_ma_reply_model_change_keeps_remote_session(runtime, ma):
+    await start_ma(runtime, ma, reply_model="pro", graph_model="flash")
+    # The session can use a newer Agent version than the one seen at startup.
+    ma.agent_mode = "flash"
+    ma.message_id = None
+    first = await runtime.hosting.generate(MA_ID, req())
+    assert first.reply_text == "第1轮" and first.diagnostics["configured_model"] == "pro"
+    assert first.model_used == first.diagnostics["model"] == first.diagnostics["model_used"] == "flash"
+    await runtime.hosting.update_models(MA_ID, reply_model="flash")
+    second = await runtime.hosting.generate(MA_ID, req())
+    assert second.reply_text == "第2轮" and second.diagnostics["configured_model"] == "flash"
+    assert second.model_used == "flash"
+    (create,) = ma.matching("/sessions")
+    assert {"model", "model_mode", "mode"}.isdisjoint(create["body"])
+    (sid,) = ma.sessions
+    (followup,) = ma.matching("/prompt")
+    assert followup["path"] == f"/sessions/{sid}/prompt"
+    assert set(followup["body"]) == {"text"}
+
+
+async def test_ma_unknown_session_mode_does_not_report_configured_model(runtime, ma):
+    await start_ma(runtime, ma, reply_model="pro")
+    for session, mode in (("missing", None), ("invalid", 123), ("secret", ma.token)):
+        ma.agent_mode = mode
+        answer = await runtime.hosting.generate(MA_ID, req(session))
+        assert answer.reply_text == "第1轮"
+        assert answer.diagnostics["configured_model"] == "pro"
+        assert (
+            answer.model_used == answer.diagnostics["model"] == answer.diagnostics["model_used"] == ""
+        )
+        assert ma.token not in answer.model_dump_json()
+
+
+@pytest.mark.parametrize("field", ["model", "model_mode", "mode"])
+async def test_ma_session_validation_error_is_safe_and_actionable(runtime, ma, monkeypatch, field):
+    await start_ma(runtime, ma)
+    route = ma.route
+
+    def reject(method, path, params, body, key):
+        if path != "/sessions":
+            return route(method, path, params, body, key)
+        # Simulate a bad submission and an upstream error echoing the credential.
+        body[field] = {"mode": "pro"} if field == "model" else "pro"
+        status, error = route(method, path, params, body, key)
+        # Put the token across the 160-character display limit.
+        error["message"] = (error["message"] + "\r\n").ljust(140, "x") + ma.token + "y" * 200
+        error["trace_id"] = ma.token
+        return status, error
+
+    monkeypatch.setattr(ma, "route", reject)
+    with pytest.raises(MAOpenAPIError) as caught:
+        await runtime.hosting.generate(MA_ID, req())
+    exc = caught.value
+    assert exc.status == 422 and exc.code == "VALIDATION_ERROR"
+    expected = "must be omitted" if field == "mode" else f"unknown field {field}"
+    assert f"HTTP 422，VALIDATION_ERROR：{expected}" in str(exc)
+    assert len(str(exc)) <= 400 and "\n" not in str(exc) and "\r" not in str(exc)
+    assert "[已脱敏]" in str(exc) and len(str(exc).partition("：")[2].removesuffix("）")) <= 160
+    saved = runtime.hosting.item(MA_ID)["link_config"]["last_error"]
+    assert str(exc) in saved and ma.token[:10] not in str(exc) + exc.trace_id + saved
+
+
+def test_ma_smoke_test_reports_session_mode_and_filters_server_error(client, ma, monkeypatch):
+    ma.agent_mode = "flash"
+    assert client.post(MA + "/link", json=ma.link | {"reply_model": "pro"}).is_success
+    result = client.post(MA + "/test").json()
+    assert result["ok"] and result["model_used"] == "flash"
+    route = ma.route
+
+    def unavailable(method, path, params, body, key):
+        if path == "/sessions":
+            return 503, {"code": f"UNAVAILABLE\r\n{ma.token}", "message": {"detail": "private"}}
+        return route(method, path, params, body, key)
+
+    monkeypatch.setattr(ma, "route", unavailable)
+    failed = client.post(MA + "/test").json()
+    assert not failed["ok"] and "HTTP 503，UNAVAILABLE" in failed["error"]
+    assert ma.token not in failed["error"] and "private" not in failed["error"]
 
 
 @pytest.mark.parametrize(
@@ -1597,7 +1677,8 @@ def test_t40_t41_t42_models_on_wire_and_in_audit(tmp_path, ma, aid, link):
 
         c.portal.call(simulate)
         sent = c.get("/api/audit").json()["outbound"][0]
-        assert sent["delivery_status"] == "SENT" and sent["model_used"] == models["reply_model"]
+        actual_reply = ma.agent_mode if aid == MA_ID else models["reply_model"]
+        assert sent["delivery_status"] == "SENT" and sent["model_used"] == actual_reply
         recall = c.post(
             "/api/knowledge/recall", json={"query": "Q3", "zone": "owner_self", "limit": 5}
         ).json()
@@ -1619,7 +1700,9 @@ def test_t40_t41_t42_models_on_wire_and_in_audit(tmp_path, ma, aid, link):
             slot = "graph_model" if role == "graph" else "reply_model"
             assert diag["agent_id"] == aid and diag["protocol"] == protocol
             assert diag["model_slot"] == slot and diag["model_role"] == role
-            assert diag["configured_model"] == diag["model"] == diag["model_used"] == models[slot]
+            assert diag["configured_model"] == models[slot]
+            actual = ma.agent_mode if aid == MA_ID else models[slot]
+            assert diag["model"] == diag["model_used"] == actual
             assert diag["trace_id"] and diag["latency_ms"] >= 0 and diag["at_ms"]
             assert "Q3" not in str(diag)
             if result:
@@ -1630,8 +1713,8 @@ def test_t40_t41_t42_models_on_wire_and_in_audit(tmp_path, ma, aid, link):
         expected = [models["reply_model"], models["reply_model"], models["graph_model"]]
         if aid == MA_ID:
             created = ma.matching("/sessions")
-            assert [call["body"]["model"]["mode"] for call in created] == expected
-            assert all("mode" not in call["body"] for call in created)
+            assert len(created) == 3
+            assert all({"model", "model_mode", "mode"}.isdisjoint(call["body"]) for call in created)
         elif protocol == "mock":
             recorded = r.hosting._handles[aid].transport.invocations
             assert [call["model"] for call in recorded] == expected
@@ -1668,7 +1751,8 @@ def test_t40_t41_t42_models_on_wire_and_in_audit(tmp_path, ma, aid, link):
         if protocol == "acp":
             assert "model" not in calls(tmp_path, aid)[-1]["params"]
         if aid == MA_ID:
-            assert "model" not in ma.matching("/sessions")[-1]["body"]
+            assert default["model_used"] == ma.agent_mode
+            assert len(ma.matching("/sessions")) == 3 and len(ma.matching("/prompt")) == 1
         assert c.post(base + "/stop").is_success
         if active["pid"]:
             gone(active["pid"])
@@ -1696,10 +1780,12 @@ async def test_t42_same_session_different_models(runtime, tmp_path, ma, aid):
     await r.hosting.generate(aid, request)
     await r.hosting.generate(aid, request.model_copy(update={"role": "knowledge_qa"}))
     result = await r.hosting.generate(aid, request.model_copy(update={"role": "graph_curation"}))
-    assert result.model_used == "g1" and result.model_role == "graph"
+    assert result.diagnostics["configured_model"] == "g1" and result.model_role == "graph"
     if aid == MA_ID:
-        assert len(ma.matching("/sessions")) == 2 and len(ma.matching("/prompt")) == 1
+        assert result.model_used == ma.agent_mode and result.reply_text == "第3轮"
+        assert len(ma.matching("/sessions")) == 1 and len(ma.matching("/prompt")) == 2
     else:
+        assert result.model_used == "g1"
         assert [
             x["params"]["value"]
             for x in calls(tmp_path)

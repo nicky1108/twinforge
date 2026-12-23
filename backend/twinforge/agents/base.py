@@ -354,10 +354,10 @@ class AgentResponse(BaseModel):
             },
         }
 
-    def record_model(self, request, agent_id, protocol, configured, default=""):
-        """Only transport-owned values are authoritative for diagnostics."""
+    def record_model(self, request, agent_id, protocol, configured, default="", *, actual=None):
+        """Only the transport can report the actual model. An explicit "" means unknown."""
         self.backend = agent_id
-        self.model_used = configured or default or agent_id
+        self.model_used = actual if actual is not None else (configured or default or agent_id)
         self.model_role = request.effective_role
         self.diagnostics = {
             "agent_id": agent_id,
