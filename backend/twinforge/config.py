@@ -944,6 +944,7 @@ class MaterialOptions(Config):
     auto_actions: list[Literal["doc_link", "forward_message"]] = ["doc_link", "forward_message"]
     min_auto_score: int = Field(85, ge=85, le=100)
     min_score_gap: int = Field(15, ge=15, le=100)
+    max_choices: int = Field(5, ge=2, le=9)
     confirmation_ttl_sec: int = Field(300, ge=1, le=300)
     cooldown_seconds: int = Field(600, ge=0)
     daily_cap: int = Field(10, ge=1)

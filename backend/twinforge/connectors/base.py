@@ -241,6 +241,8 @@ class EventEnvelope(BaseModel):
     sender_id: str = Field(min_length=1)
     sender_open_id_verified: bool = Field(False, exclude=True)
     outbound_uuid: str = Field("", exclude=True, repr=False)
+    action_name: str = Field("", exclude=True, repr=False)
+    action_context: dict = Field(default_factory=dict, exclude=True, repr=False)
     sender_display_name: str = ""
     sender_type: str = ""
     message_type: str = ""
@@ -334,6 +336,13 @@ class ConnectorCapabilities(BaseModel):
         }
 
 
+class ChoiceOption(BaseModel):
+    id: str
+    index: int
+    title: str
+    version: str = ""
+
+
 class OutboundMessage(BaseModel):
     agent_id: str | None = None
     agent_name: str | None = None
@@ -342,6 +351,7 @@ class OutboundMessage(BaseModel):
     event: EventEnvelope
     text: str
     idempotency_key: str
+    choices: tuple[ChoiceOption, ...] = ()
 
 
 class DeliveryReceipt(BaseModel):

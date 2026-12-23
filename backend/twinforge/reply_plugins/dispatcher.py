@@ -51,6 +51,9 @@ async def dispatch(turn, *, answer, route, guard, record_text):
                             agent_name=route["agent_name"],
                             model_used=answer.model_used,
                             reply_badge_enabled=policy.reply_badge_enabled,
+                            choices=tuple(c.option for c in plan.choices)
+                            if plan.choices and ctx.conn.capabilities().supports_interactive_card
+                            else (),
                         )
                         receipt = await ctx.conn.send_reply(msg)
                     else:

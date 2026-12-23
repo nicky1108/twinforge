@@ -54,7 +54,10 @@ export const pluginReasons: Record<string, string> = {
   NO_MATCH: "无可靠匹配",
   SCOPE_DENIED: "范围或身份未通过核验",
   AUTHORIZED_MATCH: "授权明确",
-  AMBIGUOUS: "多个版本接近",
+  AMBIGUOUS: "多份材料接近，请对方选择",
+  CHOICE_OFFERED: "请对方从列表中选择",
+  CHOICE_SELECTED: "对方已选择",
+  MATERIAL_DENIED: "所选材料未通过授权复检",
   CONFIRM_REQUIRED: "需本人确认",
   SENSITIVE: "敏感内容",
   BULK: "批量请求",
@@ -262,12 +265,13 @@ export function PluginCard({
         <div className="reply-preset">
           {material ? (
             <>
-              <b>已核验内部单聊 · 高置信自动发送</b>
+              <b>已核验内部单聊 · 单份高置信自动发送</b>
               <span>
                 {o.auto_actions?.map((k) => kinds[k]).join("、") ||
-                  "全部需确认"}{" "}
+                  "单份均需本人确认"}{" "}
                 · 未核验一律禁止
               </span>
+              <small>多份材料接近时，由对方自选，待确认范围也适用。</small>
               <small>
                 本人发送历史 · {o.history?.backfill_days} 天 · 仅存元数据
               </small>

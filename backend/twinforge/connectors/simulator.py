@@ -144,6 +144,7 @@ class Simulator(IMConnector):
 
     def capabilities(self):
         return ConnectorCapabilities(
+            supports_interactive_card=True,
             supports_doc_link=True,
             supports_forward_message=True,
             supports_emotion=True,
@@ -175,6 +176,7 @@ class Simulator(IMConnector):
         message_type="text",
         media_outcome=None,
         relation_tier=None,
+        choice_id=None,
     ):
         if action != "inbound":
             sender_type, message_type = "user", "text"
@@ -213,8 +215,10 @@ class Simulator(IMConnector):
             is_mention_owner=mention,
             is_read=is_read,
             event_kind={"read": "read_receipt", "recall": "message_recalled"}.get(
-                action, "message_received"
+                action, "card_action" if choice_id else "message_received"
             ),
+            action_name="material_choice" if choice_id else "",
+            action_context={"choice_id": choice_id, "index": text.strip()} if choice_id else {},
             trust_zone=trust_zone
             or (TrustZone.INTERNAL_DM if conversation_type == "dm" else TrustZone.INTERNAL_GROUP),
             blocks=([ContentBlock(text=text)] if text else []) + list(images),
@@ -467,12 +471,17 @@ class Simulator(IMConnector):
                 break
 
     async def send_action(self, action):
-        action.resolve("simulator", self.workspace_id)
+        target, _ = action.resolve("simulator", self.workspace_id)
         status = action.event.media_outcome or self.media_outcome
         if status != "SENT":
             return DeliveryReceipt(status=status)
         mid = f"sim-out-{action.idempotency_key[:12]}"
         sent = now_ms()
+        title = ""
+        if action.kind == "forward_message":
+            title = next(
+                (m.title for m in self.simulated_materials() if m.target_id == target), "原文件"
+            )
         self._append(
             action.event,
             "assistant",
@@ -485,6 +494,7 @@ class Simulator(IMConnector):
             sender_display_name="我(AI分身)",
             message_type=action.kind,
             media_action=action.kind,
+            media_title=title,
         )
         return DeliveryReceipt(status="SENT", remote_message_id=mid)
 
@@ -505,5 +515,6 @@ class Simulator(IMConnector):
             attachments=[],
             sender_id="assistant",
             sender_display_name="我(AI分身)",
+            choices=[choice.model_dump() for choice in message.choices],
         )
         return DeliveryReceipt(status="SENT", remote_message_id=msg_id)

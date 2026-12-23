@@ -9,6 +9,7 @@ from twinforge.privacy import redact
 from twinforge.storage import now_ms
 
 from .base import PluginAuditRecord, ReplyContext, ReplyPlan
+from .material_forward.choice_session import ChoiceSessions, MaterialChoice
 from .policy import Mode, account_scope, effective_scope, verify_recipient
 from .registry import BUILTINS, load
 
@@ -28,6 +29,10 @@ class Turn:
     def key(self):
         return self.ctx.event.connector_id, self.ctx.event.conversation_id
 
+    @property
+    def is_selection(self):
+        return isinstance(self.evidence.get("material_forward"), MaterialChoice)
+
 
 @dataclass
 class Review:
@@ -43,6 +48,7 @@ class PluginEngine:
         self.config = ws.reply_plugins.model_copy(deep=True)
         self.active = {pid: load(pid) for pid in BUILTINS if getattr(self.config, pid).enabled}
         self.reviews: dict[str, Review] = {}
+        self.choices = ChoiceSessions()
         self.inflight: dict[tuple, Turn] = {}
         self.stopped = False
         self.history_generation = 0
@@ -54,20 +60,29 @@ class PluginEngine:
         for plugin in self.active.values():
             plugin.stop()
         self.reviews.clear()
+        self.choices.cancel()
 
     def invalidate_history(self):
         self.history_generation += 1
+        self.choices.cancel(history=True)
         for uid, entry in list(self.reviews.items()):
             if entry.turn.plan.resource.source == "history":
                 self.reviews.pop(uid)
 
-    def cancel(self, cid, conversation=None, mid=None):
+    def cancel(self, cid, conversation=None, mid=None, *, keep_choices=False):
+        if not keep_choices:
+            self.choices.cancel(cid, conversation, mid)
+
         def matches(turn):
             if turn.key[0] != cid or (conversation and turn.key[1] != conversation):
                 return False
             return (
                 not mid
                 or mid in turn.message_ids
+                or any(
+                    c.item.kind == "forward_message" and c.item.target_id == mid
+                    for c in turn.plan.choices
+                )
                 or (
                     turn.plan.audit.delivery_kind == "forward_message"
                     and turn.plan.resource.target_id == mid
@@ -139,17 +154,34 @@ class PluginEngine:
         )
 
     def prepare(self, conn, events, batch_id, **kwargs):
-        return self._prepare(self._context(conn, events, batch_id, **kwargs), events)
+        ctx = self._context(conn, events, batch_id, **kwargs)
+        return self._selection(ctx, events) or self._prepare(ctx, events)
 
     async def prepare_async(self, conn, events, batch_id, *, live_kb=None, **kwargs):
         ctx = await asyncio.to_thread(self._context, conn, events, batch_id, **kwargs)
+        if turn := self._selection(ctx, events):
+            return turn
         for pid in self.enabled_for(ctx.event.connector_id):
             await self.active[pid].prefetch(ctx, live_kb)
         return await asyncio.wait_for(asyncio.to_thread(self._prepare, ctx, events), 2)
 
+    def _selection(self, ctx, events):
+        if ctx.preview or len(events) != 1 or not (selected := self.choices.take(ctx)):
+            return None
+        choice, session = selected
+        ctx.material_request = True
+        turn = self._turn(ctx, events, {"material_forward": choice})
+        turn.expires_at_ms = session.expires_at_ms
+        turn.message_ids |= session.message_ids
+        return turn
+
     def _prepare(self, ctx, events):
         cid = ctx.event.connector_id
         evidence = {pid: self.active[pid].prepare(ctx) for pid in self.enabled_for(cid)}
+        return self._turn(ctx, events, evidence)
+
+    def _turn(self, ctx, events, evidence):
+        cid = ctx.event.connector_id
         # Review entries need the checked metadata only, never source excerpts.
         ctx.ec_text = ctx.history = ""
         ctx.live_items = tuple(
@@ -188,6 +220,8 @@ class PluginEngine:
                 plan.audit.decision != "skip" and turn.plan is None
             ):
                 turn.plan = plan
+                if pid == "material_forward":
+                    self.choices.discard(ctx.event)
         if not ctx.preview and turn.key[0] == "simulator":
             ctx.conn.record_plugins(ctx.event.trace_id, records)
         return records
@@ -207,8 +241,8 @@ class PluginEngine:
             or turn.spaces != self.ws.live_knowledge_spaces
         ):
             return False
-        limited = plan.resource and self.audit.actions.limited(
-            ctx, pid, plan.resource.usage_key, exclude_batch=ctx.batch_id
+        limited = (plan.resource or plan.choices) and self.audit.actions.limited(
+            ctx, pid, plan.resource.usage_key if plan.resource else "", exclude_batch=ctx.batch_id
         )
         scope = effective_scope(ctx, pid, safe=redact(plan.text) == plan.text, within_limit=not limited)
         return scope != "deny" and self.active[pid].valid(ctx, plan)
@@ -252,6 +286,8 @@ class PluginEngine:
 
     def log_result(self, turn, status):
         pid = turn.plan.audit.plugin_id
+        if status == "SENT" and turn.plan.choices and not self.stopped and not turn.cancelled:
+            self.choices.remember(turn)
         self.audit.actions.log(
             turn.ctx,
             replace(turn.plan.audit, decision="delivery", reason=status),

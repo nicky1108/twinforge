@@ -152,7 +152,9 @@ async def test_global_hits_are_scored_only_for_authorized_core_matches(runtime):
     )
     turn = engine.prepare(sim, [sim.make(REQUEST)], "ambiguous")
     engine.plan(turn, "")
-    assert turn.plan.audit.decision == "review" and turn.plan.audit.reason == "AMBIGUOUS"
+    assert turn.plan.audit.decision == "auto_send" and turn.plan.audit.reason == "CHOICE_OFFERED"
+    assert f"1. 《{DOC['name']}》\n2. 《{DRIVE['name']}》" in turn.plan.text
+    assert "机密" not in turn.plan.text and not turn.plan.resource
     assert turn.plan.audit.eligible_count == 2 and engine.valid(turn)
     sim.material_access = False
     assert not engine.valid(turn)
@@ -210,7 +212,7 @@ async def test_simulator_collects_local_live_history_global_and_demo(runtime, mo
     )
     assert str(folder) not in repr(items)
     engine.plan(turn, "")
-    assert turn.plan.audit.reason == "AMBIGUOUS"
+    assert turn.plan.audit.reason == "CHOICE_OFFERED"
 
 
 def test_preview_live_metadata_and_access_gate(client, run_cli):

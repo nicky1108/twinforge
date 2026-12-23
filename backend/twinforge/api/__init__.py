@@ -1,6 +1,7 @@
 import asyncio
 import html
 import json
+import re
 import secrets
 import sqlite3
 from contextlib import asynccontextmanager
@@ -113,6 +114,7 @@ class SimulatorSeedRequest(SimulatorConversation):
 
 
 class Simulation(SimulatorConversation):
+    choice_id: str | None = Field(None, pattern=r"^[a-f0-9]{32}$")
     media_outcome: Literal["SENT", "FAILED", "DELIVERY_UNKNOWN"] | None = None
     relation_tier: (
         Literal["familiar_peer", "internal_general", "superior", "external_client", "unknown"] | None
@@ -655,6 +657,13 @@ def create_app(home: Path | None = None):
     async def simulate(
         action: Literal["inbound", "reply", "read", "recall"], body: Simulation, r: Local
     ):
+        if body.choice_id and (
+            action != "inbound"
+            or body.images
+            or body.context_messages
+            or not re.fullmatch("[1-9]", body.text.strip())
+        ):
+            raise ValueError("请选择一项材料")
         if action == "inbound" and not body.text.strip() and not body.images:
             raise ValueError("请输入消息或附带图片")
         if action != "inbound" and body.images:
@@ -682,8 +691,12 @@ def create_app(home: Path | None = None):
         limit: int | None = Query(None, ge=1, le=500),
         before_seq: int | None = Query(None, ge=1),
     ):
+        plugins = r.scheduler.plugins
         return {
             **r.simulator.history_page(conversation_id, limit, before_seq),
+            "active_choices": plugins.choices.active_options("simulator", conversation_id)
+            if plugins
+            else {},
             "pending": r.scheduler.state(conversation_id),
             "takeover_pause": r.scheduler.pause_for(("simulator", conversation_id)),
             "now_ms": now_ms(),

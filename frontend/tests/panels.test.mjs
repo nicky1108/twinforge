@@ -32,7 +32,7 @@ const { ImageComposer, MediaSummary, checkImages, imageInput } = await vite.ssrL
   "/src/ImageAttachments.tsx",
 );
 const { reasons } = await vite.ssrLoadModule("/src/Dashboard.tsx");
-const { SimulatorPanel, SimulatorDecision, SimulatorScenarios, FilterScenarios } = await vite.ssrLoadModule("/src/Simulator.tsx");
+const { SimulatorPanel, SimulatorDecision, SimulatorScenarios, FilterScenarios, MaterialChoices } = await vite.ssrLoadModule("/src/Simulator.tsx");
 const { ConnectorCard, ConnectorsPanel, getConnectorStatus, channelTypeLabel } =
   await vite.ssrLoadModule("/src/Connectors.tsx");
 const { ConnectorIcon } = await vite.ssrLoadModule("/src/ConnectorIcon.tsx");
@@ -1776,4 +1776,37 @@ test("模拟器展示插件命中、过滤和表情选择", () => {
   assert.match(render(DecisionLine, { item }), /影子模式.*待确认.*命中 4.*过滤 2.*可用 2.*90 分/s);
   assert.match(render(DecisionLine, { item: { ...item, plugin_id: "gif_reply", decision: "text_then_gif",
     delivery_kind: "emotion", reason: "SELECTED" } }), /文字后追加表情.*收藏表情.*已选中/s);
+});
+
+test("模拟器只为有效列表显示选项，区分同名版本并展示自选结果", () => {
+  const choices = [
+    { id: "first-choice", index: 1, title: "星河云仓科技方案", version: "v1" },
+    { id: "second-choice", index: 2, title: "星河云仓科技方案", version: "v2" },
+  ];
+  const clicks = [];
+  const buttons = MaterialChoices({ choices, disabled: false, choose: (...args) => clicks.push(args) });
+  buttons.props.children[1].props.onClick();
+  assert.deepEqual(clicks, [["2", "second-choice"]]);
+  const item = {
+    plugin_id: "material_forward", mode: "live", decision: "auto_send",
+    reason: "CHOICE_OFFERED", delivery_kind: "", candidate_count: 2, filtered_count: 0,
+    eligible_count: 2, top_score: 85,
+  };
+  const history = {
+    items: [
+      { seq: 1, role: "inbound", text: "星河云仓方案发我", plugin_decisions: [item] },
+      { seq: 2, role: "assistant", text: "请回复序号选择", choices },
+    ],
+    active_choices: { "first-choice": 5000, "second-choice": 5000 },
+    total: 2, now_ms: 1000, pending: null,
+  };
+  const panel = () => render(SimulatorPanel, { ...ruleCardProps(), simulator: channel("simulator"), history });
+  const html = panel();
+  assert.match(html, /请对方从列表中选择.*请回复序号选择.*aria-label="选择材料"/s);
+  assert.match(html, /<button type="button" aria-label="选 1，星河云仓科技方案 v1">选 1<\/button>/);
+  assert.match(html, /<button type="button" aria-label="选 2，星河云仓科技方案 v2">选 2<\/button>/);
+  assert.doesNotMatch(html, /first-choice|second-choice/);
+  history.active_choices = {};
+  assert.doesNotMatch(panel(), /aria-label="选择材料"/);
+  assert.match(render(DecisionLine, { item: { ...item, reason: "CHOICE_SELECTED" } }), /对方已选择/);
 });

@@ -90,6 +90,50 @@ def content(data):
     return str(v).strip()
 
 
+def _card_action(data):
+    def mapping(value):
+        if isinstance(value, str) and len(value) <= 8192:
+            try:
+                value = json.loads(value)
+            except (ValueError, RecursionError):
+                return {}
+        return value if isinstance(value, dict) else {}
+
+    action = mapping(data.get("action") or data.get("cardAction") or data.get("card_action"))
+    event = mapping(action.get("event") or data.get("event"))
+    name = (
+        event.get("name")
+        or action.get("name")
+        or action.get("actionName")
+        or action.get("action_name")
+        or data.get("action_name")
+        or data.get("actionName")
+        or data.get("eventName")
+    )
+    context = mapping(
+        event.get("context")
+        or action.get("context")
+        or action.get("value")
+        or data.get("action_context")
+        or data.get("actionContext")
+        or data.get("context")
+    )
+    fields = (
+        "choice_id",
+        "choiceId",
+        "choice_index",
+        "choiceIndex",
+        "index",
+        "target",
+        "target_id",
+        "targetId",
+    )
+    values = {key: context[key] for key in fields if key in context}
+    if any(type(v) not in (int, str) or len(str(v)) > 256 for v in values.values()):
+        return "", {}
+    return (name[:64] if isinstance(name, str) else ""), values
+
+
 def _conversation_read(result, conv_id):
     """Infer a read only from an explicit zero or a complete list that omits this chat."""
     if not isinstance(result, dict):
@@ -234,14 +278,26 @@ class DingTalkConnector(IMConnector):
             or data.get("eventId")
             or (mid if action == "message_received" else f"{action}:{mid}")
         )
+        conversation_id = str(
+            data.get("conversation_id")
+            or data.get("conversationId")
+            or data.get("openConversationId")
+            or ""
+        )
         dws = self.config.mode == "dws"
         raw_type = data.get("msgtype") or data.get("msgType") or data.get("message_type")
-        if self.config.location_calendar_lookup and str(raw_type).strip().lower() == "location":
+        action_name, action_context = "", {}
+        if action == "card_action":
+            if not mid or not conversation_id:
+                return None
+            action_name, action_context = _card_action(data)
+            blocks = []
+        elif self.config.location_calendar_lookup and str(raw_type).strip().lower() == "location":
             # A map card's media reference is not an image to download.
             blocks = [ContentBlock(text=content(data), raw_type="location")]
         else:
             blocks = ding_blocks(data, mid, dws)
-        if quote := data.get("quoted_message"):
+        if action != "card_action" and (quote := data.get("quoted_message")):
             qid = quote.get("message_id") or quote.get("messageId")
             parts = ding_blocks(quote, qid, dws, "quote")
             caption = "".join(p.text for p in parts)
@@ -257,7 +313,7 @@ class DingTalkConnector(IMConnector):
             )
             if not self.media or self.media.include_quoted_images:
                 blocks.extend(p for p in parts if p.kind == "image" and (qid or p.media_ref))
-        if items := data.get("forward_messages"):
+        if action != "card_action" and (items := data.get("forward_messages")):
             blocks.append(
                 ContentBlock(
                     kind="forward",
@@ -275,16 +331,13 @@ class DingTalkConnector(IMConnector):
             platform="dingtalk",
             connector_id="dingtalk",
             workspace_id=self.workspace_id,
-            conversation_id=str(
-                data.get("conversation_id")
-                or data.get("conversationId")
-                or data.get("openConversationId")
-                or ""
-            ),
+            conversation_id=conversation_id,
             conversation_type="group" if group else "dm",
             event_id=event_id,
             message_id=mid,
             event_kind=action,
+            action_name=action_name,
+            action_context=action_context,
             sender_id=sender or "unknown",
             sender_open_id_verified=dws
             and bool(sender)

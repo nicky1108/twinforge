@@ -12,6 +12,7 @@ from twinforge.agents import AgentRequest, AgentResponse
 from twinforge.agents.base import IMAGE_PARTIAL, IMAGE_UNAVAILABLE
 from twinforge.config import digest
 from twinforge.connectors.base import (
+    ContentBlock,
     IMConnector,
     OutboundMessage,
     TrustZone,
@@ -58,6 +59,7 @@ class Batch:
     stage: str = "inbound"
     silence_seconds: float = 0
     agent_id: str = ""
+    selecting: bool = False
     remote_history: list = field(default_factory=list)
     remote_history_loaded: bool = False
     remote_degraded: bool = False
@@ -358,6 +360,15 @@ class SilenceScheduler:
         if not self.audit.inbound(e, meta=meta):
             return {"status": "duplicate", "trace_id": e.trace_id}
 
+        choice = self.plugins and self.plugins.choices.match(e)
+        if choice and e.event_kind == "card_action":
+            # Only a bound choice can enter the ordinary inbound filters as a number.
+            e = e.model_copy(
+                update={
+                    "event_kind": "message_received",
+                    "blocks": [ContentBlock(text=str(choice.option.index))],
+                }
+            )
         policy = self.connector_policy(e.connector_id)
         if e.trust_zone == TrustZone.OWNER_SELF and e.event_kind == "message_received":
             e.is_from_owner = True
@@ -431,12 +442,12 @@ class SilenceScheduler:
             return route
         if pause := self.pause_for(key):
             return done("SKIPPED", "OWNER_TAKEOVER_PAUSED", pause)
-        if key in self.sending:
+        if key in self.sending or (choice and key in self.pending and self.pending[key].selecting):
             return done("SKIPPED", "IN_FLIGHT")
         if self.plugins:
-            self.plugins.cancel(*key)
+            self.plugins.cancel(*key, keep_choices=True)
         until, count = self.cooldowns.get(key, (0, 0))
-        if time.monotonic() < until:
+        if time.monotonic() < until and not choice:
             return done("SKIPPED", "COOLDOWN")
         if count >= self.policy.max_consecutive_auto_replies:
             return done("SKIPPED", "LOOP_BREAKER")
@@ -449,6 +460,7 @@ class SilenceScheduler:
             b = self.pending.setdefault(key, Batch())
         if b.events:
             self._decision(b, "MERGED", "FOLLOW_UP")
+        b.selecting = bool(choice and not b.events)
         b.events.append(e)
         b.stage = "inbound"
         b.agent_id = route["agent_id"]
@@ -750,7 +762,8 @@ class SilenceScheduler:
             simulating_plugins = plugins and event.platform == "simulator"
             policy = self.ws.enterprise_context
             ec_enabled = bool(
-                not simulating_plugins
+                not b.selecting
+                and not simulating_plugins
                 and self.ec_service
                 and policy.enabled
                 and policy.server_url
@@ -783,7 +796,8 @@ class SilenceScheduler:
                 conv_ctx = self._conversation(b, events, conn)
                 prefetch = asyncio.create_task(asyncio.to_thread(self._prefetch, events, conv_ctx))
                 if (
-                    not simulating_plugins
+                    not b.selecting
+                    and not simulating_plugins
                     and text.strip()
                     and self.live_kb
                     and any(s.enabled for s in spaces)
@@ -918,6 +932,15 @@ class SilenceScheduler:
                         relation=graph_summary.get("style_signals", {}).get("relation_tier", ""),
                     )
                     if not current():
+                        return
+                    if turn.is_selection:
+                        # A valid selection already identifies the exact reply. No model draft is needed.
+                        b.quality["reply_plugins"] = engine.plan(turn, "")
+                        if not await guard("pre_send"):
+                            return
+                        self.pending.pop(key)
+                        conn.release_media(events)
+                        await self._deliver_plugin(engine, turn, b, AgentResponse(backend=b.agent_id))
                         return
                 request = AgentRequest(
                     trace_id=event.trace_id,

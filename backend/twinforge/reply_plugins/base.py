@@ -1,13 +1,16 @@
 """Trusted extension boundary. Model output is only ever a text draft."""
 
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from twinforge.config import PluginConfig, Workspace
 from twinforge.connectors.base import EventEnvelope, IMConnector
 from twinforge.storage import Audit
 
 from .policy import RecipientGrant
+
+if TYPE_CHECKING:
+    from .material_forward.choice_session import MaterialChoice
 
 PluginId = Literal["material_forward", "gif_reply"]
 MediaKind = Literal["forward_message", "emotion"]
@@ -45,6 +48,7 @@ class ReplyPlan:
     text: str = ""
     resource: Any = field(default=None, repr=False)
     gif_only: bool = False
+    choices: tuple["MaterialChoice", ...] = field(default=(), repr=False)
 
 
 # References are process-local, single-target capabilities. No deserialization

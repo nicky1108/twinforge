@@ -74,6 +74,33 @@ const messageLabels: Record<string, string> = {
 };
 const ordinary = { sender_type: "user", message_type: "text" };
 type MessageTypes = typeof ordinary;
+type MaterialChoice = { id: string; index: number; title: string; version?: string };
+
+export function MaterialChoices({
+  choices,
+  disabled,
+  choose,
+}: {
+  choices: MaterialChoice[];
+  disabled: boolean;
+  choose: (index: string, id: string) => void;
+}) {
+  return (
+    <div className="row wrap sim-choices" role="group" aria-label="选择材料">
+      {choices.map(({ id, index, title, version }) => (
+        <button
+          type="button"
+          key={id}
+          disabled={disabled}
+          aria-label={`选 ${index}，${title} ${version || ""}`.trim()}
+          onClick={() => choose(String(index), id)}
+        >
+          选 {index}
+        </button>
+      ))}
+    </div>
+  );
+}
 
 const presets = [
   ["普通联系人", "user", "text", "模拟提问，当前进度如何？"],
@@ -175,6 +202,7 @@ type History = {
   total: number;
   has_more: boolean;
   next_before_seq: number | null;
+  active_choices?: Record<string, number>;
   items: {
     seq: number;
     message_id: string;
@@ -192,6 +220,8 @@ type History = {
     plugin_decisions?: PluginDecision[];
     plugin_delivery?: string;
     media_action?: "forward_message" | "emotion";
+    media_title?: string;
+    choices?: MaterialChoice[];
     attachments?: Attachment[];
     agent_id?: string;
     agent_name?: string;
@@ -352,6 +382,12 @@ export function SimulatorPanel({
     }
   }
   useEffect(() => {
+    const expiry = Math.min(...Object.values(history.active_choices ?? {}));
+    if (!Number.isFinite(expiry)) return;
+    const timer = setTimeout(reload, Math.max(0, expiry - history.now_ms) + 50);
+    return () => clearTimeout(timer);
+  }, [history, reload]);
+  useEffect(() => {
     if (!pending && !pause) return;
     tick(history.now_ms);
     const start = Date.now();
@@ -380,7 +416,7 @@ export function SimulatorPanel({
     content = "",
     files: File[] = [],
     previous = "",
-    attributes = types,
+    attributes: MessageTypes & { choice_id?: string } = types,
   ) {
     setBusy(true);
     try {
@@ -448,6 +484,8 @@ export function SimulatorPanel({
       ) {
         notify(new Error(result.message));
       }
+      if (attributes.choice_id && result.reason === "UNSUPPORTED_TYPE")
+        notify("该列表已失效，请重新索取材料");
       if (
         action === "read" ||
         action === "reply" ||
@@ -691,12 +729,24 @@ export function SimulatorPanel({
                         : m.media_action === "emotion"
                           ? "模拟 GIF · 开心回应"
                           : m.media_action === "forward_message"
-                            ? "模拟转发 · 产品使用手册.pdf"
+                            ? "模拟转发 · " + (m.media_title || "原文件")
                             : m.text}
                       {!m.recalled && (
                         <AttachmentBadges items={m.attachments} />
                       )}
                     </div>
+                    {m.role === "assistant" &&
+                      !m.recalled &&
+                      !!m.choices?.length &&
+                      history.active_choices?.[m.choices[0].id] && (
+                        <MaterialChoices
+                          choices={m.choices}
+                          disabled={busy || !!pending || !!pause || !binding.routable}
+                          choose={(index, id) =>
+                            act("inbound", index, [], "", { ...ordinary, choice_id: id })
+                          }
+                        />
+                      )}
                     {!m.recalled &&
                       m.plugin_decisions?.map((item) => (
                         <DecisionLine key={item.plugin_id} item={item} />

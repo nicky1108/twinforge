@@ -3845,6 +3845,11 @@ article:has(.overview-main) {
 .sim-page .chatrow > div:last-child {
   min-width: 0;
 }
+.sim-choices {
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 8px;
+}
 .sim-page .image-preview button {
   top: 0;
   right: 0;
