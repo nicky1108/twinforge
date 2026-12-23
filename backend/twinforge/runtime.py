@@ -52,6 +52,7 @@ from twinforge.knowledge.ec_secrets import (
 from twinforge.knowledge.enterprise_context import public_enterprise_context_status
 from twinforge.privacy import redact
 from twinforge.registry import Registry
+from twinforge.registry.extensions import Extensions
 from twinforge.silence import SilenceScheduler
 from twinforge.storage import Audit, HostingError, HostingStore, now_ms
 
@@ -86,6 +87,7 @@ class Runtime:
             self._clear_ec_cache()
         self._policy_config_lock = asyncio.Lock()
         self.registry = Registry(settings.home, self.folder)
+        self.extensions = Extensions(self)
         self.hosting_store = HostingStore(self.folder, ws.workspace_id)
         self.simulator = Simulator(ws.workspace_id)
         self.connectors = ConnectorRegistry()

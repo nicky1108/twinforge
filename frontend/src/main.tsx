@@ -2,7 +2,6 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Activity,
-  Blocks,
   BotMessageSquare,
   Box,
   Check,
@@ -39,8 +38,8 @@ import Simulator from "./Simulator";
 import Agents from "./Agents";
 import Graph from "./Graph";
 import Knowledge from "./Knowledge";
-import Registry from "./Registry";
 import "./style.css";
+import "./agents/extensions.css";
 
 const navigation = [
   {
@@ -83,13 +82,6 @@ const navigation = [
     name: "知识源",
     Icon: Database,
     Page: Knowledge,
-    group: "上下文与扩展",
-  },
-  {
-    id: "registry",
-    name: "MCP 与技能",
-    Icon: Blocks,
-    Page: Registry,
     group: "上下文与扩展",
   },
 ] as const;
@@ -262,6 +254,16 @@ function App() {
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
   useLayoutEffect(() => {
+    if (
+      route === "agents" &&
+      (location.hash === "#registry" || location.hash.startsWith("#registry?"))
+    ) {
+      history.replaceState(
+        history.state,
+        "",
+        "#agents" + (params.size ? "?" + params : ""),
+      );
+    }
     if (route === "simulator" && location.hash.startsWith("#connectors?")) {
       const query = new URLSearchParams(params);
       query.delete("focus");

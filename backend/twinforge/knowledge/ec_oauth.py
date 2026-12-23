@@ -436,6 +436,8 @@ def empty_status(policy):
 
 
 class ECOAuthManager:
+    callback = CALLBACK
+
     def __init__(self, folder: Path, *, on_update=None, transport=None, current_policy=None):
         self.folder = folder
         self.path = folder / "ec_oauth.json"
@@ -560,7 +562,7 @@ class ECOAuthManager:
         if not policy.server_url:
             raise HostingError(422, "EC_SERVER_URL_REQUIRED", "请先配置并保存 EC MCP 请求地址")
         origin = redirect_origin(origin)
-        uri = origin + CALLBACK
+        uri = origin + self.callback
         async with self._refresh_lock:
             data = self._load(policy)
             cached = data.client

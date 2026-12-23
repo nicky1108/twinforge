@@ -1420,3 +1420,143 @@ test("模拟器区分闭环提示和正常代回角标，两者均可追踪", ()
   assert.match(sent, /参考 1 条历史上下文 · 熟人同事口吻.*查看追踪/);
   assert.doesNotMatch(sent + skipped, /未公开|colleague_a|undefined|null/);
 });
+
+const { ExtensionsView } = await vite.ssrLoadModule("/src/agents/AgentExtensionsModal.tsx");
+const { MCPServerModal } = await vite.ssrLoadModule("/src/agents/MCPServerModal.tsx");
+const { MarketResults, marketPath, uninstallMessage } = await vite.ssrLoadModule("/src/agents/SkillsPanel.tsx");
+const mcpFlow = await vite.ssrLoadModule("/src/mcp/useOAuthFlow.ts");
+const extensionAgent = {
+  id: "codex", display_name: "Codex", status: "detected", ma_info: {},
+  supported_protocols: [], supported_cli_modes: [], checked_locations: [], bound_connectors: [],
+};
+const demoMcp = {
+  id: "docs", scope: "workspace", enabled: true, description: "读取资料",
+  display_name: "资料检索", transport: "streamable-http", url: "https://mcp.example.com/mcp",
+  command: "", args: [], env_refs: {}, auth_type: "none", api_key_header: "X-API-Key",
+  headers: [], secret_configured: false,
+};
+const demoSkills = {
+  primary_dir: "~/.codex/skills", compat_dirs: ["~/.agents/skills"], supports_skills_install: true,
+  items: ["installed", "downloaded", "external", "not_installed"].map((status, i) => ({
+    skill_id: "skill-" + i, name: "示例 " + i, source: "demo/skills", status,
+    source_type: "skills_sh", files_count: 1, in_compat_dir: i === 0,
+    managed_by_twinforge: i === 0, in_library: i < 2, needs_update: i === 0,
+    installed_path: i === 0 ? "~/.agents/skills/skill-0" : i === 2 ? "~/.codex/skills/skill-2" : null,
+  })),
+};
+
+test("旧书签保留定位参数，Agent 底座卡片与运行横幅提供统一入口", () => {
+  const main = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(main.split("function useEvents")[0], /registry|Registry|MCP 与技能|Blocks/);
+  assert.match(main, /history\.replaceState\([\s\S]*?"#agents"/);
+  const legacy = parseHash("#registry");
+  assert.equal(legacy.route, "agents");
+  assert.equal(legacy.params.get("from"), "registry");
+  const { params } = parseHash("#registry?agent=codex&tab=skills");
+  assert.equal(params.get("agent"), "codex");
+  assert.equal(params.get("tab"), "skills");
+  const active = { ...extensionAgent, protocol: "cli", started_at_ms: Date.now() };
+  const info = { supports_mcp_sync: true, supports_skills_install: true,
+    mcp_synced_count: 2, mcp_external_count: 1, skills_installed_count: 3 };
+  const html = render(AgentPanel, {
+    data: { items: [extensionAgent, { ...extensionAgent, id: "agy", display_name: "agy" }], active_agent: active },
+    params: legacy.params, summary: { items: { codex: info, agy: info } },
+  });
+  assert.match(html, /MCP 与技能已整合.*关闭提示/);
+  for (const section of html.split('<h2>可用与已安装底座')) {
+    assert.match(section, /含 1 个本机外部 MCP.*MCP 已同步 2.*Skills 已装 3.*MCP 与技能/);
+  }
+});
+
+test("MCP 和 Skills 使用紧凑列表，显示四态与外部、共享卸载警示", () => {
+  const mcps = {
+    twin_id: "demo", config_path: "~/.codex/config.toml", supports_mcp_sync: true,
+    items: ["synced", "outdated", "external", "not_synced"].map((sync_status, i) => ({
+      ...demoMcp, id: "docs-" + i, sync_status, auth_type: ["none","bearer","api_key","oauth"][i],
+    })),
+  };
+  const props = { agent: extensionAgent, skills: demoSkills, mcps };
+  const html = render(ExtensionsView, props);
+  assert.match(html, /role="tablist".*MCP 服务 \(1\/4\).*Skills 技能 \(2\)/);
+  assert.match(html, /ext-list-head.*ext-list-row.*查看配置投影预览/);
+  for (const label of ["已同步", "配置有更新", "本机外部", "未同步", "OAuth 2.0", "Bearer", "API Key", "无鉴权"])
+    assert.ok(html.includes(label));
+  const skills = render(ExtensionsView, { ...props, initialTab: "skills" });
+  assert.match(skills, /ext-list-head.*ext-list-row.*已安装到 Codex.*共享目录.*可更新.*已下载未装入.*本机已有（外部安装）.*未安装/);
+  assert.match(uninstallMessage(demoSkills.items[0]), /共享目录.*影响共用该目录/);
+  assert.match(uninstallMessage(demoSkills.items[2]), /外部安装.*确认卸载.*skill-2/);
+});
+
+test("MCP 表单保留三种传输、四种鉴权、写入式凭据和工具探测", () => {
+  const secret = randomUUID();
+  const item = { ...demoMcp, auth_type: "api_key", secret_configured: true,
+    api_key: secret, headers: [{ name:"X-Private", configured:true, value:secret }],
+    last_probe: { ok:true, message:"检测成功", latency_ms:37, tools:[{ name:"read",description:"读取示例" }] } };
+  const props = { item, agent:extensionAgent, supportsSync:true };
+  const form = render(MCPServerModal, props);
+  assert.match(form, /填写配置.*JSON 配置.*streamable-http.*sse.*stdio/);
+  assert.match(form, /无鉴权.*Bearer Token.*API Key Header.*OAuth 2.0 认证/);
+  assert.match(form, /type="password".*已设置，留空不修改.*清除密钥/);
+  assert.match(form, /工具清单.*读取示例.*保存后同步到 Codex.*同步鉴权头.*测试连接.*保存并同步/);
+  assert.ok(!form.includes(secret));
+  const local = render(MCPServerModal, { ...props, item:{ ...item, transport:"stdio" }, supportsSync:false });
+  assert.match(local, /启动命令.*启动参数.*环境变量引用/);
+  assert.doesNotMatch(local, /保存并同步|鉴权方式/);
+});
+
+test("市场加载热门和关键词结果，交叉标注本机状态与热度", () => {
+  assert.equal(marketPath(" ", "codex"), "skills-hub/popular?agent_id=codex");
+  assert.equal(marketPath("a", "codex"), "");
+  assert.equal(marketPath(" pdf ", "codex"), "skills-hub/search?q=pdf&agent_id=codex");
+  const props = { agent:extensionAgent, skills:demoSkills, data:{
+    items:demoSkills.items.map((s) => ({...s, installs:12480, is_official:true})),
+  }};
+  assert.match(render(MarketResults,{...props,query:"a"}), /至少输入 2 个字符/);
+  const result = render(MarketResults,{...props,query:""});
+  assert.match(result,/ext-list-head.*官方.*已安装.*12,480 次安装.*重新同步.*装入本 Agent.*本机已有.*下载并安装/);
+});
+
+test("通用 MCP OAuth 区分服务、作用域与工作区，弹窗降级和超时清理", async (t) => {
+  const target = {scope:"workspace",id:"docs"};
+  const origin = "http://localhost:5173";
+  const authUrl = "https://auth.example.com/login";
+  const paths = [];
+  let listener, timer, result, popup = {};
+  const globals = {
+    location:{origin}, localStorage:{getItem:()=>"demo"},
+    window:{
+      open(url,name){assert.equal(url,authUrl);assert.equal(name,"twinforge-mcp-oauth");return popup;},
+      setInterval(fn,ms){assert.equal(ms,2000);timer=fn;return 2;},
+      clearInterval(){timer=null;},
+      addEventListener(key,fn){listener=fn;},
+      removeEventListener(){listener=null;},
+    },
+    fetch:async (url)=>{paths.push(url.pathname);return {ok:true,json:async()=>({authorization_url:authUrl,expires_at_ms:Date.now()+60000})};},
+  };
+  for(const [key,value] of Object.entries(globals)){
+    const old=Object.getOwnPropertyDescriptor(globalThis,key);
+    Object.defineProperty(globalThis,key,{value,configurable:true});
+    t.after(()=>old?Object.defineProperty(globalThis,key,old):delete globalThis[key]);
+  }
+  assert.equal((await mcpFlow.openOAuth(target)).fallbackUrl,"");
+  popup=null;
+  const blocked=await mcpFlow.openOAuth(target);
+  assert.equal(blocked.fallbackUrl,authUrl);
+  const watch=(expires)=>mcpFlow.watchOAuth("demo",expires,()=>{},ok=>{result=ok;},target);
+  watch(blocked.expires);
+  const data={...target,type:"twinforge:mcp-oauth-callback",workspace:"demo",ok:true};
+  for(const change of [{id:"other"},{scope:"global"},{workspace:"other"},{type:"twinforge:ec-oauth-callback"}])
+    listener({origin,data:{...data,...change}});
+  listener({origin:authUrl,data});
+  assert.equal(result,undefined);
+  listener({origin,data});
+  assert.equal(result,true);
+  assert.equal(timer,null);
+  watch(0);
+  timer();
+  assert.equal(result,false);
+  assert.equal(listener,null);
+  await mcpFlow.clearOAuth(target);
+  assert.equal(paths[0],"/api/registry/mcp/workspace/docs/oauth/start");
+  assert.equal(paths.at(-1),"/api/registry/mcp/workspace/docs/oauth/disconnect");
+});

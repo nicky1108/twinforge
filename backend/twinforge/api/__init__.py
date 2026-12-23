@@ -55,6 +55,8 @@ from twinforge.registry import Entry, ProjectionCompiler, Scope
 from twinforge.runtime import Runtime
 from twinforge.storage import AUDIT_TABLES, HostingError, now_ms, pagination_meta
 
+from . import extensions
+
 
 def resolve_pagination(
     page: int | None = Query(None, ge=1),
@@ -214,15 +216,12 @@ class Rating(Config):
 EC_PATHS = ("/api/knowledge/enterprise-context", "/api/context/ec/oauth/")
 
 
-class OAuthStart(Config):
-    redirect_origin: str | None = None
-
-
-def _callback_page(ok, message, *, origin=None, workspace=None):
+def _callback_page(ok, message, *, origin=None, workspace=None, mcp=False, **identity):
     nonce = secrets.token_urlsafe(24)
     payload = json.dumps(
         {
-            "type": "twinforge:ec-oauth-callback",
+            "type": "twinforge:mcp-oauth-callback" if mcp else "twinforge:ec-oauth-callback",
+            **identity,
             "ok": ok,
             "workspace": workspace,
             "message": message,
@@ -238,7 +237,7 @@ def _callback_page(ok, message, *, origin=None, workspace=None):
 body {{margin: 12vh auto; max-width: 30rem; padding: 1.5rem; font: 16px/1.65 system-ui; color: #23354c}}
 button {{background:#185c55;color:white;border:0;border-radius:.5rem;padding:.75rem 1.2rem;cursor:pointer}}
 </style></head><body>
-<main><strong>TwinForge · EC MCP</strong><h1>{title}</h1><p>{html.escape(message)}。</p>
+<main><strong>TwinForge · {"MCP" if mcp else "EC MCP"}</strong><h1>{title}</h1><p>{html.escape(message)}。</p>
 <p>您可以关闭此窗口并返回 TwinForge。</p><button type="button">关闭窗口</button></main>
 <script nonce="{nonce}">
 history.replaceState(null, "", location.pathname);
@@ -290,13 +289,15 @@ def create_app(home: Path | None = None):
 
     @app.middleware("http")
     async def protect(request: Request, call_next):
-        callback = request.method == "GET" and request.url.path == CALLBACK
+        callback = request.method == "GET" and request.url.path in (CALLBACK, extensions.CALLBACK)
         if not callback and not same_host(request):
             return JSONResponse({"detail": "仅允许同源访问"}, 403)
-        is_ec = request.url.path.startswith(EC_PATHS)
-        if is_ec or request.url.path.startswith("/api/simulator/"):
-            limit = 256 * 1024 if is_ec else 20 * 1024 * 1024
-            oversized = "EC 请求不能超过 256 KiB" if is_ec else "模拟器请求不能超过 20 MiB"
+        is_mcp = request.url.path.startswith("/api/registry/mcp")
+        bounded = is_mcp or request.url.path.startswith(EC_PATHS)
+        if bounded or request.url.path.startswith("/api/simulator/"):
+            limit = 256 * 1024 if bounded else 20 * 1024 * 1024
+            label = "MCP" if is_mcp else "EC"
+            oversized = f"{label} 请求不能超过 256 KiB" if bounded else "模拟器请求不能超过 20 MiB"
             length = request.headers.get("content-length", "0")
             if not length.isdecimal() or len(length) > 12 or int(length) > limit:
                 return JSONResponse({"detail": oversized}, 413)
@@ -314,7 +315,23 @@ def create_app(home: Path | None = None):
             and await request.body()
         ):
             return JSONResponse({"detail": "需要 JSON 请求"}, 415)
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        except OSError:
+            if not request.url.path.startswith(
+                ("/api/registry", "/api/skills-hub", "/api/agents/extensions")
+            ) and not (
+                request.url.path.startswith("/api/agents/")
+                and ("/skills" in request.url.path or "/mcps" in request.url.path)
+            ):
+                raise
+            return JSONResponse(
+                {
+                    "code": "EXTENSION_STORAGE_ERROR",
+                    "detail": "无法读写扩展文件，请检查目录、权限与可用空间",
+                },
+                422,
+            )
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Cache-Control"] = "no-store"
@@ -323,6 +340,16 @@ def create_app(home: Path | None = None):
     @app.exception_handler(RequestValidationError)
     @app.exception_handler(ValidationError)
     async def validation(request, exc):
+        if request.url.path.startswith("/api/registry/mcp"):
+            detail = "请检查服务标识、地址、鉴权、启动参数及环境变量引用"
+            for error in exc.errors():
+                msg = error["msg"].removeprefix("Value error, ")
+                if error["type"] == "value_error" and msg.startswith(
+                    ("MCP ", "不能覆盖", "请求头", "凭据仅可", "服务地址", "需要启动")
+                ):
+                    detail = msg
+                    break
+            return JSONResponse({"detail": detail, "code": "INVALID_MCP_CONFIG"}, 422)
         if request.url.path.startswith(EC_PATHS):
             for error in exc.errors():
                 message = error["msg"].removeprefix("Value error, ")
@@ -360,6 +387,10 @@ def create_app(home: Path | None = None):
 
     @app.exception_handler(ValueError)
     async def invalid(request, exc):
+        if request.url.path.startswith("/api/registry/mcp"):
+            return JSONResponse(
+                {"detail": "请检查服务地址和输入参数", "code": "INVALID_MCP_CONFIG"}, 422
+            )
         if request.url.path.startswith(EC_PATHS):
             return JSONResponse({"detail": "连接器参数无效，请检查输入"}, 422)
         return JSONResponse({"detail": str(exc)[:100]}, 400)
@@ -375,6 +406,8 @@ def create_app(home: Path | None = None):
         return runtime
 
     Local = Annotated[Runtime, Depends(select)]
+
+    extensions.mount(app, Local, _callback_page)
 
     @app.get("/api/workspaces")
     async def workspaces():
@@ -840,15 +873,8 @@ def create_app(home: Path | None = None):
         return await r.search_live_spaces(body)
 
     @app.post("/api/context/ec/oauth/start")
-    async def start_ec_oauth(request: Request, r: Local, body: OAuthStart | None = None):
-        origin = request.headers.get("origin")
-        raw = body.redirect_origin if body else None
-        target = redirect_origin(
-            raw if raw is not None else origin or f"{request.url.scheme}://{request.headers['host']}"
-        )
-        if origin and redirect_origin(origin) != target:
-            raise HostingError(422, "INVALID_REDIRECT_ORIGIN", "回调地址必须与本机控制台同源")
-        return await r.start_ec_oauth(target)
+    async def start_ec_oauth(request: Request, r: Local, body: extensions.OAuthStart | None = None):
+        return await r.start_ec_oauth(extensions.origin_for(request, body))
 
     @app.get(CALLBACK, response_class=HTMLResponse)
     async def ec_oauth_callback(request: Request):
@@ -943,7 +969,9 @@ def create_app(home: Path | None = None):
 
     @app.post("/api/registry", status_code=201)
     async def create(r: Local, entry: Entry):
-        return r.registry.put(entry, create=True)
+        result = r.registry.put(entry, create=True)
+        r.extensions.updated()
+        return result
 
     @app.get("/api/registry/{scope}/{uid}")
     async def get(r: Local, scope: Scope, uid: Slug):
@@ -953,17 +981,40 @@ def create_app(home: Path | None = None):
     async def update(r: Local, scope: Scope, uid: Slug, entry: Entry):
         if entry.scope != scope or entry.id != uid:
             raise ValueError("标识或作用域不匹配")
-        return r.registry.put(entry)
+        old = r.registry.get(uid, scope)
+        protected = old.kind == "mcp" and (
+            old.headers or old.secret_configured or old.auth_type == "oauth"
+        )
+        if protected and (
+            entry.kind != old.kind
+            or any(
+                getattr(entry, k) != getattr(old, k)
+                for k in (
+                    "auth_type",
+                    "api_key_header",
+                    "url",
+                    "headers",
+                    "secret_configured",
+                    "transport",
+                )
+            )
+        ):
+            raise HostingError(422, "INVALID_MCP_CONFIG", "请通过 MCP 配置表单更新鉴权及地址")
+        result = r.registry.put(entry)
+        r.extensions.updated()
+        return result
 
     @app.patch("/api/registry/{scope}/{uid}")
     async def toggle(r: Local, scope: Scope, uid: Slug, body: Toggle):
         entry = r.registry.get(uid, scope)
         entry.enabled = body.enabled
-        return r.registry.put(entry)
+        result = r.registry.put(entry)
+        r.extensions.updated()
+        return result
 
     @app.delete("/api/registry/{scope}/{uid}")
     async def delete(r: Local, scope: Scope, uid: Slug):
-        r.registry.remove(uid, scope)
+        await r.extensions.remove(scope, uid)
         return {"ok": True}
 
     app.mount(

@@ -5,10 +5,21 @@ from typing import Literal
 
 import tomli_w
 import yaml
-from pydantic import Field, TypeAdapter, model_validator
+from pydantic import Field, TypeAdapter, field_validator, model_validator
 
-from twinforge.config import AgentName, Config, SecretRef, Slug, save_yaml
+from twinforge.config import (
+    AgentName,
+    Config,
+    McpHeaderMeta,
+    McpHeaderName,
+    SecretRef,
+    Slug,
+    save_yaml,
+    validate_mcp_endpoint,
+)
 from twinforge.privacy import redact
+
+from .files import guard
 
 Scope = Literal["global", "workspace"]
 
@@ -19,12 +30,22 @@ class Entry(Config):
     enabled: bool = True
     scope: Scope = "workspace"
     description: str = Field("", max_length=400)
+    display_name: str = Field("", max_length=120)
+    auth_type: Literal["none", "bearer", "api_key", "oauth"] = "none"
+    api_key_header: McpHeaderName = "X-API-Key"
+    secret_configured: bool = False
+    headers: list[McpHeaderMeta] = Field(default_factory=list, max_length=20)
     transport: Literal["stdio", "sse", "streamable-http"] = "stdio"
     command: str = Field("", pattern=r"^[a-zA-Z0-9_./+-]*$")
     args: list[str] = Field(default_factory=list)
     url: str = ""
     env_refs: dict[Slug, SecretRef] = Field(default_factory=dict)
     instructions: str = Field("", max_length=16000)
+
+    @field_validator("transport", mode="before")
+    @classmethod
+    def normalize_transport(cls, value):
+        return "streamable-http" if value == "streamable_http" else value
 
     @model_validator(mode="after")
     def check(self):
@@ -36,8 +57,15 @@ class Entry(Config):
         elif not (self.description or self.instructions):
             raise ValueError("请提供技能说明")
         if self.url and not re.fullmatch(r"https?://[\w.\-:\[\]]+(?:/[\w./-]*)?", self.url):
-            raise ValueError("服务地址不得含凭据、参数或片段")
-        for v in [*self.args, self.command, self.description, self.instructions, self.url]:
+            validate_mcp_endpoint(self.url)
+        for v in [
+            self.display_name,
+            *self.args,
+            self.command,
+            self.description,
+            self.instructions,
+            self.url,
+        ]:
             if redact(v) != v or re.search(
                 r"(?i)(?:bearer\s+|(?:token|password|secret|api[_-]?key|cookie)\s*[:=]|(?:sk-|xox[bp]-)[\w-]+|^[a-zA-Z0-9_-]{32,}$|^--?(?:token|password|secret|api-key)$)",
                 v,
@@ -57,6 +85,7 @@ class Registry:
         if scope is None:
             return self.list("global") + self.list("workspace")
         path = self.paths[scope]
+        guard(path)
         return (
             TypeAdapter(list[Entry]).validate_python(yaml.safe_load(path.read_text()) or [])
             if path.exists()
@@ -87,7 +116,27 @@ class Registry:
         self.save(scope, [e for e in self.list(scope) if e.id != uid])
 
     def save(self, scope, items):
+        guard(self.paths[scope])
         save_yaml(self.paths[scope], [e.model_dump() for e in items])
+
+
+def server_config(target, e):
+    local = e.transport == "stdio"
+    if target == "opencode":
+        config = (
+            {"type": "local", "command": [e.command, *e.args], "environment": e.env_refs}
+            if local
+            else {"type": "remote", "url": e.url}
+        )
+    elif target == "codex":
+        config = {"command": e.command, "args": e.args, "env": e.env_refs} if local else {"url": e.url}
+    else:
+        config = (
+            {"command": e.command, "args": e.args, "env": e.env_refs}
+            if local
+            else {"type": "http" if e.transport == "streamable-http" else "sse", "url": e.url}
+        )
+    return config
 
 
 class ProjectionCompiler:
@@ -103,26 +152,7 @@ class ProjectionCompiler:
             if e.kind == "skill":
                 skills.append(e)
                 continue
-            local = e.transport == "stdio"
-            if target == "opencode":
-                config = (
-                    {"type": "local", "command": [e.command, *e.args], "environment": e.env_refs}
-                    if local
-                    else {"type": "remote", "url": e.url}
-                )
-            elif target == "codex":
-                config = (
-                    {"command": e.command, "args": e.args, "env": e.env_refs}
-                    if local
-                    else {"url": e.url}
-                )
-            else:
-                config = (
-                    {"command": e.command, "args": e.args, "env": e.env_refs}
-                    if local
-                    else {"type": "http" if e.transport == "streamable-http" else "sse", "url": e.url}
-                )
-            servers[e.id] = config
+            servers[e.id] = server_config(target, e)
         if target == "codex":
             files["config.toml"] = tomli_w.dumps(
                 {"mcp_servers": servers, "sandbox_mode": "read-only", "approval_policy": "never"}

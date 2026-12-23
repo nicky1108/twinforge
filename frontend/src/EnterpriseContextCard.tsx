@@ -1,5 +1,6 @@
+import { McpOAuthPanel } from "./mcp/McpFormParts";
 import { useState, type FormEvent } from "react";
-import { ExternalLink, RefreshCw, ShieldCheck } from "lucide-react";
+import { ExternalLink, ShieldCheck } from "lucide-react";
 import { useECOAuth } from "./graph/useECOAuth";
 import {
   api,
@@ -40,14 +41,6 @@ export function ConnectionBadge({
   return <Tag color={color}>{label}</Tag>;
 }
 
-function beijingTime(value: string) {
-  return new Intl.DateTimeFormat("sv-SE", {
-    dateStyle: "short",
-    timeStyle: "medium",
-    timeZone: "Asia/Shanghai",
-  }).format(new Date(value));
-}
-
 export function ECPortal() {
   return (
     <a
@@ -80,14 +73,6 @@ export function ECHealth({
 }: HealthProps) {
   const auth = s.oauth;
   const flow = useECOAuth(s, refresh, onAuthorized, onDisconnected);
-  const pending = auth?.state === "authorizing";
-  const expiry = pending ? auth.pending_expires_at : auth?.expires_at;
-  const discovery = s.last_probe?.oauth_discovery;
-  const host =
-    auth?.authorization_server_host ||
-    discovery?.authorization_servers.join("、");
-  const scopes =
-    auth?.scopes.join("、") || discovery?.scopes_supported.join("、");
   return (
     <div className="stack ec-health">
       <div>
@@ -99,73 +84,15 @@ export function ECHealth({
           {s.server_url_configured ? "已设置请求地址" : "未设置直连地址"}
         </small>
       </div>
-      {auth && (
-        <>
-          <dl className="ec-oauth-meta">
-            <dt>{pending ? "链接过期时间" : "授权过期时间"}（北京时间）</dt>
-            <dd>
-              {expiry ? (
-                <time dateTime={expiry}>{beijingTime(expiry)}</time>
-              ) : (
-                "—"
-              )}
-            </dd>
-            <dt>授权域名</dt>
-            <dd>{host || "—"}</dd>
-            <dt>权限范围</dt>
-            <dd>{scopes || "—"}</dd>
-          </dl>
-          {auth.has_refresh_token && (
-            <small>
-              支持自动刷新{auth.needs_refresh && " · 下次调用自动续期"}
-            </small>
-          )}
-          {(pending || flow.fallbackUrl) && (
-            <div role="status" className="ec-oauth-pending">
-              {flow.fallbackUrl ? (
-                <a href={flow.fallbackUrl} target="_blank" rel="noreferrer">
-                  浏览器已拦截弹窗，点此手动打开授权页
-                </a>
-              ) : (
-                "请在授权窗口完成登录，此处将自动刷新。"
-              )}
-            </div>
-          )}
-          {auth.last_error && (
-            <div className="host-note" role="alert">
-              {auth.last_error}
-            </div>
-          )}
-          {dirty && <small>请先保存配置更改后再发起授权。</small>}
-        </>
-      )}
-      <div className="row wrap">
-        {auth && (
-          <>
-            <button
-              className="primary"
-              disabled={!s.server_url_configured || dirty || busy || flow.busy}
-              onClick={flow.startOAuth}
-            >
-              {["authorized", "expired", "authorizing"].includes(auth.state)
-                ? "重新授权"
-                : "发起 OAuth 授权"}
-            </button>
-            {(auth.has_token || pending || auth.client_registered) && (
-              <button
-                disabled={busy || flow.busy}
-                onClick={flow.disconnectOAuth}
-              >
-                清除授权
-              </button>
-            )}
-          </>
-        )}
-        <button disabled={busy || flow.busy} onClick={refresh}>
-          <RefreshCw />
-          刷新状态
-        </button>
-      </div>
+      <McpOAuthPanel
+        auth={auth}
+        discovery={s.last_probe?.oauth_discovery}
+        flow={flow}
+        refresh={refresh}
+        configured={s.server_url_configured}
+        dirty={dirty}
+        busy={busy}
+      />
       <div className="row wrap">
         <b>当前底座</b>
         {s.active_agent_id && s.active_agent_protocol ? (

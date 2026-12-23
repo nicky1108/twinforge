@@ -69,6 +69,10 @@ export function useData<T>(path: string, rev = 0) {
 export function parseHash(hash = location.hash) {
   const [raw, query] = hash.replace(/^#/, "").split("?", 2);
   const params = new URLSearchParams(query);
+  if (raw === "registry") {
+    if (!params.has("from")) params.set("from", "registry");
+    return { route: "agents", params };
+  }
   const route =
     raw === "connectors" && params.get("focus") === "simulator"
       ? "simulator"

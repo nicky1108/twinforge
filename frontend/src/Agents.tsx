@@ -1,5 +1,7 @@
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
+  Blocks,
+  X,
   Cable,
   Play,
   RefreshCw,
@@ -7,6 +9,8 @@ import {
   Square,
   Unlink,
 } from "lucide-react";
+import { AgentExtensionsModal } from "./agents/AgentExtensionsModal";
+import type { ExtensionSummaryMap } from "./agents/extensions";
 import { AgentIcon } from "./AgentIcon";
 import {
   AgentItem,
@@ -661,19 +665,83 @@ type SmokeResult = {
   error: string;
 };
 
-export default function Agents({ rev }: RevProps) {
+export default function Agents({ rev, params }: RevProps) {
   const [data, load] = useData<AgentList>("agents", rev);
-  return data ? <AgentPanel data={data} load={load} rev={rev} /> : <Loading />;
+  const [summary, loadSummary] = useData<ExtensionSummaryMap>(
+    "agents/extensions/summary",
+    rev,
+  );
+  return data ? (
+    <AgentPanel
+      data={data}
+      load={load}
+      rev={rev}
+      params={params}
+      summary={summary}
+      loadSummary={loadSummary}
+    />
+  ) : (
+    <Loading />
+  );
 }
 export function AgentPanel({
   data,
   load,
   rev,
+  params,
+  summary,
+  loadSummary,
 }: {
+  params?: URLSearchParams;
+  summary?: ExtensionSummaryMap;
+  loadSummary?: () => void;
   data: AgentList;
   load: () => void;
   rev: number;
 }) {
+  const [dismissed, dismiss] = useState<URLSearchParams>();
+  const [extension, openExtension] = useState(params?.get("agent") || "");
+  useEffect(() => openExtension(params?.get("agent") || ""), [params]);
+  const selected = data.items.find((a) => a.id === extension);
+  function counts(a: AgentItem) {
+    const info = summary?.items[a.id];
+    if (!info || (!info.supports_mcp_sync && !info.supports_skills_install))
+      return null;
+    return (
+      <div className="agent-ext-summary">
+        <span
+          title={
+            info.mcp_external_count
+              ? "含 " + info.mcp_external_count + " 个本机外部 MCP"
+              : undefined
+          }
+        >
+          <Tag color={info.mcp_synced_count ? "blue" : ""}>
+            MCP 已同步 {info.mcp_error ? "—" : info.mcp_synced_count}
+          </Tag>
+        </span>
+        <Tag color={info.skills_installed_count ? "teal" : ""}>
+          Skills 已装 {info.skills_error ? "—" : info.skills_installed_count}
+        </Tag>
+      </div>
+    );
+  }
+  function extensionButton(a: AgentItem) {
+    return (
+      <button
+        className="ext-open"
+        title={
+          ["mock", "qwenwork-ma"].includes(a.id)
+            ? "不支持本机文件同步，仅可管理注册表与预览"
+            : undefined
+        }
+        onClick={() => openExtension(a.id)}
+      >
+        <Blocks xmlns={undefined} />
+        MCP 与技能
+      </button>
+    );
+  }
   const [testing, test] = useState<Record<string, boolean>>({});
   const [reports, report] = useState<Record<string, SmokeResult>>({});
   async function smoke(a: AgentItem) {
@@ -877,6 +945,7 @@ export function AgentPanel({
                     {config?.last_error || a.reason}
                   </div>
                 )}
+                {counts(a)}
                 <div className="row wrap agent-footer">
                   {a.linked ? (
                     <>
@@ -910,6 +979,7 @@ export function AgentPanel({
                       {a.status === "detected" ? "配置链接" : "手动指定路径"}
                     </button>
                   )}
+                  {extensionButton(a)}
                 </div>
               </section>
             );
@@ -928,6 +998,34 @@ export function AgentPanel({
           重新探测
         </button>
       </Heading>
+      {params?.get("from") === "registry" && dismissed !== params && (
+        <div className="host-note ext-migration" role="status">
+          MCP 与技能已整合到各 Agent 底座配置中，请在下方 Agent 卡片点击「MCP
+          与技能」管理。
+          <button
+            className="icon ghost"
+            aria-label="关闭提示"
+            onClick={() => dismiss(params)}
+          >
+            <X />
+          </button>
+        </div>
+      )}
+      {selected && (
+        <AgentExtensionsModal
+          key={selected.id}
+          agent={selected}
+          rev={rev}
+          initialTab={
+            params?.get("agent") === selected.id &&
+            params.get("tab") === "skills"
+              ? "skills"
+              : "mcp"
+          }
+          onClose={() => openExtension("")}
+          onChange={loadSummary}
+        />
+      )}
       {running.length > 0 ? (
         <section className="running-agents">
           <h2>
@@ -964,6 +1062,7 @@ export function AgentPanel({
                     <div className="row wrap">
                       <Chips ids={active.bound_connectors} />
                     </div>
+                    {runningItem && counts(runningItem)}
                   </div>
                   <div className="row wrap">
                     {runningItem && (
@@ -978,6 +1077,7 @@ export function AgentPanel({
                       <Cable />
                       管理连接器
                     </button>
+                    {runningItem && extensionButton(runningItem)}
                     {runningItem && smokeButton(runningItem)}
                   </div>
                   <div className="host-danger">

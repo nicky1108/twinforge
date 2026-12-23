@@ -45,6 +45,8 @@ class AuthRequired(Exception):
 
 
 class Discovery:
+    discover_auth_on_rejection = False
+
     def __init__(self, transport, policy, secrets):
         self.transport = transport
         self.policy = policy
@@ -154,6 +156,9 @@ class Discovery:
             limit[0] = _BODY_LIMIT
             yield
 
+    def tool_policy(self, name):
+        return classify_tool_policy(name, self.policy)
+
     async def tools(self):
         init = await self.rpc("initialize", INITIALIZE, 1)
         version = init.get("protocolVersion")
@@ -180,7 +185,7 @@ class Discovery:
                 tools[name] = {
                     "name": name,
                     "description": self.clean(desc) if isinstance(desc, str) else "",
-                    **classify_tool_policy(name, self.policy),
+                    **self.tool_policy(name),
                 }
                 if len(tools) > 512:
                     raise ProtocolError
@@ -194,7 +199,7 @@ class Discovery:
         raise ProtocolError
 
 
-async def run_session(policy, secrets, oauth, *, retrieve=None):
+async def run_session(policy, secrets, oauth, *, retrieve=None, discovery=Discovery):
     """One bounded operation. Recreate the whole session once after a rejected bearer."""
     use_oauth = policy.auth_type == "oauth"
     hidden = oauth.private_values() if use_oauth and oauth else set()
@@ -203,7 +208,7 @@ async def run_session(policy, secrets, oauth, *, retrieve=None):
         raise AuthRequired
     for attempt in range(2):
         async with oauth.transport() if oauth else ec_http.safe_transport() as transport:
-            probe = Discovery(transport, policy, secrets)
+            probe = discovery(transport, policy, secrets)
             if use_oauth:
                 probe.headers = {}
                 if token:
@@ -223,6 +228,8 @@ async def run_session(policy, secrets, oauth, *, retrieve=None):
                     return await retrieve(probe, tools) if retrieve else tools
             except AuthRequired as auth:
                 if not use_oauth:
+                    if probe.discover_auth_on_rejection and auth.status == 401:
+                        auth.discovery = await probe.metadata(auth.challenge)
                     raise
                 if token and auth.status == 401:
                     if not attempt and oauth.has_refresh_token(policy):

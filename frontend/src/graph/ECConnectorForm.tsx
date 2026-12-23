@@ -1,5 +1,11 @@
 import { useState } from "react";
-import { KeyRound, Plus, ShieldCheck, Trash2 } from "lucide-react";
+import {
+  McpJsonPasteBox as ECJsonInput,
+  McpHeadersEditor,
+  type Header,
+} from "../mcp/McpFormParts";
+export { ECJsonInput };
+import { KeyRound, ShieldCheck } from "lucide-react";
 import {
   api,
   commaList,
@@ -23,12 +29,6 @@ export const lists = {
   denied_tools: "工具黑名单",
 };
 export type ListKey = keyof typeof lists;
-type Header = {
-  name: string;
-  value: string;
-  configured?: boolean;
-  imported?: string;
-};
 export type Draft = Omit<EnterpriseContextConfig, ListKey | "headers"> &
   Record<ListKey, string> & {
     headers: Header[];
@@ -111,40 +111,6 @@ export function importedFields(
       denied_mcp_servers: item.denied_mcp_servers.join(", "),
     }),
   };
-}
-
-// Only the presence of a paste reaches the rendered field, never the private JSON.
-export function ECJsonInput({
-  received,
-  reading,
-  replace,
-}: {
-  received: boolean;
-  reading: boolean;
-  replace: (value: string) => void;
-}) {
-  return (
-    <textarea
-      className="ec-json"
-      aria-label="连接器 JSON"
-      spellCheck={false}
-      autoComplete="off"
-      rows={10}
-      placeholder={JSON.stringify(
-        { mcpServers: { "ec-oauth": { url: example, headers: {} } } },
-        null,
-        2,
-      )}
-      readOnly
-      value={received ? "已接收 JSON，内容已隐藏。可重新粘贴替换。" : ""}
-      onPaste={(e) => {
-        e.preventDefault();
-        const text = e.clipboardData.getData("text");
-        if (text) replace(text);
-      }}
-      disabled={reading}
-    />
-  );
 }
 
 export function ECJsonForm({
@@ -259,13 +225,6 @@ export function ECJsonForm({
 }
 
 export function ECConnectorForm({ draft: d, change }: EditorProps) {
-  function header(index: number, patch: Partial<Header>) {
-    change({
-      headers: d.headers.map((row, i) =>
-        i === index ? { ...row, ...patch } : row,
-      ),
-    });
-  }
   function changeUrl(server_url: string, clear = false) {
     change({
       server_url,
@@ -429,66 +388,7 @@ export function ECConnectorForm({ draft: d, change }: EditorProps) {
       {d.clear_api_key && d.api_key_configured && (
         <small className="ec-warning">保存后清除原 API Key。</small>
       )}
-      <div className="stack ec-headers">
-        <div className="row kb-between">
-          <b>请求头（Headers）</b>
-          <button
-            className="link"
-            disabled={d.headers.length >= 20}
-            onClick={() =>
-              change({ headers: [...d.headers, { name: "", value: "" }] })
-            }
-          >
-            <Plus />
-            添加一行
-          </button>
-        </div>
-        {d.headers.map((row, i) => (
-          <div className="ec-header-row" key={i}>
-            <input
-              aria-label={"请求头名称 " + (i + 1)}
-              maxLength={64}
-              placeholder="Key"
-              value={row.name}
-              onChange={(e) =>
-                header(i, {
-                  name: e.target.value,
-                  configured: false,
-                  imported: undefined,
-                })
-              }
-            />
-            <input
-              aria-label={"请求头值 " + (i + 1)}
-              type="password"
-              maxLength={1024}
-              autoComplete="new-password"
-              value={row.value}
-              placeholder={
-                row.configured
-                  ? blank
-                  : row.imported
-                    ? "已从 JSON 导入"
-                    : "Value"
-              }
-              onChange={(e) => header(i, { value: e.target.value })}
-            />
-            <button
-              aria-label={"删除请求头 " + (i + 1)}
-              className="icon ghost"
-              onClick={() =>
-                change({ headers: d.headers.filter((_, n) => n !== i) })
-              }
-            >
-              <Trash2 />
-            </button>
-          </div>
-        ))}
-        <small>
-          凭据仅保存在本机，供 TwinForge
-          检测连接和按需检索。更换地址后请重新填写请求头或密钥。
-        </small>
-      </div>
+      <McpHeadersEditor headers={d.headers} change={change} />
       <label className="kb-check">
         <input
           type="checkbox"

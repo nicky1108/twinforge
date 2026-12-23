@@ -30,7 +30,8 @@ python3 -m venv .venv
 1. 在「运行总览」点击「发送测试消息」。默认等待 5 秒，观察「实时事件」「决策记录」「外发记录」。点开已代回的记录可提交反馈。
 2. 从侧栏「消息模拟器」或总览的「打开模拟器」进入独立模拟器页，切到「群聊 @」。可在右上角「规则配置」弹窗设定 1～600 秒的静默时长并保存。连续点两条预设问题，观察合并条数和倒计时重置。等到期后只生成一条带 `[AI分身代回]` 的回复。
 3. 使用默认规则再发一条，在到期前点击「模拟本人回复」或「模拟本人已读」，对应批次立即取消。空闲时也可用这两个按钮触发接管。在暂停倒计时期间发消息可看到跳过原因，点「解除暂停」后再试。「撤回」只移除目标消息。单聊和群聊各有独立历史，进程内最多保留 500 项模拟记录。聊天区首批显示 40 条，向上滚动可加载更早的消息。
-4. 在「个人图谱」搜索“小林”，查看协作关系的证据。打开“星桥计划”，点「查看原文与上下文」和「试算上下文组装」查看各层内容与 Token 估算。可在「知识源」挂载 `examples/sample-graph` 的绝对路径，切到外部会话验证披露范围。在「MCP 与技能」新增声明、启停并切换投影目标。
+4. 在「个人图谱」搜索“小林”，查看协作关系的证据。打开“星桥计划”，点「查看原文与上下文」和「试算上下文组装」查看各层内容与 Token 估算。可在「知识源」挂载 `examples/sample-graph` 的绝对路径，切到外部会话验证披露范围。
+5. 打开「Agent 底座」，在目标 Agent 的卡片上点击「MCP 与技能」。可以先查看配置投影，再决定是否同步到本机。旧书签 `#registry` 会跳转至底座页，`#agents?agent=codex&tab=skills` 可直接打开 Codex 的技能列表。
 
 ### 验证语境决策
 
@@ -82,7 +83,19 @@ python3 -m venv .venv
 
 ![Agent 底座与多 Agent 并发](docs/screenshots/agents-multi.png)
 
-**Agent 底座与多 Agent 并发**：展示 10 个本地底座的品牌图标与检测状态。Mock、Codex 和 agy 可同时运行，每个连接器只绑定一个 Agent，例如钉钉交给 Codex、飞书交给 agy、模拟器交给 Mock。
+**Agent 底座**的运行横幅与卡片显示本机 MCP 同步数和已装技能数。每个连接器只绑定一个 Agent。以下截图采用虚构工作区和示例数据。
+
+![MCP 服务列表](docs/screenshots/agent-mcp.png)
+
+**MCP 服务**按 Agent 显示同步与鉴权状态。可筛选服务、测试连接、重新同步或移除本机配置。
+
+![已管理与已检测的技能](docs/screenshots/agent-skills.png)
+
+**Skills 技能**区分已安装、已下载未装入、本机外部安装与未安装，并标明共享目录。
+
+![skills.sh 技能市场](docs/screenshots/skills-market.png)
+
+在 **skills.sh 技能市场**查看热门榜单，输入至少两个字符搜索，核对来源后可直接安装到当前 Agent。
 
 ![个人图谱与知识接入](docs/screenshots/personal-graph.png)
 
@@ -96,7 +109,11 @@ backend/twinforge/
   connectors/  silence.py          平台协议、过滤、批次、三段复检与投递
   agents/                          探针、App Server / ACP / CLI 进程、MA 客户端和托管器
   context/  knowledge/             Markdown 图谱和本地文档检索
-  registry/                        MCP、Skill 注册及配置投影
+  registry/                        MCP、Skill 注册和配置投影
+    agent_targets.py  extensions.py  本机目录映射、增量同步及底座摘要
+    mcp_config.py  mcp_secrets.py    表单与 JSON 校验、凭据加密
+    mcp_oauth.py  mcp_probe.py       独立 OAuth 与 tools/list 探测
+    skills_hub.py  skills.py         市场与 GitHub 下载、本机技能库和安装检测
   storage/  api/                   SQLite WAL、审计、REST 与 WebSocket
   web_static/                      内嵌的生产前端
 backend/tests/                     离线单元、集成及闭环测试
@@ -119,7 +136,12 @@ v1.9.0 复用接管检查的只读历史，合并进程内的短期缓存。每�
 $TWINFORGE_HOME/
   config.yaml                       绑定地址、端口、默认工作区、hash_salt_ref
   salt                              首次生成的随机盐，权限 0600
-  registry/entries.yaml             全局声明，首次添加时创建
+  mcp_secrets.key                   首次保存私密配置时生成的本机密钥，权限 0600
+  skills_library/<id>/              全局技能副本、SKILL.md 和 .twinforge-skill.json
+  registry/entries.yaml             全局公开声明
+  registry/mcp_secrets.enc.json     全局加密凭据
+  registry/mcp_oauth/<id>.json      按服务加密的 OAuth 状态
+  registry/agent_sync_state.json    各 Agent 配置路径与同步指纹
   workspaces/<id>/
     workspace.yaml                  vault_path、agents、orchestration、平台设置
     runtime.db                      Agent 链接、双模型配置、模型目录快照、运行态和连接器归属
@@ -127,7 +149,10 @@ $TWINFORGE_HOME/
     audit-YYYYMMDD-HH.jsonl         分时审计备份
     dashboard-snapshot.json          计数快照
     context_index.db  knowledge.db   图谱和文档索引
-    runtime/  registry/              隔离的 CLI 工作目录和工作区声明
+    runtime/                        隔离的 CLI 工作目录
+    registry/entries.yaml           工作区公开声明
+    registry/mcp_secrets.enc.json   工作区加密凭据
+    registry/mcp_oauth/<id>.json    工作区加密授权状态
 ```
 
 - 左上角工作区菜单可新建与切换。每个工作区独立保存索引、策略、会话和审计。REST 与 WebSocket 均支持 `?workspace=<id>`，省略则使用全局默认工作区。手工修改 YAML 后重启服务。
@@ -271,7 +296,15 @@ orchestration:
   - PNG、JPEG、GIF、WebP 的校验使用标准库。已安装 Pillow 时可处理 BMP 和缩放大图。HEIC 在 macOS 上尝试用系统自带的 sips 转为 JPEG。可给 `media.image_to_text` 配置受信任的本地摘要程序绝对路径，在底座无法原生看图时补充文字摘要。
 - **语音**。给 `media.voice_to_text` 配置受信任本机转写程序的绝对路径。转写、摘要程序接收一个已暂存的文件路径，向标准输出写 UTF-8 文字，默认超时 20 秒。语音未配置转写时保守跳过。
 - **本地 Agent**。在「Agent 底座」选择 App Server、ACP 或 CLI。常规能力探针使用隔离的 `HOME`，依据版本、帮助输出与 ACP `initialize` 握手识别能力。CLI 的常驻模式需要支持双向 `stream-json`。托管进程默认在工作区的独立目录运行，复用运行 TwinForge 的系统账号的登录配置。额外环境变量按 Agent 配置的白名单透传。仅配置受信任的可执行文件与工作目录。
-- **模板与扩展**。`opencode/hermes/dsh/codebuddy/qoder` 使用[声明式模板](backend/twinforge/agents/templates.yaml)，需针对本机版本验证参数与权限。注册表支持全局和工作区声明，同名工作区声明优先。`env_refs` 格式如 `{"API_KEY":"${MY_API_KEY}"}`。控制台生成配置与技能文件预览，保留凭据引用，不执行 MCP 服务、不修改宿主 CLI 全局配置。钉钉文档支持按需检索，其余在线适配器为预留接口。
+- **模板与扩展**。`opencode/hermes/dsh/codebuddy/qoder` 使用[声明式模板](backend/twinforge/agents/templates.yaml)，需针对本机版本验证参数与权限。注册表支持全局和工作区声明，同名工作区声明优先。`env_refs` 格式如 `{"API_KEY":"${MY_API_KEY}"}`。投影预览保留凭据引用。同步会写入所选 Agent 的真实配置。钉钉文档支持按需检索，其余在线适配器为预留接口。
+
+### 管理本机 MCP 与技能
+
+- 进入「Agent 底座 → MCP 与技能」查看目标路径。未安装的底座也可预配置。Mock 和千问办公 MA 不支持本机文件同步。需要隔离测试时，在启动前设置 `TWINFORGE_HOME` 与 `TWINFORGE_AGENT_TARGETS_HOME` 为不同的临时目录。后者会覆盖各底座用户目录及其环境变量。
+- MCP 支持填写表单或粘贴单服务 JSON、`mcpServers`。远程服务使用 HTTPS 或本机回环地址，可选无鉴权、Bearer、API Key 或 OAuth 2.0。选择 OAuth 后先保存，再点「发起 OAuth 授权」。授权成功会自动探测工具。更换地址或认证方式后需要重新输入或清除凭据。
+- 「测试连接」执行初始化与 `tools/list`。**测试 stdio 会以当前系统账号启动命令**，临时工作目录无法隔离该账号的文件访问权限。仅测试自己信任的命令。环境变量只填引用。
+- 支持本机同步的底座默认勾选「保存后同步」。同步按服务标识合并配置，例如 `~/.codex/config.toml` 或 `~/.claude.json`。默认不写鉴权头。显式勾选同步鉴权头会把明文写入本机 Agent 配置并设为 `0600`。OAuth 令牌始终留在 TwinForge。删除注册项会保留已同步副本，需在对应底座单独移除。同步不改变托管会话原有的权限限制。
+- 技能可手写，或从 skills.sh 查找并从 GitHub 下载。请确认仓库来源可信。每个技能最多 50 个文件、总计 5 MiB，单文件最大 512 KiB。GitHub 限流时可能只下载 `SKILL.md`，页面会提示附件缺失。安装会把全局库副本复制到选定底座的主目录。「刷新检测」会同时扫描主目录和兼容目录。卸载保留全局库副本，删除共享目录中的技能会影响其他使用该目录的底座。
 
 ### 连接本机 Codex
 
@@ -376,8 +409,11 @@ curl -fsS "$base/api/audit"
 | `POST /api/agents/{id}/start`、`POST /api/agents/{id}/stop` | 默认独立启停。仅显式传 `{"switch":true}` 启动时先停其他实例 |
 | `GET/PUT/DELETE /api/connectors/{cid}/binding` | 查询、分配或解除归属。PUT 指定 `agent_id` 即可原子改绑。显式传 `"reassign":false` 时冲突返回 409 `CONNECTOR_ALREADY_BOUND` |
 | `GET/POST /api/agents/{id}/connectors`、`DELETE /api/agents/{id}/connectors/{cid}` | 查询受管连接器、按 `connector_ids` 原子批量绑定或逐项解绑。批量绑定默认检查冲突，确认改绑传 `"reassign":true` |
+| `GET /api/agents/extensions/summary`、`GET /api/agents/{id}/mcps`、`GET /api/agents/{id}/skills` | 聚合统计、本机同步与安装检测 |
+| `POST /api/registry/mcp`、`POST /api/registry/mcp/parse-json`、`POST /api/registry/mcp/test` | 新增服务、脱敏预览与工具探测 |
+| `GET /api/skills-hub/popular`、`GET /api/skills-hub/search?q=pdf`、`POST /api/skills-hub/download` | 热门、搜索与下载，可用 `install_to_agent_id` 指定安装目标 |
 
-`/ws/events` 按工作区推送审计变更及 `agent_state`、`agent_models_updated`、`connector_binding`、`connector_policy_updated`、`takeover_pause_updated`、`agent_action_required`、`cli_connector_status`、`graph_config_updated`、`graph_curation_updated`、`live_spaces_updated`、`enterprise_context_updated`。`POST /api/simulator/reply`、`/read`、`/recall` 与入站接口使用相同的会话标识。API 调用 `GET /api/registry/projection?target=codex` 可查看投影。
+`/ws/events` 按工作区推送审计变更及 `agent_extensions_updated`、`agent_state`、`agent_models_updated`、`connector_binding`、`connector_policy_updated`、`takeover_pause_updated`、`agent_action_required`、`cli_connector_status`、`graph_config_updated`、`graph_curation_updated`、`live_spaces_updated`、`enterprise_context_updated`。`POST /api/simulator/reply`、`/read`、`/recall` 与入站接口使用相同的会话标识。API 调用 `GET /api/registry/projection?target=codex` 可查看投影。
 
 ```bash
 .venv/bin/pytest -q

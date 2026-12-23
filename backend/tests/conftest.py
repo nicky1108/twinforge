@@ -23,6 +23,7 @@ def pytest_configure():
 @pytest.fixture(autouse=True)
 def isolated(monkeypatch, tmp_path):
     monkeypatch.setenv("TWINFORGE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("TWINFORGE_AGENT_TARGETS_HOME", str(tmp_path / "targets"))
     # Never invoke installed agents or use machine credentials in the test suite.
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
