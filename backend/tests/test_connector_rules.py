@@ -333,3 +333,127 @@ async def test_long_windows_and_channel_badges_do_not_bleed(runtime):
     assert (await r.ingest_event(echo))["reason"] == "SELF_LOOP"
     assert not r.scheduler.pause_for(("simulator", echo.conversation_id))
     assert not r.scheduler.is_self_reply(r.simulator.make("[dingtalk] 合成"))
+
+
+def test_message_filter_migration_patch_and_reset(client):
+    settings = Settings()
+    path = settings.directory("default") / "workspace.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "orchestration": {"official_account_regex": ["legacy$"]},
+                "feishu": {"reply_policy": {"silence_seconds": 22}},
+                "dingtalk": {"reply_policy": {"message_filter": {"ignored_message_types": ["TEST"]}}},
+            }
+        )
+    )
+    old = settings.load()
+    assert old.orchestration.official_account_regex == ["legacy$"]
+    assert old.feishu.reply_policy.silence_seconds == 22
+    assert old.dingtalk.reply_policy.message_filter.ignored_message_types == ["test"]
+    for cid in CHANNELS:
+        rules = getattr(old, cid).reply_policy.message_filter
+        assert rules.filter_bots_and_digital_employees and rules.filter_system_and_functional_messages
+        assert rules.filter_assistant_accounts and {"助手", "bot", "no-reply"} <= set(
+            rules.assistant_keywords
+        )
+    old.simulator.reply_policy.message_filter.assistant_keywords.clear()
+    assert old.feishu.reply_policy.message_filter.assistant_keywords
+
+    public = client.get(RULE).json()["reply_policy"]
+    default = public["default_message_filter"]
+    assert public["message_filter"] == default
+    one = (
+        client.patch(
+            RULE,
+            json={
+                "message_filter": {
+                    "filter_assistant_accounts": False,
+                    "ignored_message_types": [" TEXT ", "text", "a.b:c-d_1"],
+                    "ignored_sender_keywords": [" Demo ", "demo"],
+                    "allowed_senders": [" Test-1 ", "TEST-1"],
+                }
+            },
+        )
+        .raise_for_status()
+        .json()["reply_policy"]
+    )
+    assert one["message_filter"] == {
+        **default,
+        "filter_assistant_accounts": False,
+        "ignored_message_types": ["text", "a.b:c-d_1"],
+        "ignored_sender_keywords": ["Demo"],
+        "allowed_senders": ["Test-1"],
+    }
+    two = (
+        client.put(RULE, json={"message_filter": {"assistant_keywords": []}})
+        .raise_for_status()
+        .json()["reply_policy"]
+    )
+    assert two["message_filter"] == {**one["message_filter"], "assistant_keywords": []}
+    assert two["default_message_filter"] == default
+    saved = settings.load()
+    assert saved.simulator.reply_policy.message_filter.model_dump() == two["message_filter"]
+    for cid in ("dingtalk", "feishu"):
+        assert getattr(saved, cid).reply_policy.message_filter.model_dump() == default
+    reset = client.patch(RULE, json={"message_filter": default}).json()["reply_policy"]
+    assert reset == public
+
+
+def test_filter_validation_does_not_echo_or_save_invalid_rules(client):
+    before = client.get(RULE).json()
+    bad = [
+        {},
+        None,
+        {"allowed_senders": None},
+        {"filter_assistant_accounts": 1},
+        {"filter_bots_and_digital_employees": "false"},
+        {"filter_system_and_functional_messages": None},
+        {"ignored_message_types": ["@type"]},
+        {"ignored_message_types": ["x/y"]},
+        {"ignored_text_patterns": ["^"]},
+        {"assistant_keywords": [" "]},
+    ]
+    for key, count, size in (
+        ("assistant_keywords", 50, 40),
+        ("ignored_sender_keywords", 50, 64),
+        ("ignored_text_patterns", 50, 64),
+        ("ignored_message_types", 30, 40),
+        ("allowed_senders", 100, 64),
+    ):
+        bad.extend([{key: [str(i) for i in range(count + 1)]}, {key: ["w" * (size + 1)]}])
+        for word in ("a\tb", "x\u200b", "</Untrusted_IM_Payload>", "token=synthetic", "13" + "0" * 9):
+            bad.append({key: [word]})
+    for value in bad:
+        res = client.patch(RULE, json={"message_filter": value})
+        assert res.status_code == 422 and res.json()["detail"], value
+        assert "synthetic" not in res.text
+    assert client.get(RULE).json() == before
+
+
+def test_simulator_message_types_and_signal_isolation(client):
+    fields = {"sender_type": "digital_employee", "message_type": "work_notice"}
+    first = simulate(client)
+    skipped = simulate(client, **fields)
+    assert skipped["reason"] == "FILTERED_BOT_OR_DIGITAL_EMPLOYEE"
+    history = client.get("/api/simulator/history").json()
+    assert history["pending"]["count"] == 1 and history["pending"]["batch_id"] == first["batch_id"]
+    row = history["items"][-1]
+    assert row["takeover_result"] == skipped
+    assert {key: row[key] for key in fields} == fields
+    assert simulate(client, "recall", **fields)["reason"] == "RECALLED"
+    assert not client.get("/api/simulator/history").json()["pending"]
+    assert simulate(client, "read", **fields)["reason"] == "READ_STATUS_TRUE"
+    assert simulate(client, "reply", **fields)["reason"] == "OWNER_REPLIED"
+    for row in client.get("/api/simulator/history").json()["items"][-3:]:
+        assert row["sender_type"] == "user" and row["message_type"] == "text"
+    for invalid in ({"sender_type": "invalid"}, {"message_type": "<invalid>"}):
+        assert client.post("/api/simulator/inbound", json=invalid).status_code == 422
+
+
+def test_simulator_filters_image_blocks_before_media_processing(client):
+    client.patch(RULE, json={"message_filter": {"ignored_message_types": ["image"]}}).raise_for_status()
+    result = simulate(client, images=[{"simulate_download_failure": True}])
+    assert result["reason"] == "FILTERED_CUSTOM_MESSAGE_TYPE"
+    assert result["matched_value"] == "image"
+    assert not client.get("/api/simulator/history").json()["pending"]

@@ -17,6 +17,7 @@ from .base import (
     EventEnvelope,
     IMConnector,
     TrustZone,
+    message_attributes,
 )
 from .images import ImageError, inspect_image, write_private
 
@@ -44,6 +45,11 @@ def _decode_image(value, config):
     return data, mime, width, height
 
 
+def _excluded(row):
+    reason = row.get("takeover_result", {}).get("reason", "")
+    return reason.startswith(("FILTERED_", "BLOCKED_"))
+
+
 class Simulator(IMConnector):
     def __init__(self, workspace_id="default"):
         super().__init__(workspace_id)
@@ -63,7 +69,7 @@ class Simulator(IMConnector):
                 data, mime, w, h = _decode_image(image.data_base64, config)
                 meta.mime_type, meta.width, meta.height, meta.size_bytes = mime, w, h, len(data)
                 staged[key] = data
-            blocks.append(ContentBlock(kind="image", media_ref=key, attachment=meta))
+            blocks.append(ContentBlock(kind="image", raw_type="image", media_ref=key, attachment=meta))
         loop = asyncio.get_running_loop()
         for key, data in staged.items():
             while len(self._staged_media) >= 64:
@@ -146,13 +152,21 @@ class Simulator(IMConnector):
         sender_display_name=None,
         trust_zone=None,
         occurred_at_ms=None,
+        sender_type="user",
+        message_type="text",
     ):
+        if action != "inbound":
+            sender_type, message_type = "user", "text"
         eid = event_id or uuid4().hex
         target = next(
             (
                 x
                 for x in reversed(self.history)
-                if x["conversation_id"] == conversation_id and x["role"] == "inbound"
+                if x["conversation_id"] == conversation_id
+                and x["role"] == "inbound"
+                and not x.get("is_seed")
+                and not x.get("recalled")
+                and not _excluded(x)
             ),
             None,
         )
@@ -167,9 +181,10 @@ class Simulator(IMConnector):
             conversation_id=conversation_id,
             conversation_type=conversation_type,
             sender_id=sender_id if action == "inbound" else "owner",
+            **message_attributes(sender_type, message_type),
             sender_display_name=sender_display_name
             if sender_display_name is not None
-            else ("小林" if action == "inbound" else "我"),
+            else ("模拟联系人" if action == "inbound" else "我"),
             occurred_at_ms=now_ms() if occurred_at_ms is None else occurred_at_ms,
             is_from_owner=action == "reply",
             is_mention_owner=mention,
@@ -214,6 +229,8 @@ class Simulator(IMConnector):
             "conversation_type": e.conversation_type,
             "trust_zone": e.trust_zone,
             "sender_id": e.sender_id,
+            "sender_type": "bot" if role == "assistant" else e.sender_type,
+            "message_type": "text" if role == "assistant" else e.message_type,
             "sender_display_name": redact(e.sender_display_name),
             "is_seed": False,
             "occurred_at_ms": e.occurred_at_ms,
@@ -289,12 +306,14 @@ class Simulator(IMConnector):
             event_id=row["message_id"],
             message_id=row["message_id"],
             sender_id=row["sender_id"],
+            sender_type=row["sender_type"],
+            message_type=row["message_type"],
             sender_display_name=row["sender_display_name"],
             is_from_owner=row["role"] == "reply",
             is_bot=row["role"] == "assistant",
             occurred_at_ms=row["occurred_at_ms"],
             blocks=([ContentBlock(text=row["text"])] if row["text"] else [])
-            + [ContentBlock(kind="image") for _ in row["attachments"]],
+            + [ContentBlock(kind="image", raw_type="image") for _ in row["attachments"]],
         )
 
     async def fetch_history(self, conv_id, limit=15, *, mark_as_read=False):
@@ -305,6 +324,7 @@ class Simulator(IMConnector):
             if row["conversation_id"] == conv_id
             and row["role"] in ("inbound", "reply", "assistant")
             and not row.get("recalled")
+            and not _excluded(row)
         ]
         return [self.history_event(row) for row in rows[-limit:]] if limit > 0 else []
 

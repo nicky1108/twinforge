@@ -21,6 +21,7 @@ import {
   RunningAgent,
   runningAgents,
   type ConnectorReplyPolicy,
+  type MessageFilterMatch,
   type TraceContextMeta,
   type GraphRetrievalMeta,
   type ContextDecisionMeta,
@@ -132,6 +133,12 @@ export const reasons: Record<string, string> = {
   AGENT_FAILED: "底座调用失败",
   CHECK_FAILED: "复检失败",
   OFFICIAL_ACCOUNT: "官方账号",
+  FILTERED_BOT_OR_DIGITAL_EMPLOYEE: "机器人或数字员工",
+  FILTERED_SYSTEM_OR_FUNCTIONAL: "系统、工作通知或功能消息",
+  FILTERED_ASSISTANT_ACCOUNT: "助手类账号",
+  FILTERED_CUSTOM_SENDER: "发送者关键词",
+  FILTERED_CUSTOM_MESSAGE_TYPE: "自定义消息类型",
+  FILTERED_CUSTOM_TEXT: "内容关键词",
   NOT_DIRECTED: "未定向提及",
   SELF_LOOP: "防循环",
   COOLDOWN: "冷却中",
@@ -164,6 +171,7 @@ type TraceDetail = Record<Tab, Row[]> & {
     model_used?: string;
     applied_rule?: Partial<ConnectorReplyPolicy> & {
       bound_agent_id?: string | null;
+      message_filter_match?: MessageFilterMatch;
       effective_takeover_mode?: string;
       degraded?: boolean;
       trigger_mode?: string;
@@ -196,6 +204,7 @@ function conversation(type: string) {
 
 export function TraceRule({ summary }: { summary: TraceDetail["summary"] }) {
   const rule = summary.applied_rule;
+  const match = rule?.message_filter_match;
   const agent = summary.agent_id;
   const mode = rule?.effective_takeover_mode;
   const bound = rule?.bound_agent_id;
@@ -221,6 +230,23 @@ export function TraceRule({ summary }: { summary: TraceDetail["summary"] }) {
       )}
       <span>处理模型</span>
       <b>{summary.model_used || "—"}</b>
+      {match && (
+        <div className="trace-filter-match">
+          <b>
+            消息过滤拦截 · {reasons[match.reason_code] || match.reason_code}
+          </b>
+          <div>
+            <span>命中规则</span> <code>{match.matched_rule}</code>
+          </div>
+          <div>
+            <span>命中值</span> {match.matched_value}
+          </div>
+          <div>
+            <span>发送者 / 消息类型</span> {match.sender_type} /{" "}
+            {match.message_type}
+          </div>
+        </div>
+      )}
       {rule?.silence_seconds != null && (
         <>
           <span>静默时长</span>

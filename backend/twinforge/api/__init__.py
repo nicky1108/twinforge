@@ -113,6 +113,10 @@ class SimulatorSeedRequest(SimulatorConversation):
 
 
 class Simulation(SimulatorConversation):
+    sender_type: Literal["user", "bot", "digital_employee", "app", "system", "assistant", "unknown"] = (
+        "user"
+    )
+    message_type: str = Field("text", pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,39}$")
     images: list[SimulatorImageInput] = Field(default_factory=list, max_length=8)
     context_messages: list[SimulatorContextMessage] = Field(default_factory=list, max_length=20)
     sender_id: str = Field("guest", min_length=1, max_length=128)

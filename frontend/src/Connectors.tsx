@@ -5,6 +5,7 @@ import { ConnectorIcon } from "./ConnectorIcon";
 import { ConnectorConfigModal } from "./ConnectorConfigModal";
 import {
   effectiveTakeoverLabel,
+  filterSummary,
   formatPauseDuration,
 } from "./ConnectorRuleCard";
 import {
@@ -100,9 +101,11 @@ export function ConnectorCard({
       : "仅取消当前批次") +
     " · " +
     effectiveTakeoverLabel(c);
-  const badge = policy.reply_badge_enabled
-    ? "已开启 · " + policy.reply_badge_text
-    : "已关闭";
+  const timing =
+    policy.silence_seconds +
+    "s · " +
+    (policy.reply_badge_enabled ? policy.reply_badge_text : "标签已关闭");
+  const filter = filterSummary(policy.message_filter);
   return (
     <section
       className={"card connector-card" + (status.connected ? " connected" : "")}
@@ -164,12 +167,12 @@ export function ConnectorCard({
         </div>
       )}
       <dl className="connector-rules-summary">
-        <dt>静默时长</dt>
-        <dd>{policy.silence_seconds} 秒</dd>
+        <dt>静默 / 标签</dt>
+        <dd title={timing}>{timing}</dd>
         <dt>接管暂停</dt>
         <dd title={takeover}>{takeover}</dd>
-        <dt>AI 标签</dt>
-        <dd title={badge}>{badge}</dd>
+        <dt>消息过滤</dt>
+        <dd title={filter.details}>{filter.label}</dd>
       </dl>
       <div className="connector-footer">
         {error && (

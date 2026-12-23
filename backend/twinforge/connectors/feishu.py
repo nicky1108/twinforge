@@ -22,6 +22,7 @@ from .base import (
     UnavailableHistory,
     fresh,
     timestamp,
+    wire_message_attributes,
 )
 from .cli_manager import (
     AUTH_FAILURE,
@@ -124,9 +125,8 @@ class FeishuConnector(IMConnector):
         sender = event.get("sender", {})
         sid = sender.get("sender_id", {}).get("open_id") or ("operator" if recall else "")
         raw = m.get("content") or {}
-        blocks = feishu_blocks(
-            raw, m.get("message_type") or "", m["message_id"], self.config.mode == "cli"
-        )
+        msg_type = m.get("message_type") or m.get("msg_type") or "text"
+        blocks = feishu_blocks(raw, msg_type, m["message_id"], self.config.mode == "cli")
         text = " ".join(b.text for b in blocks)
         mentions = m.get("mentions") or []
         owner = self.config.get("owner_id")
@@ -146,7 +146,7 @@ class FeishuConnector(IMConnector):
             sender_display_name=sender.get("name") or sender.get("sender_name") or "",
             is_from_owner=bool(owner and sid == owner),
             is_read=m.get("is_read") is True,
-            is_bot=sender.get("sender_type") in ("app", "bot"),
+            **wire_message_attributes(msg_type, data, event, m),
             is_mention_owner=at,
             is_mention_all="@_all" in text,
             occurred_at_ms=timestamp(m.get("create_time") or header.get("create_time")),
@@ -170,9 +170,8 @@ class FeishuConnector(IMConnector):
         sid = open_id(data.get("sender_id") or sender.get("id") or sender.get("sender_id"))
         mid = data.get("message_id") or data.get("id")
         raw = data.get("content") or (data.get("body") or {}).get("content") or ""
-        blocks = feishu_blocks(
-            raw, data.get("message_type") or data.get("msg_type") or "text", mid, True
-        )
+        msg_type = data.get("message_type") or data.get("msg_type") or "text"
+        blocks = feishu_blocks(raw, msg_type, mid, True)
         text = " ".join(b.text for b in blocks)
         mentions = {open_id(m.get("id")) for m in data.get("mentions") or []}
         owner = self.config.get("owner_id")
@@ -191,7 +190,7 @@ class FeishuConnector(IMConnector):
             event_kind="message_recalled" if data.get("deleted") else "message_received",
             is_from_owner=bool(owner and sid == owner),
             is_read=data.get("is_read") is True,
-            is_bot=(data.get("sender_type") or sender.get("sender_type")) in ("app", "bot"),
+            **wire_message_attributes(msg_type, data),
             is_mention_owner=bool(ids & mentions),
             is_mention_all="@_all" in text or "@_all" in mentions or "all" in mentions,
             blocks=blocks,
@@ -308,10 +307,10 @@ class FeishuConnector(IMConnector):
                     message_id=item["message_id"],
                     event_id=item["message_id"],
                     is_from_owner=item["sender"]["id"] == owner,
-                    is_bot=item["sender"].get("sender_type") in ("app", "bot"),
+                    **wire_message_attributes(item.get("message_type") or item.get("msg_type"), item),
                     blocks=feishu_blocks(
                         (item.get("body") or {}).get("content") or item.get("content") or "",
-                        item.get("msg_type") or "text",
+                        item.get("message_type") or item.get("msg_type") or "text",
                         item["message_id"],
                         False,
                     ),

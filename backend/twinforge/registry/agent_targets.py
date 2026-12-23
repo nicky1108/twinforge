@@ -16,7 +16,7 @@ from twinforge.privacy import redact
 from twinforge.storage import HostingError, now_ms
 
 from . import server_config
-from .files import encode, read_bytes, write_bytes
+from .files import MAX_AGENT_CONFIG, encode, open_target, read_bytes, write_bytes
 from .mcp_secrets import invalid
 
 AGENT_IDS = (*NAMES, "cursor", "openclaw")
@@ -30,6 +30,7 @@ class AgentTarget:
     compat_config: Path | None = None
     primary: Path | None = None
     compat: tuple[Path, ...] = ()
+    trusted_root: Path | None = None
 
 
 def agent_target(agent_id, custom=()):
@@ -39,42 +40,59 @@ def agent_target(agent_id, custom=()):
     if aid in ("mock", "qwenwork-ma"):
         return AgentTarget(aid)
     override = os.getenv("TWINFORGE_AGENT_TARGETS_HOME")
-    home = Path(override).absolute() if override else real_user_home()
+    try:
+        # Keep the original HOME prefix for absolute link hops. Sync records and
+        # skill paths still use the canonical home across changes of alias.
+        root = Path(override or os.getenv("HOME") or real_user_home()).expanduser().absolute()
+        home = root.resolve()
+    except (RuntimeError, OSError):
+        raise invalid("无法解析本机 Agent 配置目录") from None
 
-    def directory(var, default):
-        value = os.getenv(var)
-        if not override and value:
+    def configured_directory(var):
+        if not override and var and (value := os.getenv(var)):
+            # Keep aliases and any ".." components visible to guard().
             return Path(value).expanduser().absolute()
-        return home / default
+        return None
 
     shared = home / ".agents/skills"
     if aid == "claude-code":
         return AgentTarget(
             aid,
             home / ".claude.json",
+            trusted_root=root,
             compat_config=home / ".claude/.mcp.json",
-            primary=directory("CLAUDE_CONFIG_DIR", ".claude") / "skills",
+            primary=(configured_directory("CLAUDE_CONFIG_DIR") or home / ".claude") / "skills",
         )
     if aid == "agy":
         folder = home / ".gemini/antigravity"
         return AgentTarget(
             aid,
             folder / "mcp_config.json",
+            trusted_root=root,
             compat_config=home / ".agents/mcp.json",
             primary=shared,
             compat=(folder / "skills",),
         )
     layouts = {
-        "codex": (directory("CODEX_HOME", ".codex"), "config.toml", "mcp_servers"),
-        "opencode": (directory("OPENCODE_CONFIG_DIR", ".config/opencode"), "opencode.json", "mcp"),
-        "hermes": (directory("HERMES_HOME", ".hermes"), "mcp.json", "mcpServers"),
-        "cursor": (home / ".cursor", "mcp.json", "mcpServers"),
-        "openclaw": (home / ".openclaw", "mcp.json", "mcpServers"),
+        "codex": ("CODEX_HOME", ".codex", "config.toml", "mcp_servers"),
+        "opencode": ("OPENCODE_CONFIG_DIR", ".config/opencode", "opencode.json", "mcp"),
+        "hermes": ("HERMES_HOME", ".hermes", "mcp.json", "mcpServers"),
+        "cursor": (None, ".cursor", "mcp.json", "mcpServers"),
+        "openclaw": (None, ".openclaw", "mcp.json", "mcpServers"),
     }
     if aid in layouts:
-        folder, name, key = layouts[aid]
-        return AgentTarget(aid, folder / name, key, primary=folder / "skills", compat=(shared,))
-    return AgentTarget(aid, home / f".{aid}/mcp.json", primary=shared)
+        var, default, name, key = layouts[aid]
+        configured = configured_directory(var)
+        folder = configured or home / default
+        return AgentTarget(
+            aid,
+            folder / name,
+            key,
+            trusted_root=configured or root,
+            primary=folder / "skills",
+            compat=(shared,),
+        )
+    return AgentTarget(aid, home / f".{aid}/mcp.json", trusted_root=root, primary=shared)
 
 
 def _unique(pairs):
@@ -84,8 +102,8 @@ def _unique(pairs):
     return obj
 
 
-def _read(path, key):
-    raw = read_bytes(path, 8 * 1024 * 1024)
+def _read(path, key, **access):
+    raw = read_bytes(path, MAX_AGENT_CONFIG, **access)
     try:
         if raw is None:
             return {}
@@ -105,11 +123,14 @@ def fingerprint(data):
     return hashlib.sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def _write(path, data):
+def _write(path, data, *, target=None):
     raw = tomli_w.dumps(data).encode() if path.suffix == ".toml" else encode(data)
-    if len(raw) > 8 * 1024 * 1024:
+    if len(raw) > MAX_AGENT_CONFIG:
         raise invalid("本机配置文件过大")
-    write_bytes(path, raw)
+    if target is None:
+        write_bytes(path, raw)
+    else:
+        target.write(raw)
 
 
 class AgentMcp:
@@ -123,7 +144,22 @@ class AgentMcp:
         self.managed = self.state.setdefault("mcp_sync", {}).setdefault(target.id, {})
         if not isinstance(self.managed, dict):
             raise invalid()
-        self.files = {p: _read(p, target.key) for p in (target.config, target.compat_config) if p}
+        # The trusted Agent root can contain TwinForge itself. Protect both data
+        # homes and the real locations of the workspace tree and registry folders.
+        self._config_access = {
+            "allow_symlink_under": target.trusted_root,
+            "excluded_roots": (
+                home,
+                Path.home() / ".twinforge",
+                home / "workspaces",
+                *(vault.folder for vault in vaults.values()),
+            ),
+        }
+        self.files = {
+            p: _read(p, target.key, **self._config_access)
+            for p in (target.config, target.compat_config)
+            if p
+        }
         self.locations = {}
         for p, data in self.files.items():
             for uid in data.get(target.key, {}):
@@ -197,16 +233,19 @@ class AgentMcp:
             }
 
     def _commit(self, path):
-        previous = read_bytes(path, 8 * 1024 * 1024)
-        _write(path, self.files[path])
-        try:
-            _write(self.path, self.state)
-        except BaseException:
-            if previous is None:
-                path.unlink(missing_ok=True)
-            else:
-                write_bytes(path, previous)
-            raise
+        with open_target(path, create=True, **self._config_access) as target:
+            previous = target.read(MAX_AGENT_CONFIG)
+            _write(path, self.files[path], target=target)
+            try:
+                # Do not publish a successful sync for a redirected configuration.
+                with open_target(path, **self._config_access) as current:
+                    if current is None:
+                        raise invalid("本机 MCP 配置目标已改变")
+                    current.verify(target.written)
+                _write(self.path, self.state)
+            except BaseException:
+                target.rollback(previous)
+                raise
 
     def sync(self, entry, values):
         self.require_support()

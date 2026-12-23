@@ -16,6 +16,7 @@ from .base import (
     IMConnector,
     fresh,
     timestamp,
+    wire_message_attributes,
 )
 from .cli_manager import (
     AUTH_FAILURE,
@@ -125,6 +126,7 @@ class DingTalkConnector(IMConnector):
         data = raw.get("data", raw.get("payload", raw))
         if isinstance(data, str):
             data = json.loads(data)
+        sources = (raw,) if data is raw else (raw, data)
         data = {**raw, **data}
         kind = str(data.get("type") or data.get("eventType") or data.get("event_kind", ""))
         owner = self.config.get("owner_id")
@@ -149,6 +151,9 @@ class DingTalkConnector(IMConnector):
             or data.get("recaller_open_dingtalk_id")
             or ""
         )
+        display = data.get("sender")
+        if isinstance(display, dict):
+            display = display.get("name") or display.get("sender_name")
         action = "message_received"
         if "recall" in kind:
             action = "message_recalled"
@@ -220,9 +225,7 @@ class DingTalkConnector(IMConnector):
             message_id=mid,
             event_kind=action,
             sender_id=sender or "unknown",
-            sender_display_name=str(
-                data.get("sender") or data.get("senderNick") or data.get("senderName", "")
-            ),
+            sender_display_name=str(data.get("senderNick") or data.get("senderName") or display or ""),
             is_from_owner=bool(
                 data.get("is_from_owner")
                 or data.get("isSelf")
@@ -230,10 +233,9 @@ class DingTalkConnector(IMConnector):
                 or data.get("isMine")
                 or (owner and owner == sender)
             ),
-            is_bot=bool(
-                data.get("isRobot")
-                or data.get("is_bot")
-                or data.get("senderType") in ("bot", "robot", "system")
+            **wire_message_attributes(
+                data.get("msgtype") or data.get("msgType") or data.get("message_type"),
+                *sources,
             ),
             is_mention_owner=bool(
                 data.get("isInAtList")

@@ -42,6 +42,68 @@ import {
   imageInput,
 } from "./ImageAttachments";
 
+const senderLabels: Record<string, string> = {
+  user: "普通联系人",
+  bot: "机器人",
+  digital_employee: "数字员工",
+  system: "系统",
+  app: "应用",
+  assistant: "助手账号",
+  unknown: "未知",
+};
+const messageLabels: Record<string, string> = {
+  text: "文本",
+  system: "系统消息",
+  work_notice: "工作通知",
+  notification: "通知",
+  functional: "功能消息",
+  card: "卡片",
+  action_card: "操作卡片",
+  interactive: "交互卡片",
+  oa: "OA 消息",
+  image: "图片",
+  voice: "语音",
+  video: "视频",
+  file: "文件",
+  post: "富文本",
+};
+const ordinary = { sender_type: "user", message_type: "text" };
+type MessageTypes = typeof ordinary;
+
+const presets = [
+  ["普通联系人", "user", "text", "模拟提问，当前进度如何？"],
+  ["数字员工", "digital_employee", "text", "模拟任务已完成"],
+  ["系统/工作通知", "system", "work_notice", "模拟工作通知"],
+  ["功能/卡片消息", "user", "card", "模拟功能卡片"],
+  ["助手账号", "assistant", "text", "模拟日程提醒"],
+];
+
+export function FilterScenarios({
+  disabled,
+  send,
+}: {
+  disabled: boolean;
+  send: (text: string, types: MessageTypes) => void;
+}) {
+  return (
+    <div className="sim-filter-presets" role="group" aria-label="场景预设">
+      <small>场景预设 · 点击发送</small>
+      <div className="row wrap">
+        {presets.map(([label, sender_type, message_type, text]) => (
+          <button
+            type="button"
+            disabled={disabled}
+            key={label}
+            onClick={() => send(text, { sender_type, message_type })}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 const personas = {
   peer: { label: "熟人同事", name: "小林" },
   manager: { label: "上级", name: "南星" },
@@ -117,6 +179,8 @@ type History = {
     time: number;
     trace_id: string;
     sender_display_name?: string;
+    sender_type?: string;
+    message_type?: string;
     is_seed?: boolean;
     recalled?: boolean;
     decision_summary?: DecisionSummary;
@@ -124,7 +188,12 @@ type History = {
     agent_id?: string;
     agent_name?: string;
     model_used?: string;
-    takeover_result?: { reason: string; pause_until_ms?: number };
+    takeover_result?: {
+      reason: string;
+      pause_until_ms?: number;
+      matched_rule?: string;
+      matched_value?: string;
+    };
   }[];
   pending: null | { count: number; deadline_ms: number; stage: string };
   takeover_pause: TakeoverPauseState | null;
@@ -205,6 +274,7 @@ export function SimulatorPanel({
   const group = type === "群聊 @";
   const { binding, reply_policy: policy } = simulator;
   const [configOpen, setConfigOpen] = useState(false);
+  const [types, setTypes] = useState(ordinary);
   const [seed, setSeed] = useState(seedText);
   const [traceId, view] = useState("");
   function refreshAll() {
@@ -301,6 +371,7 @@ export function SimulatorPanel({
     content = "",
     files: File[] = [],
     previous = "",
+    attributes = types,
   ) {
     setBusy(true);
     try {
@@ -329,7 +400,14 @@ export function SimulatorPanel({
         action === "read" || action === "recall"
           ? [...messages]
               .reverse()
-              .find((m) => m.role === "inbound" && !m.recalled && !m.is_seed)
+              .find(
+                (m) =>
+                  m.role === "inbound" &&
+                  !m.recalled &&
+                  !m.is_seed &&
+                  !m.takeover_result?.reason.startsWith("FILTERED_") &&
+                  !m.takeover_result?.reason.startsWith("BLOCKED_"),
+              )
           : undefined;
       const result = await api<{
         status: string;
@@ -338,6 +416,7 @@ export function SimulatorPanel({
       }>("simulator/" + action, "POST", {
         ...conversation,
         message_id: target?.message_id,
+        ...(action === "inbound" ? attributes : {}),
         sender_display_name:
           action === "inbound" ? personas[persona].name : undefined,
         text: content,
@@ -475,6 +554,38 @@ export function SimulatorPanel({
               清空会话
             </button>
           </div>
+          <div className="sim-filter-toolbar">
+            <FilterScenarios
+              disabled={busy}
+              send={(text, preset) => {
+                setTypes(preset);
+                act("inbound", text, [], "", preset);
+              }}
+            />
+            <div className="sim-type-fields">
+              {(["sender_type", "message_type"] as const).map((key) => (
+                <label key={key}>
+                  {key === "sender_type" ? "发送者类型" : "消息类型"}
+                  <select
+                    name={key}
+                    disabled={busy}
+                    value={types[key]}
+                    onChange={(e) =>
+                      setTypes({ ...types, [key]: e.target.value })
+                    }
+                  >
+                    {Object.entries(
+                      key === "sender_type" ? senderLabels : messageLabels,
+                    ).map(([value, label]) => (
+                      <option key={value} value={value}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ))}
+            </div>
+          </div>
           {pause && (
             <div className="takeover-pause-banner row wrap" role="status">
               <b>{trigger} · 接管暂停中</b>
@@ -539,6 +650,20 @@ export function SimulatorPanel({
                               .join(" · ")}{" "}
                       · {clock(m.time)}
                       {m.is_seed && " · 前文"}
+                      {m.role === "inbound" &&
+                        m.sender_type &&
+                        m.sender_type !== "user" && (
+                          <Tag color="purple">
+                            {senderLabels[m.sender_type] || m.sender_type}
+                          </Tag>
+                        )}
+                      {m.role === "inbound" &&
+                        m.message_type &&
+                        m.message_type !== "text" && (
+                          <Tag color="blue">
+                            {messageLabels[m.message_type] || m.message_type}
+                          </Tag>
+                        )}
                     </small>
                     <div className="bubble">
                       {m.role === "inbound" && group ? "@我 " : ""}
@@ -550,7 +675,29 @@ export function SimulatorPanel({
                     {m.takeover_result?.reason === "OWNER_TAKEOVER_PAUSED" && (
                       <small>接管暂停中 · 已跳过代回</small>
                     )}
+                    {m.takeover_result?.reason.startsWith("FILTERED_") && (
+                      <div
+                        className="sim-decision skipped row wrap"
+                        role="status"
+                      >
+                        <span>
+                          已过滤拦截 ·{" "}
+                          {reasons[m.takeover_result.reason] ||
+                            m.takeover_result.reason}
+                          {m.takeover_result.matched_value &&
+                            "（命中：" + m.takeover_result.matched_value + "）"}
+                        </span>
+                        <button
+                          className="link"
+                          type="button"
+                          onClick={() => view(m.trace_id)}
+                        >
+                          查看追踪
+                        </button>
+                      </div>
+                    )}
                     {!m.is_seed &&
+                      !m.takeover_result?.reason.startsWith("FILTERED_") &&
                       m.role === "inbound" &&
                       m.trace_id &&
                       !m.decision_summary && (
@@ -623,7 +770,7 @@ export function SimulatorPanel({
               </button>
               <SimulatorScenarios
                 disabled={busy || !!pending || !!pause}
-                send={(text) => act("inbound", text, [], seedText)}
+                send={(text) => act("inbound", text, [], seedText, ordinary)}
               />
             </div>
           </section>

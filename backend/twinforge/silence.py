@@ -4,6 +4,7 @@ import asyncio
 import re
 import sqlite3
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from uuid import uuid4
 
@@ -13,7 +14,8 @@ from twinforge.config import digest
 from twinforge.connectors.base import (
     IMConnector,
     OutboundMessage,
-    filter_reason,
+    TrustZone,
+    filter_decision,
     format_reply_text,
     matches_known_badge,
     strip_reply_badge,
@@ -32,6 +34,10 @@ from twinforge.knowledge.ec_client import ec_query
 from twinforge.knowledge.guard import SENSITIVE_HR_REPLY
 from twinforge.privacy import redact
 from twinforge.storage import HostingError, now_ms
+
+# Cover the 24-hour platform history window without retaining message bodies.
+_HISTORY_EXCLUSION_TTL = 86_400
+_MAX_HISTORY_EXCLUSIONS = 16_384
 
 # Match the image signatures used on the wire (PNG, JPEG, GIF87a/89a and RIFF/WebP).
 # Long document URLs and filesystem paths alone are not evidence of a payload echo.
@@ -75,6 +81,7 @@ class SilenceScheduler:
         self.tasks = set()
         self.cooldowns = {}
         self.conv_buffer = ConversationBuffer()
+        self._history_exclusions: OrderedDict[tuple[str, str, str, str], float] = OrderedDict()
         self._pause_timers: dict[str, asyncio.TimerHandle] = {}
         self.sending = set()
         self.policy = ws.orchestration
@@ -147,18 +154,19 @@ class SilenceScheduler:
         runtime = (
             self.connectors.get(cid).capabilities().takeover_runtime(policy.takeover_detection_mode)
         )
-        route = route or self.hosting.resolve_route(cid)
+        # Audit the binding without routing an event that might be filtered.
+        route = route or self.hosting.store.bindings().get(cid, {})
         return {
             "pause_on_owner_takeover": policy.pause_on_owner_takeover,
             "takeover_pause_seconds": policy.takeover_pause_seconds,
             "takeover_detection_mode": policy.takeover_detection_mode,
             "reply_badge_enabled": policy.reply_badge_enabled,
             "reply_badge_text": policy.reply_badge_text,
-            "agent_id": batch.agent_id if batch else route["agent_id"],
+            "agent_id": batch.agent_id if batch else route.get("agent_id"),
             "silence_seconds": batch.silence_seconds if batch else policy.silence_seconds,
             "connector_id": cid,
-            "bound_agent_id": route["agent_id"],
-            "bound_agent_status": route["agent_status"],
+            "bound_agent_id": route.get("agent_id"),
+            "bound_agent_status": route.get("agent_status"),
             "running_agent_ids": self.hosting.running_agent_ids(),
             "effective_takeover_mode": runtime["effective_mode"],
             "degraded": runtime["degraded"],
@@ -254,6 +262,44 @@ class SilenceScheduler:
             allow_text_claim=e.event_kind == "message_received" and (e.is_from_owner or e.is_bot),
         ) or matches_known_badge(e, self.connector_policy(e.connector_id), self.policy)
 
+    def _history_key(self, event):
+        return (
+            event.workspace_id,
+            event.connector_id,
+            self.audit.hash(event.conversation_id),
+            self.audit.hash(event.message_id),
+        )
+
+    def _exclude_from_history(self, event):
+        excluded = self._history_exclusions
+        now = time.monotonic()
+        key = self._history_key(event)
+        excluded[key] = now + _HISTORY_EXCLUSION_TTL
+        excluded.move_to_end(key)
+        while excluded and (
+            len(excluded) > _MAX_HISTORY_EXCLUSIONS or next(iter(excluded.values())) <= now
+        ):
+            excluded.popitem(last=False)
+
+    def _history_allowed(self, event):
+        if event.event_kind != "message_received":
+            return True
+        # History can omit the original sender, name or role. Check the inbound
+        # decision before any owner/bot exception, then filter unseen rows too.
+        if self._history_exclusions.get(self._history_key(event), 0) > time.monotonic():
+            return False
+        if event.is_from_owner:
+            return True
+        if event.is_bot and (event.platform == "simulator" or self.is_self_reply(event)):
+            return True
+        decision = filter_decision(
+            event,
+            self.policy,
+            self.audit.hash,
+            connector_policy=self.connector_policy(event.connector_id),
+        )
+        return not decision.excludes_context
+
     def seed_simulator(self, body, messages, *, ref_ms=None):
         simulator = self.connectors.get("simulator")
         rows = simulator.seed_history(
@@ -265,8 +311,11 @@ class SilenceScheduler:
             ref_ms=ref_ms,
         )
         for row in rows:
+            event = simulator.history_event(row)
+            if not self._history_allowed(event):
+                continue
             self.conv_buffer.record_event(
-                simulator.history_event(row),
+                event,
                 is_ai_reply=row["role"] == "assistant",
                 source="simulator",
             )
@@ -284,6 +333,18 @@ class SilenceScheduler:
             return {"status": "duplicate", "trace_id": e.trace_id}
 
         policy = self.connector_policy(e.connector_id)
+        if e.trust_zone == TrustZone.OWNER_SELF and e.event_kind == "message_received":
+            e.is_from_owner = True
+        decision = filter_decision(
+            e, self.policy, self.audit.hash, connector_policy=policy, is_self_reply=self.is_self_reply
+        )
+        if decision.excludes_context:
+            self._exclude_from_history(e)
+        filtered = decision.reason
+        match = {}
+        if decision.matched_rule:
+            match = {"matched_rule": decision.matched_rule, "matched_value": decision.matched_value}
+            meta.update(**match, message_filter_match=decision.audit_match(e))
 
         def done(status, reason, pause=None):
             if pause:
@@ -295,6 +356,7 @@ class SilenceScheduler:
                 "trace_id": e.trace_id,
                 "connector_id": e.connector_id,
                 "agent_id": meta["bound_agent_id"],
+                **match,
             }
             if pause:
                 result.update(
@@ -308,33 +370,23 @@ class SilenceScheduler:
                 conn.history[-1]["takeover_result"] = result
             return result
 
-        if e.event_kind == "message_received" and self.is_self_reply(e):
-            return done("SKIPPED", "SELF_LOOP")
+        if filtered == "SELF_LOOP":
+            return done("SKIPPED", filtered)
         for block in e.blocks:
             block.text = redact(block.text)
-        if context_messages and e.platform == "simulator":
-            self.seed_simulator(e, context_messages, ref_ms=e.occurred_at_ms)
-        conn.observe(e)
+        if decision.excludes_context and e.is_read and policy.takeover_detection_mode == "owner_read":
+            # Keep the read signal without putting the excluded payload in simulator history.
+            conn.observe(e.model_copy(update={"event_kind": "read_receipt", "blocks": []}))
+        else:
+            if not decision.excludes_context and context_messages and e.platform == "simulator":
+                self.seed_simulator(e, context_messages, ref_ms=e.occurred_at_ms)
+            conn.observe(e)
         if e.event_kind == "message_recalled":
             self.conv_buffer.remove_message(*key, e.message_id)
             self.drop_message(key, e.message_id)
             return done("SIGNAL", "RECALLED")
-        filtered = filter_reason(e, self.policy, self.audit.hash)
-        if filtered not in ("OFFICIAL_ACCOUNT", "BLOCKED_SENDER", "BLOCKED_CONVERSATION"):
-            self.conv_buffer.record_event(e)
-        if (
-            self.ws.graph_context.extract_ledger_from_messages
-            and filtered in (None, "WORK_HOURS_OFF", "NOT_DIRECTED")
-            and e.primary_text
-            and not is_sensitive_hr_topic(e.text)
-        ):
-            signal = extract_message_signal(e, e.primary_text, self.audit.hash)
-            if signal:
-                try:
-                    self.graph.record_ledger_signal(signal)
-                except sqlite3.Error:
-                    # Optional projection failure must never prevent a takeover or a reply.
-                    self.audit.publish({"type": "ledger_signal_failed"})
+        if not decision.excludes_context:
+            self._record_context(e, filtered)
         if e.is_from_owner and e.event_kind == "message_received":
             return done("SIGNAL", "OWNER_REPLIED", self._takeover(key, "OWNER_REPLIED"))
         if e.event_kind == "read_receipt" or e.is_read:
@@ -379,6 +431,22 @@ class SilenceScheduler:
         # Inbound history queries must not block webhook acknowledgement or incoming owner signals.
         return {"status": "pending", "trace_id": e.trace_id, **self._state(b)}
 
+    def _record_context(self, e, filtered):
+        self.conv_buffer.record_event(e)
+        if (
+            self.ws.graph_context.extract_ledger_from_messages
+            and filtered in (None, "WORK_HOURS_OFF", "NOT_DIRECTED")
+            and e.primary_text
+            and not is_sensitive_hr_topic(e.text)
+        ):
+            signal = extract_message_signal(e, e.primary_text, self.audit.hash)
+            if signal:
+                try:
+                    self.graph.record_ledger_signal(signal)
+                except sqlite3.Error:
+                    # Optional projection failure must never prevent a takeover or a reply.
+                    self.audit.publish({"type": "ledger_signal_failed"})
+
     def _state(self, b):
         return {
             "batch_id": b.id,
@@ -406,7 +474,9 @@ class SilenceScheduler:
                 self.conv_buffer.remove_message(*key, item.message_id)
         return build_conversation_context(
             events,
-            remote_history=[e for e in b.remote_history if e.message_id not in recalled],
+            remote_history=[
+                e for e in b.remote_history if e.message_id not in recalled and self._history_allowed(e)
+            ],
             cached_turns=self.conv_buffer.recent(*key, now_at_ms=ref),
             is_self_reply=conn.is_self_reply,
             badge_stripper=lambda text: strip_reply_badge(

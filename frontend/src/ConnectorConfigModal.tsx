@@ -1,8 +1,10 @@
 import { useState } from "react";
+import { ArrowDown, Filter } from "lucide-react";
 import CLIConnectorCard, { AdvancedConfig } from "./CLIConnectorCard";
 import { ConnectorIcon } from "./ConnectorIcon";
 import ConnectorRuleCard, {
   type ConnectorEditorProps,
+  filterSummary,
 } from "./ConnectorRuleCard";
 import { displayName, Modal } from "./ui";
 
@@ -25,6 +27,24 @@ export function ConnectorConfigModal({
         }}
       >
         <div className="connector-config-modal">
+          <button
+            type="button"
+            className="filter-jump"
+            onClick={() => {
+              const field = document.getElementById(
+                "message-filter-" + connector.id,
+              );
+              field?.focus({ preventScroll: true });
+              field?.scrollIntoView({ block: "start" });
+            }}
+          >
+            <Filter />
+            消息过滤
+            <span>
+              {filterSummary(connector.reply_policy.message_filter).label}
+            </span>
+            <ArrowDown />
+          </button>
           {!simulator && connector.cli && (
             <CLIConnectorCard
               connector={connector}

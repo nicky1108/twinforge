@@ -233,7 +233,15 @@ def test_links(client, tmp_path):
     mock(client, lambda req: httpx.Response(200, json=[file("SKILL.md")]))
     assert client.post(HUB + "download", json=REQUEST).is_success
     assert client.post(SKILLS + "/install", json={"skill_id": "pdf"}).status_code == 422
+    item = client.get(SKILLS).json()["items"][0]
+    assert item["is_symlink"] and item["status"] == "external" and item["in_library"]
+    assert not item["managed_by_twinforge"] and not item["needs_update"]
+    assert item["files_count"] == 0 and item["name"] == "pdf"
     assert client.get(SKILLS + "/pdf/preview").status_code == 422
+    refused = client.delete(SKILLS + "/pdf")
+    assert refused.status_code == 409 and refused.json()["is_symlink"]
+    assert refused.json()["code"] == "EXTERNAL_SKILL_CONFIRM_REQUIRED"
+    assert folder.is_symlink()
     assert client.delete(SKILLS + "/pdf?allow_external=true").is_success
     assert not folder.exists() and (real / "SKILL.md").exists()
     library = tmp_path / "home/skills_library/pdf"
@@ -289,3 +297,23 @@ async def test_query_lru_and_redirect_guard():
     with pytest.raises(HostingError) as exc:
         await hub.search("redirect")
     assert exc.value.code == "SKILLS_HUB_UNAVAILABLE"
+
+
+def test_shared_dangling_link_with_registered_name(client, tmp_path):
+    root = tmp_path / "targets/.agents/skills"
+    root.mkdir(parents=True)
+    link = root / "sample"
+    link.symlink_to(tmp_path / "missing")
+    assert client.post(
+        "/api/registry", json={"id": "sample", "kind": "skill", "instructions": "demo"}
+    ).is_success
+    data = client.get(SKILLS).json()
+    assert data["counts"]["external"] == 1 and data["counts"]["installed"] == 0
+    row = data["items"][0]
+    assert row["status"] == "external" and row["is_symlink"] and row["in_compat_dir"]
+    assert not row["managed_by_twinforge"] and not row["needs_update"]
+    assert client.delete(SKILLS + "/sample").status_code == 409
+    assert link.is_symlink()
+    assert client.delete(SKILLS + "/sample?location=compat&allow_external=true").is_success
+    assert not link.is_symlink() and not (tmp_path / "missing").exists()
+    assert client.get(SKILLS).json()["items"][0]["status"] == "not_installed"

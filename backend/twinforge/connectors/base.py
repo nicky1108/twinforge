@@ -3,6 +3,7 @@ import json
 import re
 from abc import ABC, abstractmethod
 from collections import deque
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Literal
@@ -10,9 +11,19 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import httpx
-from pydantic import BaseModel, Field, computed_field
+from pydantic import BaseModel, Field, computed_field, field_validator
 
-from twinforge.config import DEFAULT_BADGE, BadgePolicy, Policy, TakeoverDetectionMode, digest
+from twinforge.config import (
+    BUILTIN_SYSTEM_AND_FUNCTIONAL_TYPES,
+    DEFAULT_BADGE,
+    BadgePolicy,
+    ConnectorReplyPolicy,
+    MessageFilterPolicy,
+    Policy,
+    TakeoverDetectionMode,
+    digest,
+)
+from twinforge.privacy import redact
 from twinforge.storage import now_ms
 
 BADGE = DEFAULT_BADGE
@@ -123,6 +134,98 @@ class ContentBlock(BaseModel):
     attachment: AttachmentMeta | None = None
 
 
+_SENDER_PRIORITY = ("digital_employee", "app", "bot", "system", "assistant", "user")
+SENDER_TYPES = {*_SENDER_PRIORITY, "unknown"}
+_MESSAGE_TYPES = BUILTIN_SYSTEM_AND_FUNCTIONAL_TYPES | {
+    "text",
+    "image",
+    "voice",
+    "audio",
+    "video",
+    "file",
+    "post",
+    "link",
+    "markdown",
+    "rich_text",
+    "mixed",
+    "sticker",
+    "share_chat",
+    "share_user",
+    "merge_forward",
+}
+_TYPE_ALIASES = {
+    "1": "text",
+    "actioncard": "action_card",
+    "interactivecard": "card",
+    "feedcard": "card",
+    "worknotice": "work_notice",
+    "markdowncard": "markdown_card",
+    "richtext": "rich_text",
+}
+_SENDER_FIELDS = ("senderType", "sender_type", "userType", "user_type", "senderRole", "sender_role")
+_SENDER_FLAGS = {
+    "digital_employee": ("isDigitalEmployee", "is_digital_employee"),
+    "app": ("isApp", "is_app"),
+    "bot": ("isRobot", "is_robot", "isBot", "is_bot"),
+    "system": ("isSystem", "is_system", "isSystemMessage", "is_system_message"),
+    "assistant": ("isAssistant", "is_assistant"),
+}
+_SENDER_ALIASES = {
+    "robot": "bot",
+    "application": "app",
+    "digitalemployee": "digital_employee",
+    "digital-employee": "digital_employee",
+    "human": "user",
+}
+
+
+def wire_message_attributes(raw_msg_type, *sources):
+    """Collect sender evidence across envelopes. Receiver IDs such as robotCode are unrelated."""
+    roles = set()
+
+    def collect(source, fields):
+        for field in fields:
+            if value := source.get(field):
+                roles.add(str(value).strip().lower())
+        for role, flags in _SENDER_FLAGS.items():
+            if any(str(source.get(k)).strip().lower() in ("1", "true") for k in flags):
+                roles.add(role)
+
+    for source in sources:
+        collect(source, _SENDER_FIELDS)
+        if isinstance(sender := source.get("sender"), dict):
+            collect(sender, (*_SENDER_FIELDS, "type", "role"))
+    return _normalized_attributes(roles, raw_msg_type)
+
+
+def message_attributes(sender_type, raw_msg_type, *, bot=False, digital=False, system=False):
+    roles = {str(sender_type).strip().lower()}
+    if digital:
+        roles.add("digital_employee")
+    if bot:
+        roles.add("bot")
+    if system:
+        roles.add("system")
+    return _normalized_attributes(roles, raw_msg_type)
+
+
+def _normalized_attributes(roles, raw_msg_type):
+    roles = {_SENDER_ALIASES.get(role, role) for role in roles}
+    # Follow the filter priority but retain independent signals when a rule is disabled.
+    sender = next((role for role in _SENDER_PRIORITY if role in roles), "unknown")
+    raw = str(raw_msg_type or "text").strip()[:64]
+    message = _TYPE_ALIASES.get(raw.lower(), raw.lower())
+    return {
+        "sender_type": sender,
+        "message_type": message,
+        "raw_msg_type": raw,
+        "is_bot": "bot" in roles or "app" in roles,
+        "is_digital_employee": "digital_employee" in roles,
+        "is_system_message": "system" in roles or message in BUILTIN_SYSTEM_AND_FUNCTIONAL_TYPES,
+        "is_assistant": "assistant" in roles,
+    }
+
+
 class EventEnvelope(BaseModel):
     schema_version: str = "1.0"
     connector_id: str
@@ -137,6 +240,12 @@ class EventEnvelope(BaseModel):
     message_id: str = Field(min_length=1)
     sender_id: str = Field(min_length=1)
     sender_display_name: str = ""
+    sender_type: str = ""
+    message_type: str = ""
+    raw_msg_type: str = ""
+    is_digital_employee: bool = False
+    is_system_message: bool = False
+    is_assistant: bool = False
     is_from_owner: bool = False
     is_mention_owner: bool = False
     is_mention_all: bool = False
@@ -145,6 +254,11 @@ class EventEnvelope(BaseModel):
     trust_zone: TrustZone = TrustZone.EXTERNAL
     blocks: list[ContentBlock] = []
     occurred_at_ms: int = Field(default_factory=now_ms, ge=0, lt=2**63)
+
+    @field_validator("raw_msg_type")
+    @classmethod
+    def truncate_raw_type(cls, value):
+        return value[:64]
 
     @computed_field
     @property
@@ -279,20 +393,131 @@ def matches_known_badge(
     )
 
 
-def filter_reason(e: EventEnvelope, policy: Policy, hash_id, is_self_reply=None):
-    if matches_known_badge(e, policy) or (is_self_reply and is_self_reply(e)):
-        return "SELF_LOOP"
-    if e.is_bot or any(re.search(r, e.sender_display_name) for r in policy.official_account_regex):
-        return "OFFICIAL_ACCOUNT"
+@dataclass(frozen=True)
+class FilterResult:
+    reason: str | None = None
+    matched_rule: str | None = None
+    matched_value: str | None = None
+
+    @property
+    def excludes_context(self) -> bool:
+        return self.matched_rule is not None or self.reason in (
+            "BLOCKED_SENDER",
+            "BLOCKED_CONVERSATION",
+            "SELF_LOOP",
+            "OFFICIAL_ACCOUNT",
+        )
+
+    def audit_match(self, e: EventEnvelope):
+        # Only known enum values may cross the audit boundary. Platform type
+        # strings can contain arbitrary user-controlled content.
+        return {
+            "reason_code": self.reason,
+            "matched_rule": self.matched_rule,
+            "matched_value": self.matched_value,
+            "sender_type": e.sender_type if e.sender_type in SENDER_TYPES else "unknown",
+            "message_type": e.message_type if e.message_type in _MESSAGE_TYPES else "unknown",
+        }
+
+
+def _keyword_match(e, reason, rule, keyword):
+    # If a keyword is itself the entire name, ID or body, never echo it.
+    value = redact(keyword)[:40]
+    sensitive = {
+        s.strip().casefold() for s in (e.sender_id, e.sender_display_name, e.primary_text, e.text)
+    }
+    candidates = {keyword.casefold(), value.casefold()}
+    if rule == "ignored_text_patterns":
+        candidates.add(keyword.removeprefix("^").casefold())
+    if candidates & sensitive:
+        value = "[已脱敏]"
+    return FilterResult(reason, rule, value)
+
+
+def _message_filter(e, rules: MessageFilterPolicy) -> FilterResult | None:
+    sender = e.sender_id.strip().casefold()
+    name = e.sender_display_name.strip().casefold()
+    if any(value.casefold() in (sender, name) for value in rules.allowed_senders):
+        return None
+    kind = e.sender_type.lower()
+    if rules.filter_bots_and_digital_employees and (
+        e.is_bot or e.is_digital_employee or kind in ("app", "bot", "digital_employee")
+    ):
+        value = (
+            "digital_employee"
+            if e.is_digital_employee or kind == "digital_employee"
+            else ("app" if kind == "app" else "bot")
+        )
+        return FilterResult(
+            "FILTERED_BOT_OR_DIGITAL_EMPLOYEE", "filter_bots_and_digital_employees", value
+        )
+    message = e.message_type.lower()
+    if rules.filter_system_and_functional_messages and (
+        e.is_system_message or kind == "system" or message in BUILTIN_SYSTEM_AND_FUNCTIONAL_TYPES
+    ):
+        return FilterResult(
+            "FILTERED_SYSTEM_OR_FUNCTIONAL",
+            "filter_system_and_functional_messages",
+            message if message in BUILTIN_SYSTEM_AND_FUNCTIONAL_TYPES else "system",
+        )
+    if rules.filter_assistant_accounts:
+        if e.is_assistant or kind == "assistant":
+            return FilterResult("FILTERED_ASSISTANT_ACCOUNT", "filter_assistant_accounts", "assistant")
+        for word in rules.assistant_keywords:
+            if word.casefold() in name:
+                return _keyword_match(e, "FILTERED_ASSISTANT_ACCOUNT", "assistant_keywords", word)
+    for word in rules.ignored_sender_keywords:
+        if word.casefold() in name or word.casefold() in sender:
+            return _keyword_match(e, "FILTERED_CUSTOM_SENDER", "ignored_sender_keywords", word)
+    if rules.ignored_message_types:
+        types = {message, e.raw_msg_type.lower()}
+        types.update(block.raw_type.lower() for block in e.blocks if block.raw_type)
+        for value in rules.ignored_message_types:
+            if value in types:
+                return _keyword_match(e, "FILTERED_CUSTOM_MESSAGE_TYPE", "ignored_message_types", value)
+    if rules.ignored_text_patterns:
+        text = redact(e.primary_text or e.text).casefold()
+        for pattern in rules.ignored_text_patterns:
+            # No regular expression evaluation, even for strings with metacharacters.
+            term = pattern.casefold()
+            matched = text.startswith(term[1:]) if term.startswith("^") else term in text
+            if matched:
+                return _keyword_match(e, "FILTERED_CUSTOM_TEXT", "ignored_text_patterns", pattern)
+    return None
+
+
+def filter_decision(
+    e: EventEnvelope,
+    policy: Policy,
+    hash_id,
+    *,
+    connector_policy: ConnectorReplyPolicy | None = None,
+    is_self_reply=None,
+) -> FilterResult:
+    if e.event_kind == "message_received":
+        if (is_self_reply and is_self_reply(e)) or matches_known_badge(
+            e, connector_policy or policy, policy
+        ):
+            return FilterResult("SELF_LOOP")
+        if e.is_from_owner or e.trust_zone == TrustZone.OWNER_SELF:
+            return FilterResult()
+    if e.event_kind in ("message_recalled", "read_receipt"):
+        return FilterResult()
+    # Read status controls takeover in the scheduler, never access to message content.
     for kind, value in (("sender", e.sender_id), ("conversation", e.conversation_id)):
         h = hash_id(value)
         allowed = getattr(policy, f"allowed_{kind}_hashes")
         if h in getattr(policy, f"blocked_{kind}_hashes") or (allowed and h not in allowed):
-            return f"BLOCKED_{kind.upper()}"
+            return FilterResult(f"BLOCKED_{kind.upper()}")
+    if connector_policy is not None:
+        if match := _message_filter(e, connector_policy.message_filter):
+            return match
+    elif e.is_bot or any(re.search(r, e.sender_display_name) for r in policy.official_account_regex):
+        return FilterResult("OFFICIAL_ACCOUNT")
     if not policy.work_hours.active():
-        return "WORK_HOURS_OFF"
+        return FilterResult("WORK_HOURS_OFF")
     if e.is_mention_all or (e.conversation_type == "group" and not e.is_mention_owner):
-        return "NOT_DIRECTED"
+        return FilterResult("NOT_DIRECTED")
     if (
         e.event_kind != "message_received"
         or (
@@ -302,7 +527,16 @@ def filter_reason(e: EventEnvelope, policy: Policy, hash_id, is_self_reply=None)
         )
         or any(b.kind == "unsupported" for b in e.blocks)
     ):
-        return "UNSUPPORTED_TYPE"
+        return FilterResult("UNSUPPORTED_TYPE")
+    return FilterResult()
+
+
+def filter_reason(
+    e: EventEnvelope, policy: Policy, hash_id, is_self_reply=None, *, connector_policy=None
+):
+    return filter_decision(
+        e, policy, hash_id, connector_policy=connector_policy, is_self_reply=is_self_reply
+    ).reason
 
 
 class UnavailableHistory(list):

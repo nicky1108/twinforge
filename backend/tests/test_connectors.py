@@ -9,8 +9,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
-from twinforge.config import DingConfig, FeishuConfig, WorkHours
-from twinforge.connectors.base import OutboundMessage
+from twinforge.config import DingConfig, FeishuConfig, Policy, WorkHours
+from twinforge.connectors.base import OutboundMessage, filter_reason
 from twinforge.connectors.dingtalk import DingTalkConnector
 from twinforge.connectors.feishu import FeishuConnector
 
@@ -156,3 +156,157 @@ def test_work_hours_and_holidays():
     assert not hours.active(datetime.fromisoformat("2026-01-06T02:15:00+00:00"))
     hours.holidays = ["2026-01-05"]
     assert not hours.active(datetime.fromisoformat("2026-01-05T23:15:00+00:00"))
+
+
+@pytest.mark.parametrize("mode", ["webhook", "dws"])
+@pytest.mark.parametrize(
+    ("raw", "normal"),
+    [
+        ("actionCard", "action_card"),
+        ("interactiveCard", "card"),
+        ("feedCard", "card"),
+        ("oa", "oa"),
+        ("workNotice", "work_notice"),
+        ("system", "system"),
+    ],
+)
+def test_ding_message_attributes(mode, raw, normal):
+    conn = DingTalkConnector(config=DingConfig(mode=mode))
+    parse = conn.parse_dws if mode == "dws" else conn.parse
+    human = parse({**ding_payload(), "robotCode": "receiver", "senderType": "user", "isRobot": "false"})
+    assert human.sender_type == "user" and not human.is_bot and not human.is_system_message
+    msg = parse({"data": {**ding_payload(), "senderRole": "digitalEmployee", "msgType": raw}})
+    assert msg.sender_type == "digital_employee" and msg.is_digital_employee
+    assert msg.raw_msg_type == raw and msg.message_type == normal and msg.is_system_message
+    assert parse({**ding_payload(), "userType": "robot"}).is_bot
+    assert parse({**ding_payload(), "sender_type": "app"}).is_bot
+    for key in ("isDigitalEmployee", "is_digital_employee"):
+        assert parse({**ding_payload(), key: True}).is_digital_employee
+    for key in ("isSystem", "is_system"):
+        assert parse({**ding_payload(), key: 1}).is_system_message
+    assert len(parse({**ding_payload(), "msgtype": "a" * 80}).raw_msg_type) == 64
+
+
+@pytest.mark.parametrize("mode", ["webhook", "dws"])
+@pytest.mark.parametrize(
+    "fields,kind,reason",
+    [
+        (
+            {"senderType": "user", "senderRole": "digitalEmployee"},
+            "digital_employee",
+            "BOT_OR_DIGITAL_EMPLOYEE",
+        ),
+        (
+            {"senderType": "unknown", "senderRole": "digitalEmployee"},
+            "digital_employee",
+            "BOT_OR_DIGITAL_EMPLOYEE",
+        ),
+        ({"userType": "user", "sender_role": "assistant"}, "assistant", "ASSISTANT_ACCOUNT"),
+        ({"senderType": "user", "senderRole": "assistant"}, "assistant", "ASSISTANT_ACCOUNT"),
+        ({"sender_type": "user", "userType": "robot"}, "bot", "BOT_OR_DIGITAL_EMPLOYEE"),
+        ({"senderType": "user", "sender_type": "app"}, "app", "BOT_OR_DIGITAL_EMPLOYEE"),
+        ({"senderType": "user", "senderRole": "system"}, "system", "SYSTEM_OR_FUNCTIONAL"),
+        ({"senderType": "user", "isAssistant": True}, "assistant", "ASSISTANT_ACCOUNT"),
+        ({"senderType": "user", "isBot": "true"}, "bot", "BOT_OR_DIGITAL_EMPLOYEE"),
+        (
+            {"senderType": "user", "isDigitalEmployee": True},
+            "digital_employee",
+            "BOT_OR_DIGITAL_EMPLOYEE",
+        ),
+        ({"senderType": "user", "sender": {"role": "assistant"}}, "assistant", "ASSISTANT_ACCOUNT"),
+        (
+            {"senderType": "user", "sender": "guest", "senderNick": "合成助手"},
+            "user",
+            "ASSISTANT_ACCOUNT",
+        ),
+    ],
+)
+def test_ding_sender_fields_do_not_mask_roles(mode, fields, kind, reason):
+    conn = DingTalkConnector(config=DingConfig(mode=mode))
+    parse = conn.parse_dws if mode == "dws" else conn.parse
+    event = parse({**ding_payload(), **fields})
+    assert event.sender_type == kind
+    assert (
+        filter_reason(event, Policy(), str, connector_policy=conn.config.reply_policy)
+        == "FILTERED_" + reason
+    )
+
+
+def test_sender_flags_survive_conflicting_envelopes_and_rule_switches():
+    conn = DingTalkConnector()
+    event = conn.parse(
+        {
+            "isRobot": True,
+            "senderType": "assistant",
+            "data": {**ding_payload(), "senderType": "user", "isRobot": False, "isSystem": 1},
+        }
+    )
+    policy = conn.config.reply_policy
+    rules = policy.message_filter
+    assert (
+        filter_reason(event, Policy(), str, connector_policy=policy)
+        == "FILTERED_BOT_OR_DIGITAL_EMPLOYEE"
+    )
+    rules.filter_bots_and_digital_employees = False
+    assert (
+        filter_reason(event, Policy(), str, connector_policy=policy) == "FILTERED_SYSTEM_OR_FUNCTIONAL"
+    )
+    rules.filter_system_and_functional_messages = False
+    assert filter_reason(event, Policy(), str, connector_policy=policy) == "FILTERED_ASSISTANT_ACCOUNT"
+    rules.filter_assistant_accounts = False
+    assert filter_reason(event, Policy(), str, connector_policy=policy) is None
+
+
+async def feishu_messages(monkeypatch, outer, inner, typ="text"):
+    monkeypatch.setenv("FEISHU_OWNER_ID", "self")
+    payload = feishu_payload()
+    event = payload["event"]
+    event.update(outer)
+    event["sender"].update(inner)
+    event["message"]["message_type"] = typ
+    row = {**event["message"], **outer, "sender": {"id": "guest", **inner}, "create_time": "1"}
+    row["msg_type"] = row.pop("message_type")
+    conn = FeishuConnector()
+    cli = FeishuConnector(config=FeishuConfig(mode="cli"))
+    cli._run_cli = AsyncMock(return_value={"items": [row]})
+    conn._auth = AsyncMock(return_value={})
+    monkeypatch.setattr(
+        httpx.AsyncClient,
+        "get",
+        AsyncMock(return_value=httpx.Response(200, json={"data": {"items": [row]}})),
+    )
+    return [
+        conn.parse(payload),
+        cli.parse_cli(row),
+        *(await cli.fetch_history("group")),
+        *(await conn.fetch_history("group")),
+    ]
+
+
+@pytest.mark.parametrize(
+    "outer,inner,kind",
+    [
+        ({"sender_type": "assistant"}, {"sender_type": "user"}, "assistant"),
+        ({"sender_type": "user"}, {"sender_type": "digital_employee"}, "digital_employee"),
+        ({"sender_type": "unknown"}, {"sender_role": "app"}, "app"),
+        ({"sender_type": "user"}, {"role": "assistant"}, "assistant"),
+        ({"is_system": True}, {"sender_type": "user"}, "system"),
+        ({"sender_type": "user"}, {"is_bot": True}, "bot"),
+    ],
+)
+async def test_feishu_sender_fields_do_not_mask_roles(monkeypatch, outer, inner, kind):
+    messages = await feishu_messages(monkeypatch, outer, inner)
+    assert len(messages) == 4
+    for message in messages:
+        assert message.sender_type == kind
+        reason = filter_reason(message, Policy(), str, connector_policy=FeishuConfig().reply_policy)
+        assert reason.startswith("FILTERED_")
+
+
+@pytest.mark.parametrize("kind", ["app", "bot", "user", "system"])
+@pytest.mark.parametrize("typ", ["interactive", "system", "card", "text"])
+async def test_feishu_message_attributes(kind, typ, monkeypatch):
+    for e in await feishu_messages(monkeypatch, {}, {"sender_type": kind}, typ):
+        assert e.sender_type == kind and e.message_type == typ and e.raw_msg_type == typ
+        assert e.is_bot == (kind in ("app", "bot"))
+        assert e.is_system_message == (kind == "system" or typ != "text")

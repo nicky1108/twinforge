@@ -32,13 +32,13 @@ const { ImageComposer, MediaSummary, checkImages, imageInput } = await vite.ssrL
   "/src/ImageAttachments.tsx",
 );
 const { reasons } = await vite.ssrLoadModule("/src/Dashboard.tsx");
-const { SimulatorPanel, SimulatorDecision, SimulatorScenarios } = await vite.ssrLoadModule("/src/Simulator.tsx");
+const { SimulatorPanel, SimulatorDecision, SimulatorScenarios, FilterScenarios } = await vite.ssrLoadModule("/src/Simulator.tsx");
 const { ConnectorCard, ConnectorsPanel, getConnectorStatus, channelTypeLabel } =
   await vite.ssrLoadModule("/src/Connectors.tsx");
 const { ConnectorIcon } = await vite.ssrLoadModule("/src/ConnectorIcon.tsx");
 const { ConnectorConfigModal } = await vite.ssrLoadModule("/src/ConnectorConfigModal.tsx");
 
-const { default: ConnectorRuleCard } = await vite.ssrLoadModule("/src/ConnectorRuleCard.tsx");
+const { default: ConnectorRuleCard, filterPatch, filterSummary, splitFilterList } = await vite.ssrLoadModule("/src/ConnectorRuleCard.tsx");
 const { HabitsPanel, LedgerPanel } = await vite.ssrLoadModule("/src/Graph.tsx");
 
 const { GraphHeading } = await vite.ssrLoadModule("/src/Graph.tsx");
@@ -374,6 +374,17 @@ test("审计图片摘要只展示元信息与降级原因", () => {
 });
 
 
+const defaultFilter = {
+  filter_bots_and_digital_employees: true,
+  filter_system_and_functional_messages: true,
+  filter_assistant_accounts: true,
+  assistant_keywords: ["助手", "bot"],
+  ignored_sender_keywords: [],
+  ignored_message_types: [],
+  ignored_text_patterns: [],
+  allowed_senders: [],
+};
+
 function ruleCardProps(policy) {
   return {
     connector: {
@@ -383,6 +394,8 @@ function ruleCardProps(policy) {
       binding: { agent_id: "agy", routable: true, agent_protocol:"acp" },
       active_pauses_count: 1,
       reply_policy: {
+        message_filter: structuredClone(defaultFilter),
+        default_message_filter: structuredClone(defaultFilter),
         silence_seconds: 15,
         pause_on_owner_takeover: true,
         takeover_pause_seconds: 300,
@@ -505,13 +518,13 @@ test("IM 卡片只呈现真实渠道和三行摘要，排序、路由与暂停�
   assert.equal(cards.length, 2);
   for (const card of cards) {
     assert.equal(card.match(/<button/g).length, 1);
-    assert.match(card, /connector-binding.*connector-rules-summary.*静默时长.*15 秒.*接管暂停.*AI 标签.*connector-footer.*配置<\/button>/);
+    assert.match(card, /connector-binding.*connector-rules-summary.*静默 \/ 标签.*15s.*接管暂停.*消息过滤.*机器人\/通知\/助手.*connector-footer.*配置<\/button>/);
     assert.equal(card.match(/<dt>/g).length, 3);
   }
   assert.match(cards[0], /data-connector-icon="dingtalk".*钉钉.*官方 CLI · dws · v1.2.3.*已连接监听/);
-  assert.match(cards[0], /data-agent-icon="agy".*ACP.*可路由.*已接收 9 条事件.*5 分钟 · 已读辅助检测.*已开启 · \[AI分身代回\]/);
+  assert.match(cards[0], /data-agent-icon="agy".*ACP.*可路由.*已接收 9 条事件.*15s · \[AI分身代回\].*5 分钟 · 已读辅助检测/);
   assert.match(cards[1], /data-connector-icon="feishu".*飞书.*官方 CLI · lark-cli.*需本机授权.*未绑定 Agent.*暂不自动代回/);
-  assert.match(cards[1], /仅取消当前批次 · 按本人回复（已读不可用）.*已关闭/);
+  assert.match(cards[1], /标签已关闭.*仅取消当前批次 · 按本人回复（已读不可用）/);
 });
 
 test("渠道状态按安装、监听、认证和可用性确定，Webhook 与通用 IM 有独立说明", () => {
@@ -1559,4 +1572,115 @@ test("通用 MCP OAuth 区分服务、作用域与工作区，弹窗降级和超
   await mcpFlow.clearOAuth(target);
   assert.equal(paths[0],"/api/registry/mcp/workspace/docs/oauth/start");
   assert.equal(paths.at(-1),"/api/registry/mcp/workspace/docs/oauth/disconnect");
+});
+
+test("规则列表解析与嵌套 PATCH 只包含实际变更", () => {
+  assert.deepEqual(splitFilterList("  Demo，demo,演示\nTEST ， Test,  "), ["Demo", "演示", "TEST"]);
+  assert.deepEqual(filterPatch(defaultFilter, structuredClone(defaultFilter)), {});
+  assert.deepEqual(filterPatch(defaultFilter, {
+    assistant_keywords: "助手, bot，BOT",
+    ignored_message_types: " Image，IMAGE, FILE",
+    allowed_senders: "example-1\nExample-2",
+    filter_assistant_accounts: true,
+    filter_system_and_functional_messages: false,
+  }), {
+    ignored_message_types: ["image", "file"],
+    allowed_senders: ["example-1", "Example-2"],
+    filter_system_and_functional_messages: false,
+  });
+  assert.deepEqual(filterPatch(defaultFilter, { assistant_keywords: "" }), { assistant_keywords: [] });
+});
+
+test("三种连接器都有独立过滤开关、默认值、数量和自定义项", () => {
+  for (const id of ["dingtalk", "feishu", "simulator"]) {
+    const connector = channel(id);
+    const html = render(ConnectorConfigModal, { ...ruleCardProps(), connector });
+    const field = html.match(/<fieldset [^>]*aria-label="消息过滤规则".*?<\/fieldset>/s)[0];
+    assert.ok(field.includes('id="message-filter-' + id + '"'));
+    assert.equal(field.match(/role="switch"/g).length, 3);
+    assert.equal(field.match(/aria-checked="true"/g).length, 3);
+    assert.match(field, /恢复默认过滤.*机器人和数字员工.*系统、工作通知和功能消息.*助手类账号.*助手关键词.*2\/50.*助手，bot/s);
+    assert.match(field, /<details><summary>自定义规则与白名单.*忽略发送者关键词.*忽略消息类型.*work_notice.*忽略内容关键词.*\^前缀.*白名单例外.*精确匹配.*工作区黑名单/s);
+    connector.reply_policy.message_filter.allowed_senders = ["sample-id"];
+    assert.match(render(ConnectorConfigModal, { ...ruleCardProps(), connector }), /<details open=""><summary>自定义规则与白名单.*1\/100.*sample-id/s);
+  }
+});
+
+test("过滤草稿可以局部恢复与整卡恢复，列表超限禁止保存", () => {
+  function controls({ props }) {
+    return props ? [props, ...Children.toArray(props.children).flatMap(controls)] : [];
+  }
+  const props = ruleCardProps({
+    message_filter: { ...defaultFilter, assistant_keywords: [], filter_assistant_accounts: false },
+    default_message_filter: { ...defaultFilter, assistant_keywords: ["配置默认词"] },
+  });
+  let stage = 0;
+  render(function RuleActions() {
+    const card = ConnectorRuleCard(props);
+    const fields = controls(card);
+    const field = (label) => fields.find(p => p["aria-label"] === label);
+    const button = (label) => fields.find(p => p.children === label);
+    if (stage === 0) {
+      assert.equal(button("保存规则").disabled, true);
+      field("助手关键词").onChange({target: {value: "a".repeat(41)}});
+    } else if (stage === 1) {
+      assert.equal(field("助手关键词")["aria-invalid"], true);
+      assert.equal(button("保存规则").disabled, true);
+      button("恢复默认过滤").onClick();
+    } else if (stage === 2) {
+      assert.equal(field("助手关键词").value, "配置默认词");
+      assert.equal(field("助手类账号")["aria-checked"], true);
+      assert.equal(button("保存规则").disabled, false);
+      field("助手类账号").onClick();
+    } else if (stage === 3) {
+      assert.equal(field("助手类账号")["aria-checked"], false);
+      button("恢复默认").onClick();
+    } else {
+      assert.equal(field("助手类账号")["aria-checked"], true);
+      assert.equal(field("助手关键词").value, "配置默认词");
+    }
+    stage++;
+    return card;
+  });
+  assert.equal(stage, 5);
+});
+
+test("三行过滤摘要不包含白名单内容并能切换关闭状态", () => {
+  const filter = { ...defaultFilter, filter_assistant_accounts: false,
+    ignored_text_patterns: ["^合成"], ignored_sender_keywords: ["synthetic"], allowed_senders: ["sample-id"] };
+  const connector = channel("dingtalk");
+  connector.reply_policy.message_filter = filter;
+  const card = render(ConnectorCard, { connector });
+  assert.equal(card.match(/<dt>/g).length, 3);
+  assert.match(card, /消息过滤.*白名单例外 1 条.*机器人\/通知 \+2自定义/);
+  assert.doesNotMatch(card, /sample-id|synthetic/);
+  assert.equal(filterSummary({ ...defaultFilter, filter_assistant_accounts: false,
+    filter_system_and_functional_messages: false, filter_bots_and_digital_employees: false }).label, "已关闭");
+});
+
+test("过滤场景直接发送五种类型组合，气泡与追踪一致", () => {
+  const pairs = [];
+  const group = FilterScenarios({disabled: false, send: (text, types) => {
+    assert.ok(text);
+    pairs.push([types.sender_type, types.message_type]);
+  }});
+  for (const button of group.props.children[1].props.children) button.props.onClick();
+  assert.deepEqual(pairs, [
+    ["user", "text"], ["digital_employee", "text"], ["system", "work_notice"],
+    ["user", "card"], ["assistant", "text"],
+  ]);
+  const reason = "FILTERED_SYSTEM_OR_FUNCTIONAL";
+  const match = {reason_code: reason, matched_rule: "filter_system_and_functional_messages",
+    matched_value: "work_notice", sender_type: "system", message_type: "work_notice"};
+  const history = { items: [{seq: 1, role: "inbound", trace_id: "sample", ...match,
+    takeover_result: {reason, ...match}}], total: 1, pending: null, now_ms: 1 };
+  const html = render(SimulatorPanel, {...ruleCardProps(), simulator: channel("simulator"), history});
+  assert.match(html, /场景预设.*普通联系人.*数字员工.*工作通知.*功能\/卡片消息.*助手账号.*sender_type.*message_type/s);
+  assert.match(html, /已过滤拦截 · 系统、工作通知或功能消息（命中：work_notice）.*查看追踪/s);
+  assert.equal(html.match(/查看追踪/g).length, 1);
+  const trace = render(TraceRule, {summary: {connector_id: "simulator", applied_rule: {message_filter_match: match}}});
+  assert.match(trace, /消息过滤拦截.*系统、工作通知或功能消息.*命中规则.*filter_system_and_functional_messages.*命中值.*work_notice.*system \/ work_notice/s);
+  for (const code of ["BOT_OR_DIGITAL_EMPLOYEE", "SYSTEM_OR_FUNCTIONAL", "ASSISTANT_ACCOUNT",
+    "CUSTOM_SENDER", "CUSTOM_MESSAGE_TYPE", "CUSTOM_TEXT"])
+    assert.match(reasons["FILTERED_" + code], /[\u4e00-\u9fff]/);
 });

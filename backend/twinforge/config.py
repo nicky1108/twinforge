@@ -21,6 +21,7 @@ from pydantic import (
     ConfigDict,
     Field,
     TypeAdapter,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -375,7 +376,113 @@ class BadgePolicy(ReplyBadgeUpdate):
 TakeoverDetectionMode = Literal["owner_reply", "owner_read"]
 
 
+DEFAULT_ASSISTANT_KEYWORDS = (
+    "助手",
+    "通知",
+    "机器人",
+    "数字员工",
+    "提醒",
+    "服务号",
+    "小蜜",
+    "审批",
+    "工作台",
+    "日历",
+    "考勤",
+    "公告",
+    "系统消息",
+    "推送",
+    "官方号",
+    "消息中心",
+    "微应用",
+    "bot",
+    "assistant",
+    "noreply",
+    "no-reply",
+)
+BUILTIN_SYSTEM_AND_FUNCTIONAL_TYPES = frozenset(
+    {
+        "system",
+        "notification",
+        "notice",
+        "work_notice",
+        "functional",
+        "card",
+        "action_card",
+        "interactive",
+        "interactive_card",
+        "oa",
+        "microapp",
+        "feed_card",
+        "markdown_card",
+        "tip",
+    }
+)
+_FILTER_LIMITS = {
+    "assistant_keywords": ("助手关键词", 50, 40),
+    "ignored_sender_keywords": ("忽略发送者关键词", 50, 64),
+    "ignored_message_types": ("忽略消息类型", 30, 40),
+    "ignored_text_patterns": ("忽略内容关键词", 50, 64),
+    "allowed_senders": ("白名单", 100, 64),
+}
+
+
+def _filter_list(values: list[str], info: ValidationInfo) -> list[str]:
+    label, count, size = _FILTER_LIMITS[info.field_name]
+    if len(values) > count:
+        raise ValueError(f"{label}最多 {count} 条")
+    items = {}
+    for raw in values:
+        if any(unicodedata.category(c) in {"Cc", "Cf", "Zl", "Zp"} for c in raw) or re.search(
+            r"</?untrusted_im_payload", raw, re.IGNORECASE
+        ):
+            raise ValueError(f"{label}不能包含控制字符或消息边界")
+        value = raw.strip()
+        if not value or len(value) > size:
+            raise ValueError(f"{label}每条需 1 至 {size} 个字符")
+        _reject_secret(value.removeprefix("^"), label)
+        if info.field_name == "ignored_message_types":
+            if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,39}", value):
+                raise ValueError("消息类型需以字母或数字开头，仅支持字母、数字及 _ . : -")
+            value = value.lower()
+        if info.field_name == "ignored_text_patterns" and value == "^":
+            raise ValueError("请在 ^ 后填写要匹配的前缀")
+        items.setdefault(value.casefold(), value)
+    return list(items.values())
+
+
+FilterList = Annotated[list[str], AfterValidator(_filter_list)]
+
+
+class MessageFilterPolicy(Config):
+    filter_bots_and_digital_employees: bool = Field(True, strict=True)
+    filter_system_and_functional_messages: bool = Field(True, strict=True)
+    filter_assistant_accounts: bool = Field(True, strict=True)
+    assistant_keywords: FilterList = Field(default_factory=lambda: list(DEFAULT_ASSISTANT_KEYWORDS))
+    ignored_sender_keywords: FilterList = Field(default_factory=list)
+    ignored_message_types: FilterList = Field(default_factory=list)
+    ignored_text_patterns: FilterList = Field(default_factory=list)
+    allowed_senders: FilterList = Field(default_factory=list)
+
+
+class MessageFilterPolicyUpdate(Config):
+    filter_bots_and_digital_employees: bool | None = Field(None, strict=True)
+    filter_system_and_functional_messages: bool | None = Field(None, strict=True)
+    filter_assistant_accounts: bool | None = Field(None, strict=True)
+    assistant_keywords: FilterList | None = None
+    ignored_sender_keywords: FilterList | None = None
+    ignored_message_types: FilterList | None = None
+    ignored_text_patterns: FilterList | None = None
+    allowed_senders: FilterList | None = None
+
+    @model_validator(mode="after")
+    def require_changes(self):
+        if not self.model_fields_set or any(getattr(self, k) is None for k in self.model_fields_set):
+            raise ValueError("请提供非空的消息过滤配置项")
+        return self
+
+
 class ConnectorReplyPolicy(BadgePolicy):
+    message_filter: MessageFilterPolicy = Field(default_factory=MessageFilterPolicy)
     silence_seconds: float = Field(30, gt=0, le=600)
     pause_on_owner_takeover: bool = True
     takeover_pause_seconds: int = Field(1800, ge=1, le=86400)
@@ -383,6 +490,7 @@ class ConnectorReplyPolicy(BadgePolicy):
 
 
 class ConnectorReplyPolicyUpdate(Config):
+    message_filter: MessageFilterPolicyUpdate | None = None
     silence_seconds: float | None = Field(None, strict=True, ge=1, le=600)
     pause_on_owner_takeover: bool | None = Field(None, strict=True)
     takeover_pause_seconds: int | None = Field(None, strict=True, ge=1, le=86400)

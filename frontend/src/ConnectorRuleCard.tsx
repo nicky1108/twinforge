@@ -1,5 +1,12 @@
 import { useState, type ReactNode } from "react";
-import { Bot, ChevronDown, CircleAlert, Timer, Tags } from "lucide-react";
+import {
+  Bot,
+  ChevronDown,
+  CircleAlert,
+  Filter,
+  Timer,
+  Tags,
+} from "lucide-react";
 import { AgentIcon } from "./AgentIcon";
 import {
   api,
@@ -11,10 +18,135 @@ import {
   type AgentList,
   type Connector,
   type ConnectorReplyPolicy,
+  type MessageFilterPolicy,
   type useBindingEditor,
 } from "./ui";
 
-type Rules = Omit<ConnectorReplyPolicy, "default_badge_text" | "preview">;
+type Rules = Omit<
+  ConnectorReplyPolicy,
+  "default_badge_text" | "default_message_filter" | "preview" | "message_filter"
+>;
+
+const filterSwitches = [
+  ["filter_bots_and_digital_employees", "机器人和数字员工", "机器人"],
+  ["filter_system_and_functional_messages", "系统、工作通知和功能消息", "通知"],
+  ["filter_assistant_accounts", "助手类账号", "助手"],
+] as const;
+const filterLists = {
+  assistant_keywords: ["助手关键词", 50, 40, "匹配发送者名称中的任意关键词。"],
+  ignored_sender_keywords: [
+    "忽略发送者关键词",
+    50,
+    64,
+    "匹配发送者名称或 ID 中的关键词。",
+  ],
+  ignored_message_types: [
+    "忽略消息类型",
+    30,
+    40,
+    "输入类型标识，或点击下方标签添加和移除。",
+  ],
+  ignored_text_patterns: [
+    "忽略内容关键词",
+    50,
+    64,
+    "默认匹配包含的文字，^前缀 只匹配开头。不支持正则表达式。",
+  ],
+  allowed_senders: [
+    "白名单例外",
+    100,
+    64,
+    "精确匹配发送者名称或 ID。工作区黑名单始终生效。",
+  ],
+} as const;
+type ListKey = keyof typeof filterLists;
+type FilterDraft = Partial<
+  Pick<MessageFilterPolicy, (typeof filterSwitches)[number][0]>
+> &
+  Partial<Record<ListKey, string | string[]>>;
+const customLists = [
+  "ignored_sender_keywords",
+  "ignored_message_types",
+  "ignored_text_patterns",
+  "allowed_senders",
+] as const;
+const commonTypes = [
+  "image",
+  "voice",
+  "file",
+  "video",
+  "card",
+  "interactive",
+  "work_notice",
+];
+
+export function filterSummary(filter: MessageFilterPolicy) {
+  const enabled = filterSwitches.filter(([key]) => filter[key]);
+  const custom =
+    filter.ignored_sender_keywords.length +
+    filter.ignored_message_types.length +
+    filter.ignored_text_patterns.length;
+  const builtins = enabled.map(([, , short]) => short).join("/");
+  const label =
+    [builtins, custom ? (builtins ? "+" : "") + custom + "自定义" : ""]
+      .filter(Boolean)
+      .join(" ") || "已关闭";
+  const details = [
+    ...enabled.map(([, name]) => name),
+    ...customLists
+      .filter((key) => filter[key].length)
+      .map((key) => filterLists[key][0] + " " + filter[key].length + " 条"),
+  ].join(" · ");
+  return { label, details: details || label };
+}
+
+export function splitFilterList(text: string, lower = false) {
+  const values = new Map<string, string>();
+  for (const raw of text.split(/[,，\n]/)) {
+    const value = raw.trim();
+    const key = value.toLowerCase();
+    if (key && !values.has(key)) values.set(key, lower ? key : value);
+  }
+  return Array.from(values.values());
+}
+
+export function filterPatch(
+  saved: MessageFilterPolicy,
+  draft: FilterDraft,
+): Partial<MessageFilterPolicy> {
+  // Keep separators intact while typing. Compare the parsed arrays when saving.
+  const fields = Object.entries(draft).map(
+    ([key, value]) =>
+      [
+        key,
+        typeof value === "string"
+          ? splitFilterList(value, key === "ignored_message_types")
+          : value,
+      ] as const,
+  );
+  return Object.fromEntries(
+    fields.filter(
+      ([key, value]) =>
+        JSON.stringify(value) !==
+        JSON.stringify(saved[key as keyof MessageFilterPolicy]),
+    ),
+  );
+}
+
+function listError(key: ListKey, values: string[]) {
+  const [, count, size] = filterLists[key];
+  if (values.length > count) return "最多填写 " + count + " 条";
+  if (values.some((value) => Array.from(value).length > size))
+    return "每条最多 " + size + " 个字符";
+  if (
+    key === "ignored_message_types" &&
+    values.some((value) => !/^[a-z0-9][a-z0-9_.:-]*$/.test(value))
+  )
+    return "类型需以字母或数字开头，仅支持字母、数字及 _ . : -";
+  if (key === "ignored_text_patterns" && values.includes("^"))
+    return "请在 ^ 后填写要匹配的前缀";
+  return "";
+}
 
 export function formatPauseDuration(seconds: number) {
   return seconds % 60 === 0 ? seconds / 60 + " 分钟" : seconds + " 秒";
@@ -86,7 +218,23 @@ export default function ConnectorRuleCard({
   onSavingChange?: (saving: boolean) => void;
   children?: ReactNode;
 }) {
-  const { default_badge_text, preview, ...saved } = c.reply_policy;
+  const {
+    default_badge_text,
+    default_message_filter,
+    message_filter: savedFilter,
+    preview,
+    ...saved
+  } = c.reply_policy;
+  const [draft, setDraft] = useState<FilterDraft>({});
+  const changeFilter = (next: FilterDraft) => {
+    setDraft((prev) => ({ ...prev, ...next }));
+    fail("");
+  };
+  const filterChanges = filterPatch(savedFilter, draft);
+  const filters = { ...savedFilter, ...filterChanges };
+  const invalidFilter = (Object.keys(filterLists) as ListKey[]).some((key) =>
+    listError(key, filters[key]),
+  );
   const [changes, edit] = useState<Partial<Rules>>({});
   const p = { ...saved, ...changes };
   const patch = (next: Partial<Rules>) =>
@@ -103,9 +251,18 @@ export default function ConnectorRuleCard({
     Number.isInteger(p.takeover_pause_seconds) &&
     p.takeover_pause_seconds >= 1 &&
     p.takeover_pause_seconds <= 86400;
-  const changed = (Object.keys(saved) as (keyof Rules)[]).some(
-    (key) => saved[key] !== p[key],
-  );
+  const payload = {
+    ...Object.fromEntries(
+      Object.entries(changes).filter(
+        ([key, value]) => saved[key as keyof Rules] !== value,
+      ),
+    ),
+    ...(Object.keys(filterChanges).length
+      ? { message_filter: filterChanges }
+      : {}),
+  };
+  const changed = Object.keys(payload).length > 0;
+  const invalid = invalidBadge || !validTime || invalidFilter;
   const degraded =
     p.takeover_detection_mode === "owner_read" &&
     !c.capabilities.supports_read_receipt_event;
@@ -118,7 +275,8 @@ export default function ConnectorRuleCard({
     onSavingChange?.(true);
     fail("");
     try {
-      await api("connectors/" + c.id + "/reply-policy", "PATCH", changes);
+      await api("connectors/" + c.id + "/reply-policy", "PATCH", payload);
+      setDraft({});
       edit({});
       setUnit(undefined);
       refresh();
@@ -142,7 +300,57 @@ export default function ConnectorRuleCard({
       reply_badge_text: default_badge_text,
     });
     setUnit(60);
+    setDraft(default_message_filter);
     fail("");
+  }
+
+  function filterField(key: ListKey) {
+    const [label, limit, , hint] = filterLists[key];
+    const raw = draft[key] ?? savedFilter[key];
+    const values = filters[key];
+    const error = listError(key, values);
+    return (
+      <div className="filter-field">
+        <label>
+          <span className="row">
+            {label}
+            <small className="tabular">
+              {values.length}/{limit}
+            </small>
+          </span>
+          <textarea
+            aria-label={label}
+            aria-invalid={!!error}
+            autoComplete="off"
+            spellCheck={false}
+            rows={key === "assistant_keywords" ? 3 : 2}
+            value={typeof raw === "string" ? raw : raw.join("，")}
+            onChange={(e) => changeFilter({ [key]: e.target.value })}
+          />
+        </label>
+        {error ? <small role="alert">{error}</small> : <small>{hint}</small>}
+        {key === "ignored_message_types" && (
+          <div className="filter-tags row wrap" aria-label="常用消息类型">
+            {commonTypes.map((type) => (
+              <button
+                key={type}
+                type="button"
+                aria-pressed={values.includes(type)}
+                onClick={() =>
+                  changeFilter({
+                    ignored_message_types: values.includes(type)
+                      ? values.filter((v) => v !== type)
+                      : [...values, type],
+                  })
+                }
+              >
+                {type}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    );
   }
 
   const sectionClass = embedded
@@ -158,7 +366,7 @@ export default function ConnectorRuleCard({
           <small role="status">
             {saving
               ? "正在保存…"
-              : invalidBadge || !validTime
+              : invalid
                 ? "请检查规则设置"
                 : changed
                   ? "有未保存的更改"
@@ -169,7 +377,7 @@ export default function ConnectorRuleCard({
       <button
         type="button"
         className="primary"
-        disabled={saving || !changed || invalidBadge || !validTime}
+        disabled={saving || !changed || invalid}
         onClick={save}
       >
         {saving ? "正在保存…" : "保存规则"}
@@ -392,6 +600,59 @@ export default function ConnectorRuleCard({
                 : "此通道无实时已读回执，仅按本人回复接管。"}
           </small>
         )}
+      </fieldset>
+      <fieldset
+        className={sectionClass + " message-filter"}
+        disabled={saving}
+        id={"message-filter-" + c.id}
+        tabIndex={-1}
+        aria-label="消息过滤规则"
+      >
+        <div className="config-section-head">
+          <RuleHeading>
+            <Filter />
+            消息过滤规则
+          </RuleHeading>
+          <button
+            className="link"
+            type="button"
+            onClick={() => {
+              setDraft(default_message_filter);
+              fail("");
+            }}
+          >
+            恢复默认过滤
+          </button>
+        </div>
+        <small>
+          拦截后不进入静默等待或自动代回。本人接管、已读和撤回仍然生效。
+        </small>
+        {filterSwitches.map(([key, label]) => (
+          <div className="rule-line" key={key}>
+            <b>{label}</b>
+            <button
+              className="toggle"
+              role="switch"
+              type="button"
+              aria-label={label}
+              aria-checked={filters[key]}
+              onClick={() => changeFilter({ [key]: !filters[key] })}
+            />
+          </div>
+        ))}
+        <small>以下列表用逗号、中文逗号或换行分隔，不区分大小写。</small>
+        {filterField("assistant_keywords")}
+        <details open={customLists.some((key) => savedFilter[key].length > 0)}>
+          <summary>
+            自定义规则与白名单
+            <ChevronDown size={15} />
+          </summary>
+          <div className="filter-custom">
+            {customLists.map((key) => (
+              <div key={key}>{filterField(key)}</div>
+            ))}
+          </div>
+        </details>
       </fieldset>
       <fieldset className={sectionClass + " rule-badge"} disabled={saving}>
         <div className="rule-line">

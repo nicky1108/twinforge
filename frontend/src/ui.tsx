@@ -140,7 +140,26 @@ export type TakeoverRuntimeInfo = {
   degraded: boolean;
   note: string;
 };
+export type MessageFilterPolicy = {
+  filter_bots_and_digital_employees: boolean;
+  filter_system_and_functional_messages: boolean;
+  filter_assistant_accounts: boolean;
+  assistant_keywords: string[];
+  ignored_sender_keywords: string[];
+  ignored_message_types: string[];
+  ignored_text_patterns: string[];
+  allowed_senders: string[];
+};
+export type MessageFilterMatch = {
+  reason_code: string;
+  matched_rule: string;
+  matched_value: string;
+  sender_type: string;
+  message_type: string;
+};
 export type ConnectorReplyPolicy = {
+  message_filter: MessageFilterPolicy;
+  default_message_filter: MessageFilterPolicy;
   silence_seconds: number;
   pause_on_owner_takeover: boolean;
   takeover_pause_seconds: number;

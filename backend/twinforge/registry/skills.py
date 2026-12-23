@@ -160,7 +160,7 @@ def _scan_root(root):
         try:
             if folder.is_symlink():
                 # Show a removable link without following it, even for metadata.
-                found[folder.name] = ({}, folder.name, "符号链接，仅可移除链接", 0)
+                found[folder.name] = ({}, folder.name, "符号链接，仅可移除链接", 0, True)
                 continue
             if not folder.is_dir():
                 continue
@@ -173,7 +173,7 @@ def _scan_root(root):
                         count = sum(path.is_file() for path in _tree(folder) if path.name != MANIFEST)
                     except HostingError:
                         count = 1
-                found[folder.name] = (manifest, *_description(folder.name, doc), count)
+                found[folder.name] = (manifest, *_description(folder.name, doc), count, False)
         except HostingError:
             continue
     return found
@@ -249,12 +249,13 @@ class SkillLibrary:
             meta = library.get(uid, {})
             installed = {}
             root = None
+            link = False
             name = meta.get("name") or (entry.display_name if entry else "") or uid
             desc = meta.get("description") or (entry.description if entry else "")
             count = len(meta.get("files", [])) or 1
             if uid in local:
-                root, (installed, name, desc, count) = local[uid]
-                status = "installed" if installed or meta or entry else "external"
+                root, (installed, name, desc, count, link) = local[uid]
+                status = "installed" if not link and (installed or meta or entry) else "external"
             else:
                 status = "downloaded" if meta else "not_installed"
             counts[status] += 1
@@ -274,9 +275,10 @@ class SkillLibrary:
                     "installed_path": str(root / uid) if root else None,
                     "in_compat_dir": root in target.compat,
                     "is_shared_dir": bool(root and root.parent.name == ".agents"),
-                    "managed_by_twinforge": bool(installed),
+                    "is_symlink": link,
+                    "managed_by_twinforge": not link and bool(installed),
                     "needs_update": bool(
-                        root and expected and expected != installed.get("content_hash")
+                        root and not link and expected and expected != installed.get("content_hash")
                     ),
                     "scope": entry.scope if entry else None,
                     "registry_entry": entry.model_dump() if entry else None,
@@ -363,13 +365,15 @@ class SkillLibrary:
                 raise HostingError(
                     409,
                     "EXTERNAL_SKILL_CONFIRM_REQUIRED",
-                    "请确认卸载本机外部技能",
+                    "仅移除符号链接，保留原目录，请确认" if link else "请确认卸载本机外部技能",
+                    is_symlink=link,
                     installed_path=str(folder),
                     is_shared_dir=shared,
                 )
             if link:
                 folder.unlink()
             else:
+                _guard(folder)
                 shutil.rmtree(folder)
             return {
                 "ok": True,

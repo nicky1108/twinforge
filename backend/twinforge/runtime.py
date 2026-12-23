@@ -15,6 +15,7 @@ from twinforge.config import (
     EnterpriseContextConfig,
     GraphContextConfig,
     LiveKnowledgeSpace,
+    MessageFilterPolicy,
     ReplyBadgeUpdate,
     Settings,
     Workspace,
@@ -169,6 +170,7 @@ class Runtime:
         return {
             **policy.model_dump(exclude={"legacy_reply_badges"}),
             "default_badge_text": DEFAULT_BADGE,
+            "default_message_filter": MessageFilterPolicy().model_dump(),
             "preview": format_reply_text(
                 "收到，我看完同步你。",
                 enabled=policy.reply_badge_enabled,
@@ -206,6 +208,11 @@ class Runtime:
 
     @staticmethod
     def _updated_policy(prev, changes):
+        if "message_filter" in changes:
+            changes = {
+                **changes,
+                "message_filter": {**prev.message_filter.model_dump(), **changes["message_filter"]},
+            }
         legacy = prev.legacy_reply_badges.copy()
         if (
             prev.reply_badge_text
