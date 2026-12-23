@@ -67,6 +67,27 @@ def test_legacy_yaml_only_fills_missing_platforms(old):
     assert all("reply_policy" in yaml.safe_load(saved)[c] for c in CHANNELS)
 
 
+def test_policy_saves_preserve_pending_trust_edits_until_restart(client):
+    settings = Settings()
+    runtime = client.app.state.runtimes["default"]
+    conn = runtime.connectors.get("dingtalk")
+    assert conn.config.internal is False
+    edited = settings.load()
+    edited.dingtalk.internal = True
+    settings.save(edited)
+    client.patch(
+        "/api/connectors/dingtalk/reply-policy", json={"silence_seconds": 20}
+    ).raise_for_status()
+    client.put(
+        OLD, json={"reply_badge_enabled": False, "reply_badge_text": "【合成】"}
+    ).raise_for_status()
+    saved = settings.load()
+    assert saved.dingtalk.internal is True
+    assert saved.dingtalk.reply_policy.silence_seconds == 20
+    assert not saved.dingtalk.reply_policy.reply_badge_enabled
+    assert runtime.ws.dingtalk.internal is False and conn.config.internal is False
+
+
 def test_independent_updates_legacy_broadcast_and_ws(client):
     original = {item["id"]: item["reply_policy"] for item in client.get("/api/connectors").json()}
     assert original["simulator"]["takeover_pause_seconds"] == 300

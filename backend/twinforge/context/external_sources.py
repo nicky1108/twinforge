@@ -9,9 +9,27 @@ from twinforge.privacy import credential_values, redact_credentials
 from twinforge.storage import HostingError
 
 from .ledger_extractor import TAGS
-from .sections import HABITS, normalized_date, sections, work_items
+from .sections import HABITS, SECTIONS, normalized_date, sections, work_items
 
 SOURCE_LABELS = {"habits": "配置的习惯文件", "style": "配置的风格文件", "ledger": "外部台账"}
+_EXPRESSION_KEYS = ("expression", "style", "communication")
+_EXPRESSION_SECTIONS = {
+    "风格",
+    "表达风格",
+    "表达习惯",
+    "说话习惯",
+    "沟通习惯",
+    "回复习惯",
+    "语气偏好",
+    "措辞",
+    "措辞偏好",
+    "句长",
+    "句长偏好",
+    "标点",
+    "标点偏好",
+    "标点与表情",
+    "沟通忌讳",
+}
 BUCKETS = {
     alias: name
     for name, aliases in {
@@ -50,20 +68,29 @@ def _string(row, *keys):
     return ""
 
 
-def _habit_key(row):
+def _habit_key(row, kind, *, expression_only):
     key = _string(row, "key").lower()
     title = _string(row, "title")
+    if expression_only:
+        # Explicit non-style keys win over incidental mentions of communication.
+        if key:
+            return "expression" if key in _EXPRESSION_KEYS else None
+        if title:
+            return "expression" if SECTIONS.get(title.lower(), title) in _EXPRESSION_SECTIONS else None
+        return "expression" if kind == "style" else None
     for group, keys, labels in (
-        ("expression", ("expression", "style", "communication"), "表达|沟通|说话|语气|称呼"),
+        ("expression", _EXPRESSION_KEYS, "表达|沟通|说话|语气|称呼"),
         ("pace", ("pace", "rhythm"), "节奏"),
         ("decision", ("decision", "boundary"), "决策|边界"),
         ("focus", ("focus", "priority"), "焦点|关注"),
     ):
         if key in keys or re.search(labels, title):
             return group
+    if kind == "style" and not row.get("key"):
+        return "expression"
 
 
-def _preferences(data, source):
+def _preferences(data, source, *, expression_only):
     if source.kind == "style" and isinstance(data.get("style"), str):
         rows = [data["style"]]
     else:
@@ -79,9 +106,7 @@ def _preferences(data, source):
         row = {"text": item} if isinstance(item, str) else item
         if not isinstance(row, dict) or row.get("enabled") is False or row.get("archived") is True:
             continue
-        key = _habit_key(row)
-        if not key and source.kind == "style" and not row.get("key"):
-            key = "expression"
+        key = _habit_key(row, source.kind, expression_only=expression_only)
         text = _string(row, "comment", "text", "summary", "description", "content", "rule")
         if not key or not text or (source.kind == "style" and key != "expression"):
             continue
@@ -137,7 +162,7 @@ def _ledger(rows, source):
         )
 
 
-def _parse(raw, source, *, is_json):
+def _parse(raw, source, *, is_json, expression_only=False):
     if is_json:
         data = json.loads(raw)
         if isinstance(data, list):
@@ -162,7 +187,7 @@ def _parse(raw, source, *, is_json):
         if source.kind == "ledger":
             _ledger(_ledger_rows(data), source)
         else:
-            _preferences(data, source)
+            _preferences(data, source, expression_only=expression_only)
         return
     parts = sections(redact_credentials(raw))
     if source.kind == "ledger":
@@ -174,6 +199,18 @@ def _parse(raw, source, *, is_json):
             ),
             source,
         )
+    elif expression_only:
+        # A dedicated plain-text style file needs no heading. Never flatten a
+        # mixed document into a style rule for an external recipient.
+        if source.kind == "style" and set(parts) == {""}:
+            source.habits["expression"] = "\n".join(parts[""])
+        else:
+            source.habits["expression"] = "\n".join(
+                line
+                for title, lines in parts.items()
+                if title in _EXPRESSION_SECTIONS
+                for line in lines
+            )
     else:
         for key, title, _ in HABITS:
             if lines := parts.get(title):
@@ -182,21 +219,47 @@ def _parse(raw, source, *, is_json):
             source.habits["expression"] = "\n".join(line for lines in parts.values() for line in lines)
 
 
-def load_sources(config, settings_home, *, include_ledger=True):
+def _private_source(path, config, vault):
+    from . import FOLDERS
+
+    path = path.expanduser()
+    if config.readonly_ledger_file and path == config.readonly_ledger_file.expanduser():
+        return True
+    if path.suffix.lower() != ".md" or not path.is_relative_to(vault):
+        return False
+    relative = path.relative_to(vault)
+    return bool(relative.parts) and relative.parts[0] in (
+        *FOLDERS,
+        "profile",
+        "graph",
+        "index.md",
+        "FORMAT.md",
+    )
+
+
+def load_sources(config, settings_home, *, include_ledger=True, external_reply_vault=None):
     from .vault_paths import read_readonly_file_bounded
 
     result = {}
     for kind in SOURCE_LABELS:
-        if kind == "ledger" and not include_ledger:
+        if kind == "ledger" and (not include_ledger or external_reply_vault is not None):
             continue
         path = getattr(config, f"readonly_{kind}_file")
-        source = Source(kind)
+        result[kind] = source = Source(kind)
         if path:
             try:
+                if external_reply_vault is not None and _private_source(
+                    path, config, external_reply_vault
+                ):
+                    continue
                 raw = read_readonly_file_bounded(path, settings_home=settings_home)
-                _parse(raw, source, is_json=path.suffix.lower() == ".json")
+                _parse(
+                    raw,
+                    source,
+                    is_json=path.suffix.lower() == ".json",
+                    expression_only=external_reply_vault is not None,
+                )
                 source.status = "ok"
-            except (OSError, HostingError, TypeError, ValueError, RecursionError, OverflowError):
-                source = Source(kind, "unavailable", "文件不可用，请检查路径、读取权限和内容格式")
-        result[kind] = source
+            except (OSError, HostingError, TypeError, ValueError, RuntimeError, OverflowError):
+                result[kind] = Source(kind, "unavailable", "文件不可用，请检查路径、读取权限和内容格式")
     return result

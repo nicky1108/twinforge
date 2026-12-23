@@ -333,14 +333,28 @@ class ContextEngine(Database):
         return resolve_owner(people, meta, self.config.owner_entity_id)["owner_id"]
 
     def resolve_owner_style(self, *, zone="owner_self"):
-        external = load_sources(self.config, self.settings_home, include_ledger=False)
         with self.connect() as db:
             db.execute("BEGIN")
-            owner = self._owner(db)
-            return self._style_info(db, owner, external, zone)["summary"]
+            _, style = self._owner_and_style(db, zone)
+            return style.get("summary", "")
 
-    def _style_info(self, db, owner, external, zone):
-        # Never promote a private person's page or private document across a zone boundary.
+    def _owner_and_style(self, db, zone):
+        internal = zone in ("owner_self", "internal_dm", "internal_group")
+        if not internal and zone != "external":
+            return "", {}
+        sources = load_sources(
+            self.config,
+            self.settings_home,
+            include_ledger=False,
+            external_reply_vault=None if internal else self.root,
+        )
+        if not internal:
+            # Graph style sections can include private names, examples and facts.
+            # Only the configured files' sanitized expression preferences are shared.
+            _, style = habit_views({}, None, (), sources)
+            return "", style
+
+        owner = self._owner(db)
         allowed = scopes(zone)
         row = db.execute(
             "SELECT * FROM entities WHERE id=? AND scope IN (?,?,?)", (owner, *allowed)
@@ -351,13 +365,9 @@ class ContextEngine(Database):
              ORDER BY name,id""",
             allowed,
         )
-        profile = (
-            dict(db.execute("SELECT name,content FROM profile"))
-            if zone in ("owner_self", "internal_dm", "internal_group")
-            else {}
-        )
-        _, style = habit_views(profile, row, pages, external)
-        return style
+        profile = dict(db.execute("SELECT name,content FROM profile"))
+        _, style = habit_views(profile, row, pages, sources)
+        return owner, style
 
     def retrieve_reply_context(
         self,
@@ -371,15 +381,10 @@ class ContextEngine(Database):
         knowledge=(),
         max_tokens=4000,
     ):
-        """Read both tracks from the same graph snapshot. External turns never open private style files."""
-        internal = zone in ("owner_self", "internal_dm", "internal_group")
-        sources = (
-            load_sources(self.config, self.settings_home, include_ledger=False) if internal else None
-        )
+        """Read both tracks from the same graph snapshot, with separate disclosure limits."""
         with self.connect() as db:
             db.execute("BEGIN")
-            owner = self._owner(db) if internal else ""
-            style = self._style_info(db, owner, sources, zone) if internal else {}
+            owner, style = self._owner_and_style(db, zone)
             return retrieve_signals(
                 db,
                 query,
@@ -416,9 +421,9 @@ class ContextEngine(Database):
                 return scene
             page = public(rows[0])
             fields = [scene, "姓名：" + page["name"]]
-            if page["aliases"]:
-                fields.append("常用称呼：" + "、".join(page["aliases"][:3]))
             if not external:
+                if page["aliases"]:
+                    fields.append("常用称呼：" + "、".join(page["aliases"][:3]))
                 owner = self._owner(db)
                 edges = db.execute(
                     """SELECT r.* FROM relationships r JOIN entities e ON e.id=?

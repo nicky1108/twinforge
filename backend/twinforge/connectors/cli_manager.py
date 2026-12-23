@@ -682,7 +682,7 @@ class CLIConnectorManager:
         config = previous.model_copy(update={"enabled": True, "mode": MODES[platform]})
         if platform == "dingtalk":
             config.cli_profile = profile
-        self.runtime.settings.save(ws.model_copy(update={platform: config}))
+        self.runtime.save_workspace(**{platform: config})
         setattr(ws, platform, config)
         conn.config = config
         self.runtime.scheduler.cancel_connector(platform)
@@ -869,7 +869,7 @@ class CLIConnectorManager:
                 self.runtime.connectors.get(platform).connected = False
                 if persist:
                     config.enabled = False
-                    self.runtime.settings.save(self.runtime.ws)
+                    self.runtime.save_workspace()
             self._publish(s)
             return s
 

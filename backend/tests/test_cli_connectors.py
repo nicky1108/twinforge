@@ -9,7 +9,9 @@ import time
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from fastapi.testclient import TestClient
 from twinforge.agents.acp import sanitize
+from twinforge.api import create_app
 from twinforge.config import FeishuConfig, Settings
 from twinforge.connectors import cli_manager as cli
 from twinforge.connectors.base import OutboundMessage
@@ -430,6 +432,41 @@ def test_explicit_profile_required(client, tmp_path):
     assert Settings().load().dingtalk.cli_profile == "demo:two"
     assert client.post(DING + "disconnect").status_code == 200
     assert not Settings().load().dingtalk.enabled
+
+
+def test_dingtalk_internal_survives_connector_edits(tmp_path):
+    settings = Settings()
+    path = settings.directory("default") / "workspace.yaml"
+    path.write_text("dingtalk:\n  internal: true\n")
+    settings.save(settings.load())
+    assert settings.load().dingtalk.internal is True
+    base = "/api/connectors/dingtalk"
+    with TestClient(create_app()) as client:
+        conn = client.app.state.runtimes["default"].connectors.get("dingtalk")
+
+        def check_zones():
+            assert settings.load().dingtalk.internal is True
+            assert conn.parse({**MESSAGE, "conversationType": "1"}).trust_zone == "internal_dm"
+            assert conn.parse({**MESSAGE, "conversationType": "2"}).trust_zone == "internal_group"
+            for kind, zone in (("o2o_all", "internal_dm"), ("group_all", "internal_group")):
+                event = conn.parse_dws({**MESSAGE, "type": "user_im_message_receive_" + kind})
+                assert event.trust_zone == zone
+
+        check_zones()
+        client.patch(base + "/reply-policy", json={"silence_seconds": 24}).raise_for_status()
+        assert settings.load().dingtalk.reply_policy.silence_seconds == 24
+        check_zones()
+        client.put(base + "/binding", json={"agent_id": "mock", "reassign": True}).raise_for_status()
+        check_zones()
+        client.delete(base + "/binding").raise_for_status()
+        check_zones()
+        fake(tmp_path)
+        client.post(DING + "connect", json={"profile": "demo:one"}).raise_for_status()
+        assert settings.load().dingtalk.mode == "dws"
+        check_zones()
+        client.post(DING + "disconnect", json={}).raise_for_status()
+        assert not settings.load().dingtalk.enabled
+        check_zones()
 
 
 @pytest.mark.parametrize("platform,binary", [("dingtalk", "dws"), ("feishu", "lark-cli")])

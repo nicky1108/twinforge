@@ -228,6 +228,20 @@ class Runtime:
             {**prev.model_dump(), **changes, "legacy_reply_badges": legacy}
         )
 
+    def save_workspace(self, **changes):
+        # Trust is edited only in YAML. Keep pending edits on disk without granting
+        # a running connector new access before the workspace is restarted.
+        try:
+            stored = self.settings.load(self.ws.workspace_id)
+        except (ValueError, yaml.YAMLError):
+            raise ValueError("工作区配置无效，请检查 workspace.yaml") from None
+        for cid in ("dingtalk", "feishu"):
+            config = changes.get(cid, getattr(self.ws, cid))
+            internal = getattr(stored, cid).internal
+            if config.internal != internal:
+                changes[cid] = config.model_copy(update={"internal": internal})
+        self.settings.save(self.ws.model_copy(update=changes))
+
     def _save_policies(self, ids, changes, *, broadcast=False):
         updates = {}
         for cid in ids:
@@ -237,7 +251,7 @@ class Runtime:
         if broadcast:
             updates["orchestration"] = self._updated_policy(self.ws.orchestration, changes)
         # Save all channels in one atomic workspace replacement before publishing live changes.
-        self.settings.save(self.ws.model_copy(update=updates))
+        self.save_workspace(**updates)
         if broadcast:
             self.ws.orchestration = self.scheduler.policy = updates["orchestration"]
             self.publish({"type": "reply_badge_updated", "twin_id": self.ws.workspace_id, **changes})
@@ -296,7 +310,7 @@ class Runtime:
 
     def _save_spaces(self, spaces):
         updated = Workspace.model_validate({**self.ws.model_dump(), "live_knowledge_spaces": spaces})
-        self.settings.save(updated)
+        self.save_workspace(live_knowledge_spaces=updated.live_knowledge_spaces)
         self.ws.live_knowledge_spaces = updated.live_knowledge_spaces
         self.publish(
             {"type": "live_spaces_updated", "twin_id": self.ws.workspace_id, "count": len(spaces)}
@@ -401,7 +415,7 @@ class Runtime:
             if changed:
                 self.ec_secrets.write(secrets)
             try:
-                self.settings.save(self.ws.model_copy(update={"enterprise_context": policy}))
+                self.save_workspace(enterprise_context=policy)
             except (OSError, ValueError, yaml.YAMLError):
                 if changed:
                     self.ec_secrets.write(previous)
@@ -613,7 +627,7 @@ class Runtime:
                 self.curation_status = load_summary(path)
             if body.auto_curate_on_agent_start is not None:
                 self.ws.auto_curate_on_agent_start = body.auto_curate_on_agent_start
-            self.settings.save(self.ws.model_copy(update={"graph_context": context}))
+            self.save_workspace(graph_context=context)
             self.ws.graph_context = self.graph.config = context
             data = await asyncio.to_thread(self.graph_config)
             self.publish({"type": "graph_config_updated", **data})

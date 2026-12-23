@@ -28,7 +28,10 @@ _PEERS = ("同事", "朋友", "下级", "同一部门", "同一项目", "合作"
 _TONE = {
     "familiar_peer": "熟悉同事/熟人。用自然日常口吻，极简直接，不默认用「您」「您好」，单句能说完不展开，不写客套收尾。",
     "superior": "上级。尊重得体、先说结论、简洁不卑不亢，避免油腻客套。",
-    "external_client": "外部联系人/客户。礼貌专业、简洁直接，适当用敬语但禁止机械客服套话，不透露内部信息。",
+    "external_client": (
+        "外部联系人/客户。按本人的说话风格回复，专业、简洁、直接，不透露内部信息。"
+        "不默认用「您」「您好」，避免过度客气和客服腔。"
+    ),
     "internal_general": "内部协同。自然简洁直接，不默认用「您」「您好」。",
 }
 _EDGE_ORDER = """ORDER BY CASE verification WHEN 'user_confirmed' THEN 1 WHEN 'org_backed' THEN 2

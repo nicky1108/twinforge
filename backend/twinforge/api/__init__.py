@@ -700,8 +700,8 @@ def create_app(home: Path | None = None):
         if r.scheduler.pending or r.scheduler.sending:
             raise HTTPException(409, "请待当前会话处理完毕后切换")
         await r.hosting.sync_profiles(body.profiles)
+        r.save_workspace(agents=body)
         r.ws.agents = body
-        settings.save(r.ws)
         await r.router.configure(body)
         return r.agents()
 
