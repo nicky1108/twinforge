@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 from twinforge.config import DingConfig
-from twinforge.connectors.base import OutboundMessage, fresh, timestamp
+from twinforge.connectors.base import ChoiceOption, OutboundMessage, fresh, timestamp
 from twinforge.connectors.dingtalk import DingTalkConnector
 
 
@@ -33,11 +33,176 @@ def incoming(**fields):
     }
 
 
+def clicked(**body):
+    return {
+        "type": "user_card_action_triggered",
+        "event_id": "click-demo",
+        "timestamp": 1797819630999,
+        "payload": {
+            "event_time": 1797819630666,
+            "body": {
+                "conversationContextDTO": {"cid": "chat"},
+                "operatorDTO": {"uid": 12345},
+                "spaceType": "im_single",
+                "triggerTimestamp": 1797819630123,
+                "actionData": {"context": {"choice_id": "second", "choiceIndex": 2}},
+                "context": {"choiceIndex": 1},
+                **body,
+            },
+        },
+    }
+
+
+def test_flattened_choice(dws):
+    raw = clicked()
+    e = dws.parse_dws(json.dumps(raw))
+    assert e.event_kind == "card_action" and e.event_id == "click-demo"
+    assert e.message_id and e.trace_id == dws.parse(raw).trace_id
+    assert (e.conversation_id, e.conversation_type) == ("chat", "dm")
+    assert e.sender_id == "12345" and not e.sender_open_id_verified
+    assert e.occurred_at_ms == 1797819630123
+    assert e.action_name == "material_choice"
+    assert e.action_context == {"choice_id": "second", "choiceIndex": 2}
+    assert not e.blocks and "second" not in e.model_dump_json()
+    del raw["event_id"]
+    assert dws.parse(raw).message_id == dws.parse(raw).message_id != e.message_id
+
+
+def test_group_card_action_and_legacy_event(dws):
+    action = {"event": {"name": "material_choice", "context": {"choice_id": "first"}}}
+    raw = clicked(
+        spaceType="im_group",
+        operatorDTO={"uid": 12345, "openDingTalkId": "guest"},
+        actionData={"action": action},
+    )
+    raw["eventType"] = raw.pop("type")
+    e = dws.parse(raw)
+    assert e.conversation_type == "group" and e.sender_id == "guest" and e.sender_open_id_verified
+    flat = dws.parse(incoming(type="card_action", action=action))
+    assert e.action_name == flat.action_name == "material_choice"
+    assert e.action_context == flat.action_context == {"choice_id": "first"}
+    assert dws.parse(clicked(actionData={})).action_context == {"choiceIndex": 1}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"conversationContextDTO": {}},
+        {"operatorDTO": {"uid": []}},
+        {"actionData": {"context": {"choice_id": ["first"]}}},
+        {"actionData": {"context": {"questions": [], "answers": {"q": {"selected": []}}}}},
+        {"actionData": [], "context": "{bad"},
+    ],
+)
+def test_ignore_malformed_or_unrelated_card(dws, body):
+    assert dws.parse(clicked(**body)) is None
+
+
+def choice_message(dws, group=False):
+    return OutboundMessage(
+        event=dws.parse(incoming(conversation_type="group" if group else "dm")),
+        text="请回复序号选择：1. 示例方案 2. 示例手册",
+        idempotency_key="key",
+        choices=(
+            ChoiceOption(index=1, id="first", title="示例\n方案", version="v1"),
+            ChoiceOption(index=2, id="second", title="示例手册" * 40),
+        ),
+    )
+
+
+@pytest.mark.parametrize("group", [False, True])
+async def test_send_choice_buttons(dws, group):
+    message = choice_message(dws, group)
+    dws._run = AsyncMock(return_value={"deliveryStatus": "delivered", "openMessageId": "card"})
+    receipt = await dws.send_reply(message)
+    assert receipt.status == "SENT" and receipt.remote_message_id == "card"
+    dws._run.assert_awaited_once()
+    args = dws._run.await_args.args
+    assert args[:3] == ("+messages-send", "--as", "user")
+    assert args[3:5] == (("--chat-id", "chat") if group else ("--open-dingtalk-id", "guest"))
+    assert args[args.index("--idempotency-key") + 1] == "key"
+    assert args[args.index("--card-summary") + 1] == "请选择要发送的材料"
+    assert "--yes" in args and "--content" not in args and "--wait-delivery" not in args
+    [wire] = json.loads(args[args.index("--a2ui-messages") + 1])
+    surface = json.loads(wire)["createSurface"]
+    assert surface["catalogId"] == "https://dingtalk.com/card/a2ui/catalogs/public/catalog.json"
+    components = {c["id"]: c for c in surface["components"]}
+    root = components["root"]
+    prompt, *buttons = root["children"]
+    assert root["component"] == "Column" and "请点击选择" in components[prompt]["text"]
+    assert len(buttons) == len(message.choices)
+    for option, key in zip(message.choices, buttons, strict=True):
+        button = components[key]
+        assert button["component"] == "Button"
+        assert button["action"]["event"] == {
+            "name": "material_choice",
+            "context": {"choiceIndex": option.index, "choice_id": option.id},
+        }
+        label = components[button["child"]]
+        assert label["component"] == "Text" and label["text"].isprintable()
+        assert len(label["text"]) <= 62
+        if option.version:
+            assert label["text"] == "《示例 方案》（v1）"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RuntimeError(),
+        TimeoutError(),
+        {"deliveryStatus": "failed"},
+        {"deliveryStatus": "unknown", "bizId": "card"},
+        {"error": "invalid"},
+        None,
+    ],
+)
+async def test_card_failure_uses_numbered_text_once(dws, failure):
+    message = choice_message(dws)
+    dws._run = AsyncMock(side_effect=[failure, {"deliveryStatus": "sent"}])
+    assert (await dws.send_reply(message)).status == "SENT"
+    card, reply = dws._run.await_args_list
+    assert "--a2ui-messages" in card.args
+    assert reply.args[0] == "+messages-reply" and message.text in reply.args
+
+
+async def test_webhook_choice_is_text_only(dws, monkeypatch):
+    message = choice_message(dws)
+    dws.config.mode = "webhook"
+    dws._run = AsyncMock()
+    monkeypatch.setattr(DingConfig, "get", lambda *_: "demo")
+    client = AsyncMock()
+    client.post.return_value = Mock(is_success=True, json=lambda: {"processQueryKey": "delivery"})
+    monkeypatch.setattr("twinforge.connectors.dingtalk.httpx.AsyncClient", lambda **_: client)
+    client.__aenter__.return_value = client
+    assert not dws.capabilities().supports_interactive_card
+    assert (await dws.send_reply(message)).status == "SENT"
+    dws._run.assert_not_awaited()
+    payload = client.post.await_args.kwargs["json"]
+    assert (
+        payload["msgKey"] == "sampleText" and json.loads(payload["msgParam"])["content"] == message.text
+    )
+
+
 def cli_process(output, code=0):
     proc = Mock(returncode=code, wait=AsyncMock(return_value=code))
     proc.stdout.read = AsyncMock(side_effect=[output, b""])
     proc.stderr.read = AsyncMock(return_value=b"")
     return proc
+
+
+async def test_card_key_rejected_before_delivery(dws, monkeypatch):
+    rejected = cli_process(b"", code=3)
+    error = {
+        "category": "validation",
+        "message": "A2UI requestId 是链路追踪，不支持 --uuid/--idempotency-key",
+    }
+    rejected.stderr.read = AsyncMock(side_effect=[json.dumps({"error": error}).encode(), b""])
+    execute = AsyncMock(side_effect=[rejected, cli_process(b'{"data":{"bizId":"card"}}')])
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", execute)
+    assert (await dws.send_reply(choice_message(dws))).status == "SENT"
+    first, second = execute.await_args_list
+    assert "--idempotency-key" in first.args and "--idempotency-key" not in second.args
+    assert "--a2ui-messages" in second.args and "--request-id" in second.args
 
 
 @pytest.mark.parametrize(
@@ -201,6 +366,19 @@ async def test_webhook_has_no_remote_read_status():
     assert not webhook.capabilities().supports_read_status
     assert not await webhook.check_read_state("chat", {"msg"})
     webhook._run.assert_not_awaited()
+
+
+async def test_click_has_no_unread_im_but_respects_owner_signals(dws, monkeypatch):
+    event = dws.parse(clicked())
+    monkeypatch.setattr("twinforge.connectors.base.now_ms", lambda: event.occurred_at_ms + 3000)
+    dws.fetch_history = AsyncMock(return_value=[])
+    dws._run = AsyncMock(return_value={"conversations": []})
+    assert await dws.takeover([event]) is None
+    dws._run.assert_not_awaited()
+    dws.observe(event.model_copy(update={"event_kind": "read_receipt"}))
+    assert await dws.takeover([event]) == "READ_STATUS_TRUE"
+    dws.observe(event.model_copy(update={"event_kind": "message_received", "is_from_owner": True}))
+    assert await dws.takeover([event], detection_mode="owner_reply") == "OWNER_REPLIED"
 
 
 async def test_recent_message_waits_for_unread_list_to_catch_up(dws, monkeypatch):

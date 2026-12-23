@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 from uuid import uuid4
 
-from twinforge.connectors.base import ChoiceOption
+from twinforge.connectors.base import ChoiceOption, ContentBlock, EventEnvelope
 from twinforge.storage import now_ms
 
 from .retrieval import MaterialCandidate
@@ -36,6 +36,7 @@ class PendingChoices:
     account: str
     message_ids: frozenset[str]
     live_items: tuple
+    request: EventEnvelope | None = None
 
     def resolve(self, event):
         if event.event_kind == "message_received":
@@ -45,7 +46,12 @@ class PendingChoices:
                 and int(index) <= len(self.choices)
                 and all(b.kind in ("text", "quote") for b in event.blocks)
             ):
-                return self.choices[int(index) - 1]
+                choice = self.choices[int(index) - 1]
+                if (
+                    not event.action_context
+                    or event.action_context.get("choice_id") == choice.option.id
+                ):
+                    return choice
             return None
         if event.event_kind != "card_action":
             return None
@@ -101,6 +107,7 @@ class ChoiceSessions:
             ctx.account,
             turn.message_ids,
             tuple(row for row in ctx.live_items if row.get("node_id") in nodes),
+            ctx.event.model_copy(update={"blocks": []}),
         )
 
     def _expire(self):
@@ -118,15 +125,60 @@ class ChoiceSessions:
             for c in session.choices
         }
 
-    def match(self, event):
+    def _resolve(self, event):
         self._expire()
-        session = self.pending.get(_key(event))
-        return session.resolve(event) if session else None
+        key = _key(event)
+        uid_click = (
+            event.event_kind == "card_action"
+            and event.connector_id == "dingtalk"
+            and not event.sender_open_id_verified
+        )
+        # Operator UIDs are not open IDs, even if the same digits occur in both.
+        if uid_click and not (
+            event.action_context.get("choice_id") or event.action_context.get("choiceId")
+        ):
+            return key, None
+        if session := self.pending.get(key):
+            return key, session.resolve(event)
+        if not uid_click:
+            return key, None
+        matches = [
+            (k, choice)
+            for k, pending in self.pending.items()
+            if k[:2] == key[:2] and k[3:] == key[3:] and (choice := pending.resolve(event))
+        ]
+        return matches[0] if len(matches) == 1 else (key, None)
+
+    def match(self, event):
+        return self._resolve(event)[1]
+
+    def inbound(self, event):
+        key, choice = self._resolve(event)
+        if event.event_kind != "card_action" or not choice:
+            return event, choice
+        # Audit retains the operator. Resume the original request for filtering,
+        # fresh recipient verification and delivery, never addressing the UID.
+        request = self.pending[key].request
+        if not request or event.is_from_owner or event.is_bot or event.is_mention_all:
+            return event, None
+        selection = event.model_copy(
+            update={
+                "event_kind": "message_received",
+                "action_context": {"choice_id": choice.option.id},
+                "blocks": [ContentBlock(text=str(choice.option.index))],
+            }
+        )
+        if event.connector_id == "dingtalk":
+            selection.sender_id = request.sender_id
+            selection.sender_open_id_verified = request.sender_open_id_verified
+            selection.is_mention_owner = request.is_mention_owner
+        return selection, choice
 
     def take(self, ctx):
-        if not (choice := self.match(ctx.event)):
+        key, choice = self._resolve(ctx.event)
+        if not choice:
             return None
-        session = self.pending.pop(_key(ctx.event))
+        session = self.pending.pop(key)
         if ctx.account != session.account:
             ctx.grant = None
         # Reuse only the selected source metadata. The new turn supplies its own grant.

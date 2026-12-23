@@ -3,6 +3,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import re
 import subprocess
 from datetime import datetime
@@ -11,9 +12,10 @@ from urllib.parse import unquote
 
 import httpx
 
-from twinforge.config import DING_CLI, DingConfig
+from twinforge.config import DING_CLI, DingConfig, digest
 from twinforge.privacy import redact_credentials
 
+from .a2ui_choice import choice_payload
 from .base import (
     ConnectorCapabilities,
     ContentBlock,
@@ -26,6 +28,7 @@ from .base import (
 )
 from .cli_manager import (
     AUTH_FAILURE,
+    UnsupportedCardKey,
     cli_subprocess_env,
     download_auth_failed,
     real_user_home,
@@ -90,33 +93,47 @@ def content(data):
     return str(v).strip()
 
 
-def _card_action(data):
-    def mapping(value):
-        if isinstance(value, str) and len(value) <= 8192:
-            try:
-                value = json.loads(value)
-            except (ValueError, RecursionError):
-                return {}
-        return value if isinstance(value, dict) else {}
+def _mapping(value):
+    if isinstance(value, str) and len(value) <= 8192:
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            return {}
+    return value if isinstance(value, dict) else {}
 
-    action = mapping(data.get("action") or data.get("cardAction") or data.get("card_action"))
-    event = mapping(action.get("event") or data.get("event"))
+
+def _card_action(data):
+    body = _mapping(data.get("body") or _mapping(data.get("payload")).get("body"))
+    details = _mapping(body.get("actionData"))
+    action = _mapping(
+        details.get("action")
+        or body.get("action")
+        or data.get("action")
+        or data.get("cardAction")
+        or data.get("card_action")
+    )
+    event = _mapping(
+        action.get("event") or details.get("event") or body.get("event") or data.get("event")
+    )
     name = (
         event.get("name")
+        or details.get("name")
+        or details.get("actionName")
         or action.get("name")
         or action.get("actionName")
         or action.get("action_name")
+        or body.get("actionName")
         or data.get("action_name")
         or data.get("actionName")
         or data.get("eventName")
     )
-    context = mapping(
-        event.get("context")
-        or action.get("context")
-        or action.get("value")
-        or data.get("action_context")
-        or data.get("actionContext")
-        or data.get("context")
+    context = (
+        _mapping(details.get("context"))
+        or _mapping(event.get("context"))
+        or _mapping(action.get("context") or action.get("value"))
+        or _mapping(body.get("context"))
+        or _mapping(data.get("action_context") or data.get("actionContext") or data.get("context"))
+        or details
     )
     fields = (
         "choice_id",
@@ -131,7 +148,72 @@ def _card_action(data):
     values = {key: context[key] for key in fields if key in context}
     if any(type(v) not in (int, str) or len(str(v)) > 256 for v in values.values()):
         return "", {}
-    return (name[:64] if isinstance(name, str) else ""), values
+    if name and not isinstance(name, str):
+        return "", {}
+    if not name and values.keys() & {"choice_id", "choiceId", "choice_index", "choiceIndex"}:
+        name = "material_choice"
+    return (name or "")[:64], values
+
+
+def _card_data(data):
+    """Flatten only the event envelope. Action context never supplies addressing fields."""
+    body = _mapping(data.get("body"))
+    operator = _mapping(body.get("operatorDTO"))
+    conversation = _mapping(body.get("conversationContextDTO"))
+    space = str(body.get("spaceType") or conversation.get("spaceType") or "").lower()
+    open_id = (
+        operator.get("openDingTalkId")
+        or operator.get("openDingtalkId")
+        or operator.get("open_dingtalk_id")
+        or body.get("operatorOpenDingTalkId")
+        or body.get("senderOpenDingTalkId")
+        or body.get("sender_open_dingtalk_id")
+        or data.get("operator_open_dingtalk_id")
+        or data.get("sender_open_dingtalk_id")
+        or data.get("senderOpenDingTalkId")
+        or data.get("senderOpenDingtalkId")
+    )
+    cid = (
+        conversation.get("cid")
+        or body.get("conversationId")
+        or body.get("conversation_id")
+        or body.get("openConversationId")
+        or data.get("conversation_id")
+        or data.get("conversationId")
+        or data.get("openConversationId")
+    )
+    if open_id and not isinstance(open_id, str):
+        return None
+    sender = open_id or operator.get("uid") or data.get("sender_id") or data.get("senderId")
+    if (
+        not isinstance(cid, str)
+        or not cid.strip()
+        or type(sender) not in (str, int)
+        or not str(sender).strip()
+    ):
+        return None
+    if not open_id and not str(sender).isdecimal():
+        return None
+    kind = body.get("conversationType") or data.get("conversation_type") or data.get("conversationType")
+    if space:
+        kind = "dm" if space == "im_single" else "group"
+    elif body and not kind:
+        kind = "group"
+    return {
+        **data,
+        "conversation_id": cid,
+        "conversationType": kind,
+        "sender_open_dingtalk_id": open_id,
+        "sender_id": str(sender),
+        "event_time": body.get("triggerTimestamp")
+        or data.get("triggerTimestamp")
+        or data.get("event_time"),
+        "is_from_owner": body.get("isSelf") or operator.get("isSelf") or data.get("is_from_owner"),
+        "message_id": body.get("messageId")
+        or body.get("message_id")
+        or body.get("openMessageId")
+        or data.get("message_id"),
+    }
 
 
 def _conversation_read(result, conv_id):
@@ -198,6 +280,7 @@ class DingTalkConnector(IMConnector):
             supports_doc_link=personal,
             supports_forward_message=personal,
             supports_emotion=personal,
+            supports_interactive_card=personal,
             bot_identity=not personal,
             supports_read_status=personal,
             read_detection_support="polling_heuristic" if personal else "unsupported",
@@ -219,16 +302,32 @@ class DingTalkConnector(IMConnector):
         return hmac.compare_digest(base64.b64encode(mac.digest()), unquote(sign).encode())
 
     def parse_dws(self, line):
-        data = json.loads(line) if isinstance(line, (str, bytes)) else line
-        return self.parse(data)
+        try:
+            data = json.loads(line) if isinstance(line, (str, bytes)) else line
+            return self.parse(data)
+        except (ValueError, TypeError, RecursionError):
+            return None
 
     def parse(self, raw):
+        if not isinstance(raw, dict):
+            return None
         data = raw.get("data", raw.get("payload", raw))
         if isinstance(data, str):
-            data = json.loads(data)
+            try:
+                data = json.loads(data)
+            except (ValueError, RecursionError):
+                return None
+        if not isinstance(data, dict):
+            return None
         sources = (raw,) if data is raw else (raw, data)
         data = {**raw, **data}
         kind = str(data.get("type") or data.get("eventType") or data.get("event_kind", ""))
+        if "card_action" in kind or data.get("eventType") == "user_card_action_triggered":
+            kind = "card_action"
+            if not (data := _card_data(data)):
+                return None
+            body = _mapping(data.get("body"))
+            sources = (*sources, body, _mapping(body.get("operatorDTO")))
         owner = self.config.get("owner_id")
         group = (
             str(data.get("conversationType") or data.get("conversation_type") or "").lower()
@@ -266,6 +365,7 @@ class DingTalkConnector(IMConnector):
             action = "read_receipt"
         elif "card_action" in kind:
             action = "card_action"
+            sender = data["sender_id"]
         mid = str(
             data.get("message_id")
             or data.get("msgId")
@@ -273,11 +373,7 @@ class DingTalkConnector(IMConnector):
             or data.get("openMessageId")
             or ""
         )
-        event_id = str(
-            data.get("event_id")
-            or data.get("eventId")
-            or (mid if action == "message_received" else f"{action}:{mid}")
-        )
+        event_id = str(data.get("event_id") or data.get("eventId") or "")
         conversation_id = str(
             data.get("conversation_id")
             or data.get("conversationId")
@@ -288,9 +384,19 @@ class DingTalkConnector(IMConnector):
         raw_type = data.get("msgtype") or data.get("msgType") or data.get("message_type")
         action_name, action_context = "", {}
         if action == "card_action":
-            if not mid or not conversation_id:
-                return None
             action_name, action_context = _card_action(data)
+            if not action_context:
+                return None
+            if not mid:
+                event_id = event_id or digest(
+                    "card_action",
+                    conversation_id,
+                    sender,
+                    action_name,
+                    json.dumps(action_context, sort_keys=True),
+                    str(data.get("event_time") or data.get("timestamp") or ""),
+                )
+                mid = "card-" + digest(event_id)[:32]
             blocks = []
         elif self.config.location_calendar_lookup and str(raw_type).strip().lower() == "location":
             # A map card's media reference is not an image to download.
@@ -333,7 +439,7 @@ class DingTalkConnector(IMConnector):
             workspace_id=self.workspace_id,
             conversation_id=conversation_id,
             conversation_type="group" if group else "dm",
-            event_id=event_id,
+            event_id=event_id or (mid if action == "message_received" else f"{action}:{mid}"),
             message_id=mid,
             event_kind=action,
             action_name=action_name,
@@ -749,16 +855,63 @@ class DingTalkConnector(IMConnector):
             remote_message_id=str(remote) if remote else None,
         )
 
+    async def _send_choices(self, message, target):
+        args = (
+            "+messages-send",
+            "--as",
+            "user",
+            *target,
+            "--a2ui-messages",
+            choice_payload(message.choices),
+            "--card-summary",
+            "请选择要发送的材料",
+            "--yes",
+        )
+        try:
+            result = await self._run(*args, "--idempotency-key", message.idempotency_key)
+        except UnsupportedCardKey:
+            # Some builds reject this flag locally. request-id only correlates the call.
+            result = await self._run(*args, "--request-id", message.idempotency_key)
+        if (
+            not isinstance(result, dict)
+            or result.get("error")
+            or result.get("success", True) is not True
+            or result.get("ok", True) is not True
+            or result.get("outcome", "success") != "success"
+        ):
+            return None
+        status = str(result.get("deliveryStatus", "")).strip().lower()
+        # The A2UI shortcut can return only a created card instance, without --wait-delivery.
+        if status in ("delivered", "sent", "success") or (
+            "deliveryStatus" not in result and result.get("bizId")
+        ):
+            remote = result.get("openMessageId") or result.get("messageId")
+            return DeliveryReceipt(status="SENT", remote_message_id=str(remote) if remote else None)
+        return None
+
     async def send_reply(self, message):
         e = message.event
         if self.config.mode == "dws":
+            target = (
+                ("--chat-id", e.conversation_id)
+                if e.conversation_type == "group"
+                else ("--open-dingtalk-id", e.sender_id)
+            )
+            if message.choices:
+                try:
+                    if receipt := await self._send_choices(message, target):
+                        logging.getLogger(__name__).info("DingTalk A2UI choice card sent")
+                        return receipt
+                except Exception:  # noqa: BLE001 - never log the provider response or card contents
+                    logging.getLogger(__name__).warning("DingTalk A2UI send failed, using text")
+            # A click's synthetic message ID is for deduplication only.
+            args = (
+                ("+messages-send", "--as", "user", *target, "--text")
+                if e.action_context
+                else ("+messages-reply", "--as", "user", "--message-id", e.message_id, "--content")
+            )
             result = await self._run(
-                "+messages-reply",
-                "--as",
-                "user",
-                "--message-id",
-                e.message_id,
-                "--content",
+                *args,
                 message.text,
                 "--idempotency-key",
                 message.idempotency_key,

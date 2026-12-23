@@ -494,6 +494,7 @@ async def test_event_route_shutdown_and_restart(runtime, tmp_path, platform, bin
             "user_im_message_receive_o2o_all",
             "user_im_message_receive_at",
             "user_im_message_receive_group_all",
+            "user_card_action_triggered",
             "--flatten",
             "-f",
             "ndjson",

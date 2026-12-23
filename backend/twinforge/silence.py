@@ -12,7 +12,6 @@ from twinforge.agents import AgentRequest, AgentResponse
 from twinforge.agents.base import IMAGE_PARTIAL, IMAGE_UNAVAILABLE
 from twinforge.config import digest
 from twinforge.connectors.base import (
-    ContentBlock,
     IMConnector,
     OutboundMessage,
     TrustZone,
@@ -360,20 +359,17 @@ class SilenceScheduler:
         if not self.audit.inbound(e, meta=meta):
             return {"status": "duplicate", "trace_id": e.trace_id}
 
-        choice = self.plugins and self.plugins.choices.match(e)
-        if choice and e.event_kind == "card_action":
-            # Only a bound choice can enter the ordinary inbound filters as a number.
-            e = e.model_copy(
-                update={
-                    "event_kind": "message_received",
-                    "blocks": [ContentBlock(text=str(choice.option.index))],
-                }
-            )
+        e, choice = self.plugins.choices.inbound(e) if self.plugins else (e, None)
         policy = self.connector_policy(e.connector_id)
         if e.trust_zone == TrustZone.OWNER_SELF and e.event_kind == "message_received":
             e.is_from_owner = True
         decision = filter_decision(
-            e, self.policy, self.audit.hash, connector_policy=policy, is_self_reply=self.is_self_reply
+            e,
+            self.policy,
+            self.audit.hash,
+            connector_policy=policy,
+            # A bound click can carry the message ID of our own card.
+            is_self_reply=None if e.action_context else self.is_self_reply,
         )
         if decision.excludes_context:
             self._exclude_from_history(e)
@@ -942,6 +938,10 @@ class SilenceScheduler:
                         conn.release_media(events)
                         await self._deliver_plugin(engine, turn, b, AgentResponse(backend=b.agent_id))
                         return
+                if event.action_context:
+                    # The list expired or was cancelled while the click was queued.
+                    self._decision(b, "SKIPPED", "CHOICE_EXPIRED")
+                    return
                 request = AgentRequest(
                     trace_id=event.trace_id,
                     model_role="reply",

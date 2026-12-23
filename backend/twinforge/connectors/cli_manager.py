@@ -197,12 +197,27 @@ def _cli_filters(env):
     return filters
 
 
+class UnsupportedCardKey(RuntimeError):
+    """The CLI rejected the A2UI key locally before starting delivery."""
+
+
 async def run_cli_json(argv, env, *, timeout, cwd=None):
     code, out, err = await _run(argv, env, timeout=timeout, cwd=cwd, limit=2**22, error_limit=4096)
     if cwd is not None and (AUTH_FAILURE.search(err) or (code and AUTH_FAILURE.search(out))):
         # Map structured CLI failures before redaction drops the JSON and nested status.
         raise RuntimeError("未登录")
     if code:
+        if code == 3 and "--a2ui-messages" in argv and "--idempotency-key" in argv:
+            with suppress(ValueError, RecursionError):
+                details = json.loads(err)
+                error = details.get("error") if isinstance(details, dict) else None
+                if (
+                    isinstance(error, dict)
+                    and error.get("category") == "validation"
+                    and error.get("message")
+                    == "A2UI requestId 是链路追踪，不支持 --uuid/--idempotency-key"
+                ):
+                    raise UnsupportedCardKey
         raise RuntimeError(diagnostic_message(err, _cli_filters(env)) or "CLI 请求失败")
     return json.loads(out)
 
@@ -639,6 +654,7 @@ class CLIConnectorManager:
                     "user_im_message_receive_o2o_all",
                     "user_im_message_receive_at",
                     "user_im_message_receive_group_all",
+                    "user_card_action_triggered",
                     "--flatten",
                     "-f",
                     "ndjson",

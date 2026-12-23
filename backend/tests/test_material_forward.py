@@ -1,4 +1,5 @@
 import asyncio
+import json
 from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
 
@@ -336,8 +337,10 @@ def test_simulator_click_api_and_old_buttons(client):
     assert r.audit.counts()["outbound"] == 2
 
 
-@pytest.mark.parametrize("mode", ["number", "card_index", "card_target", "revoke", "remove_node"])
-async def test_dingtalk_text_offer_and_reauthorization(material, monkeypatch, mode):
+@pytest.mark.parametrize(
+    "mode", ["number", "card_index", "card_target", "uid", "group", "revoke", "remove_node"]
+)
+async def test_dingtalk_choice_offer_and_reauthorization(material, monkeypatch, mode):
     r = material
     monkeypatch.setenv("DING_OWNER_ID", "demo-owner")
     config = r.ws.dingtalk
@@ -346,7 +349,11 @@ async def test_dingtalk_text_offer_and_reauthorization(material, monkeypatch, mo
     conn = r.connectors.get("dingtalk")
     conn.connected = True
     conn.inspect_takeover = AsyncMock(return_value=(None, []))
-    conn.send_reply = AsyncMock(return_value=DeliveryReceipt(status="SENT"))
+    sent = {"deliveryStatus": "delivered", "openMessageId": "card"}
+    conn._run = AsyncMock(return_value=sent)
+    if mode == "number":
+        conn._run.side_effect = [RuntimeError(), sent, sent]
+    conn.send_reply = AsyncMock(wraps=conn.send_reply)
     conn.send_action = AsyncMock(side_effect=AssertionError)
     docs = [
         {"source": "dws_doc", "node_id": "guide", "title": "星河云仓科技方案"},
@@ -361,6 +368,8 @@ async def test_dingtalk_text_offer_and_reauthorization(material, monkeypatch, mo
             {
                 "sender_open_dingtalk_id": "demo-guest",
                 "conversationId": "demo",
+                "conversationType": "group" if mode == "group" else "dm",
+                "is_mention_owner": mode == "group",
                 "messageId": mid,
                 **fields,
             }
@@ -378,7 +387,8 @@ async def test_dingtalk_text_offer_and_reauthorization(material, monkeypatch, mo
             account_scope=account_scope(r.ws, r.audit),
             conversation_hash=r.audit.hash("demo"),
             sender_hash=r.audit.hash("demo-guest"),
-            zone="internal_dm",
+            zone="internal_group" if mode == "group" else "internal_dm",
+            members_verified=mode == "group",
             expires_at_ms=now_ms() + 60_000,
             materials=[
                 MaterialGrant(
@@ -395,7 +405,12 @@ async def test_dingtalk_text_offer_and_reauthorization(material, monkeypatch, mo
     await inbound("request", text=request)
     conn.send_reply.assert_awaited_once()
     offer = conn.send_reply.await_args.args[0]
-    assert not offer.choices and not conn.capabilities().supports_interactive_card
+    assert len(offer.choices) == 2 and conn.capabilities().supports_interactive_card
+    args = conn._run.await_args_list[0].args
+    [wire] = json.loads(args[args.index("--a2ui-messages") + 1])
+    buttons = [c for c in json.loads(wire)["createSurface"]["components"] if c["component"] == "Button"]
+    action = buttons[1]["action"]["event"]
+    assert action["context"]["choice_id"] == offer.choices[1].id
     assert "1. 《星河云仓科技方案》\n2. 《星河云仓科技实训营分享》" in offer.text
     assert "https" not in offer.text and not r.scheduler.plugins.list_reviews()
     assert (await inbound("other", text="普通消息"))["reason"] == "COOLDOWN"
@@ -406,6 +421,7 @@ async def test_dingtalk_text_offer_and_reauthorization(material, monkeypatch, mo
         grants.clear()
     elif mode == "remove_node":
         grants[0].materials.pop()
+    selection = None
     if mode == "card_target":
         selection = {
             "type": "card_action",
@@ -417,9 +433,49 @@ async def test_dingtalk_text_offer_and_reauthorization(material, monkeypatch, mo
             "type": "card_action",
             "action": {"event": {"name": "material_choice", "context": {"choiceIndex": 2}}},
         }
-    else:
+    elif mode == "number":
+        assert conn._run.await_args.args[0] == "+messages-reply"
         selection = {"text": "2"}
-    assert (await inbound("choice", **selection))["status"] == "pending"
+    else:
+        event = conn.parse_dws(
+            {
+                "type": "user_card_action_triggered",
+                "event_id": "demo-click",
+                "timestamp": now_ms(),
+                "payload": {
+                    "body": {
+                        "actionData": action,
+                        "messageId": "card" if mode == "group" else "",
+                        "conversationContextDTO": {"cid": "demo"},
+                        "operatorDTO": {"uid": 10002},
+                        "spaceType": "im_group" if mode == "group" else "im_single",
+                    }
+                },
+            }
+        )
+        assert event.sender_id == "10002" and not event.sender_open_id_verified
+        sessions = r.scheduler.plugins.choices
+        assert sessions.match(event).option == offer.choices[1]
+        if mode == "uid":
+            key, pending = next(iter(sessions.pending.items()))
+            duplicate = (*key[:2], "another-guest", *key[3:])
+            sessions.pending[duplicate] = pending
+            assert sessions.match(event) is None
+            sessions.pending.pop(duplicate)
+        for changes in (
+            {"conversation_id": "another"},
+            {"action_context": {"choiceIndex": 2}},
+            {"action_context": {"choice_id": "stale", "choiceIndex": 2}},
+            {"sender_open_id_verified": True, "sender_id": "other-guest"},
+        ):
+            assert sessions.match(event.model_copy(update=changes)) is None
+        assert (await r.scheduler.inbound(event, window=0.001))["status"] == "pending"
+        await asyncio.gather(*r.scheduler.tasks)
+        assert not sessions.match(event)
+        assert (await r.scheduler.inbound(event))["status"] == "duplicate"
+        assert event.sender_id == "10002" and not event.sender_open_id_verified
+    if selection:
+        assert (await inbound("choice", **selection))["status"] == "pending"
     if mode in ("revoke", "remove_node"):
         conn.send_reply.assert_awaited_once()
         assert r.audit.actions.recent()[1]["decision"] == "deny"
@@ -427,6 +483,12 @@ async def test_dingtalk_text_offer_and_reauthorization(material, monkeypatch, mo
         assert conn.send_reply.await_count == 2
         assert conn.send_reply.await_args.args[0].text.endswith("/i/nodes/training")
         assert r.audit.actions.recent()[1]["reason"] == "CHOICE_SELECTED"
+        if mode in ("uid", "group"):
+            assert conn._run.await_count == 2
+            target = ("--chat-id", "demo") if mode == "group" else ("--open-dingtalk-id", "demo-guest")
+            assert conn._run.await_args.args[3:5] == target
+            assert "--message-id" not in conn._run.await_args.args
+    assert not r.scheduler.plugins.list_reviews()
     conn.search_material_metadata.assert_called_once()
     conn.send_action.assert_not_awaited()
 

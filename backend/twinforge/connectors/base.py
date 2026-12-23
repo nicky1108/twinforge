@@ -670,7 +670,12 @@ class IMConnector(ABC):
                     return "RECALLED"
                 if detect_read and (item.is_read or item.event_kind == "read_receipt"):
                     return "READ_STATUS_TRUE"
-        if detect_read and self.capabilities().supports_read_status:
+        # A button click does not create an unread IM. Explicit read and owner signals still apply.
+        if (
+            detect_read
+            and self.capabilities().supports_read_status
+            and not all(e.action_context for e in events)
+        ):
             latest = max(e.occurred_at_ms for e in events)
             ready = not self.read_status_delay_ms or now_ms() - latest >= self.read_status_delay_ms
             if ready and await self.check_read_state(conv, ids):
