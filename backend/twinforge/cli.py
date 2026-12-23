@@ -9,6 +9,7 @@ import httpx
 import uvicorn
 
 from .agents import CapabilityProbe
+from .agents.ma_tokens import MATokenStore
 from .api import create_app
 from .config import Settings, atomic_write
 from .runtime import Runtime
@@ -72,7 +73,11 @@ def main():
     if args.command == "probe":
         folder = settings.directory(ws.workspace_id)
         results = asyncio.run(
-            CapabilityProbe(folder / "runtime", HostingStore(folder, ws.workspace_id)).run()
+            CapabilityProbe(
+                folder / "runtime",
+                HostingStore(folder, ws.workspace_id),
+                ma_tokens=MATokenStore(settings.home, folder),
+            ).run()
         )
         result = [r.model_dump() for r in results.values()]
     elif args.command == "status" and (live := live_status(settings, ws.workspace_id)):

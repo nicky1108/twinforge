@@ -391,6 +391,10 @@ def create_app(home: Path | None = None):
 
     @app.exception_handler(ValueError)
     async def invalid(request, exc):
+        if request.url.path.startswith("/api/agents/") and request.url.path.endswith(
+            ("/link", "/verify", "/token")
+        ):
+            return JSONResponse({"detail": "请检查链接参数和凭据", "code": "INVALID_AGENT_CONFIG"}, 422)
         if request.url.path.startswith("/api/registry/mcp"):
             return JSONResponse(
                 {"detail": "请检查服务地址和输入参数", "code": "INVALID_MCP_CONFIG"}, 422
@@ -729,6 +733,10 @@ def create_app(home: Path | None = None):
     @app.delete("/api/agents/{agent_id}/link")
     async def unlink(agent_id: str, r: Local, force: bool = False):
         return await r.hosting.unlink(agent_id, force)
+
+    @app.delete("/api/agents/{agent_id}/token")
+    async def clear_token(agent_id: str, r: Local):
+        return await r.hosting.clear_ma_token(agent_id)
 
     @app.post("/api/agents/{agent_id}/start")
     async def start(agent_id: str, r: Local, body: StartRequest | None = None):

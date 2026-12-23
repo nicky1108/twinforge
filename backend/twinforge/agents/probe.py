@@ -12,17 +12,18 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, Field
 
-from twinforge.config import MA_TOKEN_ENV, AgentLifecycleStatus, CLIMode, ProtocolType
+from twinforge.config import AgentLifecycleStatus, CLIMode, ProtocolType
 from twinforge.privacy import redact
 from twinforge.storage import now_ms
 
 from .acp import drain, probe_acp_initialize, sanitize, spawn, stop_process
+from .ma_openapi import MA_ID, TokenSource, ma_token_status
 
 TEMPLATES = yaml.safe_load(Path(__file__).with_name("templates.yaml").read_text())
 BINARIES = {key: value["binary"] for key, value in TEMPLATES.items()}
 NAMES = {key: value["display_name"] for key, value in TEMPLATES.items()} | {
     "mock": "Mock",
-    "qwenwork-ma": "千问办公 MA",
+    MA_ID: "千问办公 MA",
 }
 
 
@@ -234,7 +235,8 @@ class Capability(BaseModel):
     installed: bool = False
     available: bool = False
     linked: bool = False
-    token_configured: bool | None = None
+    token_configured: bool = False
+    token_source: TokenSource = "none"
     status: AgentLifecycleStatus = "uninstalled"
     version: str = ""
     protocol: str = "oneshot_exec"
@@ -266,9 +268,10 @@ class Capability(BaseModel):
 
 
 class CapabilityProbe:
-    def __init__(self, folder, store=None, process_factory=None):
+    def __init__(self, folder, store=None, process_factory=None, *, ma_tokens=None):
         self.folder = folder
         self.store = store
+        self.ma_tokens = ma_tokens
         self.factory = process_factory
         self.results = {}
         if store:
@@ -280,7 +283,7 @@ class CapabilityProbe:
 
     def item(self, name, path=None):
         template = TEMPLATES.get(name, {})
-        if name == "qwenwork-ma":
+        if name == MA_ID:
             return Capability(
                 id=name,
                 binary="云端 OpenAPI",
@@ -430,10 +433,8 @@ class CapabilityProbe:
         mock.version = "1.0"
         mock.supported_protocols = ["mock"]
         items.append(mock.recommend())
-        ma = self.item("qwenwork-ma")
-        name = configs.get(ma.id, {}).get("ma_token_env_var") or MA_TOKEN_ENV
-        ma.token_configured = bool(os.environ.get(name, "").strip())
-        items.append(ma)
+        status = ma_token_status(configs.get(MA_ID, {}), self.ma_tokens)
+        items.append(self.item(MA_ID).model_copy(update=status))
         if self.store:
             self.store.save_snapshots(items)
         self.results = {item.id: item for item in items}

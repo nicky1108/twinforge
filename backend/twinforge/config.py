@@ -20,6 +20,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SecretStr,
     TypeAdapter,
     ValidationInfo,
     field_validator,
@@ -180,6 +181,38 @@ class AgentLinkInput(Config):
     workspace_id: UUIDStr | None = None
     remote_agent_id: UUIDStr | None = None
     token_env_var: EnvVarName = MA_TOKEN_ENV
+    ma_token: SecretStr | None = Field(None, max_length=4096, repr=False, exclude=True)
+
+    @field_validator("ma_token")
+    @classmethod
+    def valid_ma_token(cls, value):
+        if value is None:
+            return None
+        raw = value.get_secret_value().strip()
+        if not raw:
+            return None
+        if not raw.isascii() or not raw.isprintable():
+            raise ValueError("MA Token 格式无效")
+        return SecretStr(raw)
+
+    def reject_literal_credentials(self, *values: str):
+        fields = (
+            self.base_url,
+            unquote(self.base_url),
+            self.model,
+            self.reply_model,
+            self.graph_model,
+            self.reasoning_effort,
+            self.token_env_var,
+            self.workspace_id or "",
+            self.remote_agent_id or "",
+            self.binary_path,
+            self.workdir,
+            *self.command_args,
+            *self.env_passthrough,
+        )
+        if any(secret and secret in field for secret in values for field in fields):
+            raise ValueError("请勿在公开配置中填写凭据")
 
     @field_validator("remote_agent_id", mode="before")
     @classmethod
@@ -264,22 +297,13 @@ class AgentLinkInput(Config):
                 or self.workdir
             ):
                 raise ValueError("MA 需要工作空间 ID 且不接受本地运行参数")
-            # Reject accidentally pasted literal credentials, including upstream echoes.
-            for name in {MA_TOKEN_ENV, self.token_env_var}:
-                token = os.environ.get(name, "").strip()
-                if token and any(
-                    token in v
-                    for v in (
-                        self.base_url,
-                        self.model,
-                        self.graph_model,
-                        self.reasoning_effort,
-                        self.token_env_var,
-                        self.workspace_id,
-                        self.remote_agent_id or "",
-                    )
-                ):
-                    raise ValueError("请仅填写凭据变量名")
+            self.reject_literal_credentials(
+                os.environ.get(MA_TOKEN_ENV, "").strip(),
+                os.environ.get(self.token_env_var, "").strip(),
+                self.ma_token.get_secret_value() if self.ma_token else "",
+            )
+        elif self.ma_token is not None:
+            raise ValueError("仅 MA 支持本机 Token")
         return self
 
 

@@ -4,7 +4,7 @@ import asyncio
 import os
 import time
 from collections.abc import Callable
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
@@ -23,7 +23,15 @@ from twinforge.storage import HostingError, now_ms
 from .acp import ACPClient, diagnostic_message, finish, probe_acp_initialize
 from .base import AgentBackend, AgentRequest, MockBackend, WorkerClosedError, model_slot
 from .codex_app_server import CodexAppServerBackend, probe_codex_app_server
-from .ma_openapi import MA_ID, MAOpenAPIClient, MAOpenAPIError, resolve_ma_token, verify_ma_connection
+from .ma_openapi import (
+    MA_ID,
+    MAOpenAPIClient,
+    MAOpenAPIError,
+    ma_token_status,
+    resolve_ma_credentials,
+    verify_ma_connection,
+)
+from .ma_tokens import MATokenStore
 from .models import ModelCatalogResult, discover_models, unavailable
 from .probe import (
     BINARIES,
@@ -121,6 +129,7 @@ class AgentHostManager:
         *,
         process_factory=None,
         on_agent_started: Callable[[str], None] | None = None,
+        ma_tokens: MATokenStore | None = None,
     ):
         self.on_agent_started = on_agent_started
         self.store = store
@@ -137,7 +146,11 @@ class AgentHostManager:
         self._catalog_locks = {aid: asyncio.Lock() for aid in NAMES}
         self._process_factory = process_factory
         self.enterprise_context = EnterpriseContextConfig()
-        self.probe = CapabilityProbe(store.path.parent / "runtime", store, process_factory)
+        folder = store.path.parent
+        self.ma_tokens = ma_tokens or MATokenStore(folder, folder)
+        self.probe = CapabilityProbe(
+            folder / "runtime", store, process_factory, ma_tokens=self.ma_tokens
+        )
 
     def _agent_lock(self, aid):
         self._agent(aid)
@@ -264,9 +277,11 @@ class AgentHostManager:
             **_slots(row),
             "last_models_used": self._last_invocations.get(aid, {}).copy(),
             "last_error": row["last_error"],
-            "token_configured": bool(resolve_ma_token(row["ma_token_env_var"]))
-            if aid == MA_ID
-            else None,
+            **(
+                ma_token_status(row, self.ma_tokens)
+                if aid == MA_ID
+                else {"token_configured": False, "token_source": "none"}
+            ),
             "bound_connectors": self._bound(aid, bindings),
         }
 
@@ -287,7 +302,7 @@ class AgentHostManager:
         linked = row["linked_at"] is not None
         ma_info = {}
         if aid == MA_ID:
-            item["token_configured"] = bool(resolve_ma_token(row["ma_token_env_var"] or MA_TOKEN_ENV))
+            item.update({"reason": "", **ma_token_status(row, self.ma_tokens)})
             ma_info = (
                 row["ma_meta"]
                 if linked
@@ -315,7 +330,11 @@ class AgentHostManager:
                     "last_error",
                 )
             }
-            config.update(**_ma_config(row), token_configured=item["token_configured"])
+            config.update(
+                **_ma_config(row),
+                token_configured=item["token_configured"],
+                token_source=item["token_source"],
+            )
         return {
             **item,
             "status": row["status"],
@@ -351,20 +370,37 @@ class AgentHostManager:
             await self.probe.run()
             self._model_catalog_cache.clear()
 
+    def _ma_credentials(self, config, override=None):
+        return resolve_ma_credentials(
+            config.get("token_env_var") or MA_TOKEN_ENV,
+            base_url=config.get("base_url") or MA_BASE_URL,
+            store=self.ma_tokens,
+            override=override,
+        )
+
+    def _protected_ma_values(self):
+        """Guard other Agents' public fields without requiring a working MA vault."""
+        try:
+            saved = self.ma_tokens.read()
+        except HostingError:
+            return ()
+        return (saved.token.get_secret_value(),) if saved else ()
+
     def _fingerprint(self, aid, row):
         cap = self.probe.results[aid]
+        config = _ma_config(row)
+        credentials = self._ma_credentials(config) if aid == MA_ID else None
         return digest(
             row["protocol"] or cap.recommended_protocol or "cli",
             row["binary_path"] or cap.path or "",
-            *_ma_config(row).values(),
+            *config.values(),
             str(row["linked_at"]),
             str(row["last_probe_at"]),
-            str(bool(resolve_ma_token(row["ma_token_env_var"] or MA_TOKEN_ENV)))
-            if aid == MA_ID
-            else "",
+            credentials.source if credentials else "",
+            credentials.token if credentials else "",
         )
 
-    async def _discover(self, aid, config, acp_command, verified=None):
+    async def _discover(self, aid, config, acp_command, verified=None, credentials=None):
         protocol = config["protocol"]
         if verified and "model_catalog" in verified:
             return verified["model_catalog"]
@@ -375,7 +411,10 @@ class AgentHostManager:
             return await discover_models(
                 aid,
                 protocol,
-                ma_config={k: config[k] for k in keys if config.get(k)},
+                ma_config={
+                    **{k: config[k] for k in keys if config.get(k)},
+                    "credentials": credentials or self._ma_credentials(config),
+                },
                 verified_mode=verified["handshake"].get("remote_agent", {}).get("model_mode")
                 if verified
                 else None,
@@ -396,7 +435,7 @@ class AgentHostManager:
             process_factory=self._process_factory,
         )
 
-    async def get_models(self, aid, refresh=False, *, verified=None):
+    async def get_models(self, aid, refresh=False, *, verified=None, credentials=None):
         self._agent(aid)
         # Slow filesystem / network probes must not block stop or model changes.
         async with self._catalog_locks[aid]:
@@ -418,7 +457,7 @@ class AgentHostManager:
                         env_passthrough=cap.env_passthrough_defaults,
                     )
                 command = row["acp_meta"].get("command") or cap.acp_command
-                result = await self._discover(aid, config, command, verified)
+                result = await self._discover(aid, config, command, verified, credentials)
                 row = self._row(aid)
                 if self._fingerprint(aid, row) != fingerprint:
                     result = unavailable("连接配置已变化，请重新获取")
@@ -435,12 +474,13 @@ class AgentHostManager:
             }
 
     async def verify(self, aid, link):
-        response, _ = await self._verify(aid, link)
+        response, _, credentials = await self._verify(aid, link)
         catalog = await self._discover(
             aid,
             {**link.model_dump(), "binary_path": response["binary_path"]},
             response.get("acp_command", []),
             response,
+            credentials,
         )
         response["model_catalog"] = catalog.model_dump()
         return response
@@ -492,8 +532,16 @@ class AgentHostManager:
 
         if protocol not in allowed:
             raise unsupported()
+        credentials = (
+            self._ma_credentials(link.model_dump(), link.ma_token) if protocol == "ma_openapi" else None
+        )
+        protected = credentials.private_values if credentials else self._protected_ma_values()
+        try:
+            link.reject_literal_credentials(*protected)
+        except ValueError:
+            raise HostingError(422, "INVALID_AGENT_CONFIG", "公开配置不能包含凭据") from None
         if protocol == "mock":
-            return response, None
+            return response, None, None
         if protocol == "ma_openapi":
             result = await verify_ma_connection(
                 link.base_url,
@@ -501,22 +549,28 @@ class AgentHostManager:
                 link.remote_agent_id,
                 link.token_env_var,
                 link.timeout_sec,
+                credentials=credentials,
             )
             if not result.ok:
                 raise failed(
                     result.reason,
                     token_configured=result.token_configured,
+                    token_source=result.token_source,
                     upstream_code=result.upstream_code,
                     upstream_trace_id=result.upstream_trace_id,
                 )
             version = result.handshake.get("remote_agent", {}).get("version")
-            return {
-                **response,
-                "token_configured": True,
-                "handshake": result.handshake,
-                "version": str(version or ""),
-                "latency_ms": result.latency_ms,
-            }, None
+            return (
+                {
+                    **response,
+                    **credentials.status(),
+                    "handshake": result.handshake,
+                    "version": str(version or ""),
+                    "latency_ms": result.latency_ms,
+                },
+                None,
+                credentials,
+            )
 
         started = time.monotonic()
         try:
@@ -600,14 +654,14 @@ class AgentHostManager:
             )
         except (OSError, RuntimeError):
             raise failed("无法访问可执行文件或工作目录", stderr_tail="") from None
-        return response, item.recommend()
+        return response, item.recommend(), None
 
     async def link(self, aid, link: AgentLinkInput):
         async with self._agent_lock(aid):
             self._row(aid, stopped=True)
             if aid == MA_ID and link.protocol == "ma_openapi" and not link.remote_agent_id:
                 raise HostingError(422, "INVALID_AGENT_CONFIG", "链接时必须指定远端 Agent ID")
-            verified, inspected = await self._verify(aid, link)
+            verified, inspected, credentials = await self._verify(aid, link)
             acp_meta = {}
             ma_meta = {}
             if link.protocol in ("acp", "cli", "app_server"):
@@ -627,8 +681,16 @@ class AgentHostManager:
                     self.store.save_snapshots([inspected])
             elif link.protocol == "ma_openapi":
                 ma_meta = verified["handshake"]
-            self.store.save_link(aid, link, _mode(link), acp_meta, ma_meta)
-            catalog = await self.get_models(aid, refresh=True, verified=verified)
+            change = (
+                self.ma_tokens.change(link.ma_token, link.base_url) if link.ma_token else nullcontext()
+            )
+            with change:
+                self.store.save_link(aid, link, _mode(link), acp_meta, ma_meta)
+            if link.ma_token:
+                verified.update(token_configured=True, token_source="local_encrypted")
+            catalog = await self.get_models(
+                aid, refresh=True, verified=verified, credentials=credentials
+            )
             verified.pop("model_catalog", None)
             self._state_event(aid)
             return {"agent": self.item(aid), "handshake": verified, "model_catalog": catalog}
@@ -694,11 +756,23 @@ class AgentHostManager:
             "latency_ms": round((time.monotonic() - started) * 1000),
         }
 
+    async def clear_ma_token(self, aid):
+        if aid != MA_ID:
+            raise HostingError(404, "UNKNOWN_AGENT", "该底座不支持 MA Token")
+        async with self._agent_lock(aid):
+            self._row(aid, stopped=True)
+            with self.ma_tokens.change(None):
+                self.store.save_model_catalog(aid, None)
+            self._model_catalog_cache.pop(aid, None)
+            self._state_event(aid)
+            return self.item(aid)
+
     async def unlink(self, aid, force=False):
         async with self._agent_lock(aid), self._binding_lock:
             self._row(aid, stopped=True)
             status = self.probe.results[aid].status
-            removed = self.store.unlink(aid, status, force)
+            with self.ma_tokens.change(None) if aid == MA_ID else nullcontext():
+                removed = self.store.unlink(aid, status, force)
             self._model_catalog_cache.pop(aid, None)
             for cid in removed:
                 self._binding_event(cid, None, aid)
@@ -711,11 +785,20 @@ class AgentHostManager:
             return MockBackend()
         if row["protocol"] == "ma_openapi":
             config = _ma_config(row)
-            ready = await verify_ma_connection(**config, timeout_sec=row["timeout_sec"], readiness=True)
+            credentials = self._ma_credentials(config)
+            ready = await verify_ma_connection(
+                **config,
+                timeout_sec=row["timeout_sec"],
+                readiness=True,
+                credentials=credentials,
+            )
             if not ready.ok:
                 raise RuntimeError(ready.reason)
             return MAOpenAPIClient(
                 **config,
+                token_store=self.ma_tokens,
+                # A stopped Agent can be edited while a smoke test is in flight.
+                credentials=credentials if temporary else None,
                 max_turns=row["max_turns"],
                 timeout_sec=row["timeout_sec"],
                 on_action=None if temporary else self._on_action,
@@ -959,7 +1042,15 @@ class AgentHostManager:
         self._event("agent_models_updated", **data)
         return {"ok": True, "twin_id": self.twin_id, **data, "agent": self.item(aid)}
 
-    def _check_models(self, row, *models):
+    def _check_models(self, row, *models, effort=""):
+        if "agent_id" in row:
+            protected = (
+                self._ma_credentials(_ma_config(row)).private_values
+                if row["agent_id"] == MA_ID
+                else self._protected_ma_values()
+            )
+            if any(value in field for value in protected for field in (*models, effort)):
+                raise HostingError(422, "INVALID_AGENT_CONFIG", "模型配置不能包含凭据")
         for name in [row["ma_token_env_var"] or MA_TOKEN_ENV, *row["env_passthrough"]]:
             value = os.environ.get(name, "").strip()
             if value and any(value in model for model in models):
@@ -980,7 +1071,7 @@ class AgentHostManager:
         async with self._all_agents():
             rows = self.store.configs()
             for aid, profile in profiles.items():
-                self._check_models(rows[aid], profile.model)
+                self._check_models(rows[aid], profile.model, effort=profile.effort)
             self.store.sync_profiles(profiles)
             for aid, profile in profiles.items():
                 row = rows[aid]

@@ -541,7 +541,7 @@ class HostingStore(Database):
             db.execute(
                 """UPDATE agent_configs SET model_catalog_json=?,updated_at_ms=?
                 WHERE twin_id=? AND agent_id=? AND linked_at IS NOT NULL""",
-                (catalog.model_dump_json(), now_ms(), self.twin_id, aid),
+                (catalog.model_dump_json() if catalog else "{}", now_ms(), self.twin_id, aid),
             )
 
     def record_action(self, aid, action):

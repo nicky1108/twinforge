@@ -9,6 +9,7 @@ import yaml
 from twinforge import __version__
 from twinforge.agents import AgentHostManager, AgentRequest, AgentRouter
 from twinforge.agents.acp import finish
+from twinforge.agents.ma_tokens import MATokenStore
 from twinforge.config import (
     LEGACY_PROFILE_FIELD,
     ConnectorReplyPolicyUpdate,
@@ -98,7 +99,11 @@ class Runtime:
         )
         self.connectors.register("feishu", FeishuConnector(ws.workspace_id, ws.feishu, media=ws.media))
         self.hosting = AgentHostManager(
-            self.hosting_store, self.connectors, self.publish, on_agent_started=self._on_agent_started
+            self.hosting_store,
+            self.connectors,
+            self.publish,
+            on_agent_started=self._on_agent_started,
+            ma_tokens=MATokenStore(settings.home, self.folder),
         )
         self._graph_config_lock = asyncio.Lock()
         self._curation_lock = asyncio.Lock()

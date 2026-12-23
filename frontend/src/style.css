@@ -1626,6 +1626,36 @@ label.quick-owner {
 .credential-note {
   color: var(--status-red-fg);
 }
+.ma-token {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  font-size: var(--text-sm);
+}
+.ma-token-input {
+  position: relative;
+}
+.ma-token-input input {
+  padding-right: 44px;
+}
+.ma-token-input button {
+  position: absolute;
+  right: 3px;
+  top: 2px;
+}
+.ma-token details {
+  margin: 0;
+}
+.ma-token summary {
+  min-height: 36px;
+  color: var(--text-secondary);
+}
+.ma-token details[open] summary svg {
+  transform: rotate(180deg);
+}
+.ma-token details label {
+  margin: 6px 0 12px;
+}
 .remote-option {
   display: block;
   text-align: left;

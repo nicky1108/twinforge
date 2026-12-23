@@ -7,7 +7,14 @@ import {
   type ReactNode,
   type KeyboardEvent,
 } from "react";
-import { Check, ChevronDown, CircleAlert, LoaderCircle, X } from "lucide-react";
+import {
+  Check,
+  ChevronDown,
+  CircleAlert,
+  LoaderCircle,
+  LockKeyhole,
+  X,
+} from "lucide-react";
 
 export const workspace = () => localStorage.getItem("tf.workspace") || "";
 export function url(path: string) {
@@ -539,6 +546,7 @@ export function Tabs({
 }
 
 export type Protocol = "app_server" | "mock" | "cli" | "acp" | "ma_openapi";
+export type TokenSource = "local_encrypted" | "env" | "none";
 export type CLIMode = "oneshot_exec" | "stream_json_daemon";
 export type ModelSlots = { reply_model: string; graph_model: string };
 export type ModelSource =
@@ -585,7 +593,8 @@ export type ActiveAgentSummary = RuntimeInfo &
     protocol: Protocol;
     cli_mode: CLIMode | null;
     bound_connectors: string[];
-    token_configured: boolean | null;
+    token_configured: boolean;
+    token_source: TokenSource;
     last_models_used: Partial<
       Record<
         "reply" | "recall" | "graph",
@@ -620,6 +629,7 @@ export type HandshakeResult = {
   latency_ms: number;
   version: string;
   token_configured?: boolean;
+  token_source?: TokenSource;
   handshake: {
     protocol_version?: number;
     agent_info?: { name?: string };
@@ -658,7 +668,8 @@ export type AgentItem = ModelSlots & {
   recommended_cli_mode: CLIMode | null;
   env_passthrough_defaults: string[];
   bound_connectors: string[];
-  token_configured: boolean | null;
+  token_configured: boolean;
+  token_source: TokenSource;
   ma_info: {
     default_base_url?: string;
     default_token_env_var?: string;
@@ -680,7 +691,8 @@ export type AgentItem = ModelSlots & {
         workspace_id: string;
         remote_agent_id: string;
         token_env_var: string;
-        token_configured: boolean | null;
+        token_configured: boolean;
+        token_source: TokenSource;
         max_turns: number;
         timeout_sec: number;
         last_error: string;
@@ -740,12 +752,16 @@ export function ProtocolTag({
     </Tag>
   );
 }
-export function TokenStatus({ configured }: { configured?: boolean | null }) {
-  return (
-    <Tag color={configured ? "green" : "amber"}>
-      Token {configured == null ? "待验证" : configured ? "已配置" : "未配置"}
-    </Tag>
-  );
+export function TokenStatus({ source }: { source: TokenSource }) {
+  if (source === "local_encrypted")
+    return (
+      <Tag color="green">
+        <LockKeyhole size={13} />
+        已本地加密保存
+      </Tag>
+    );
+  if (source === "env") return <Tag color="green">来自环境变量</Tag>;
+  return <Tag color="amber">Token 未配置</Tag>;
 }
 export function ModelTags({ agent }: { agent: ModelSlots }) {
   return (
@@ -789,7 +805,7 @@ export function RunningAgent({
         <b>{agent.display_name}</b>
         <ProtocolTag protocol={agent.protocol} mode={agent.cli_mode} />
         {agent.protocol === "ma_openapi" && (
-          <TokenStatus configured={agent.token_configured} />
+          <TokenStatus source={agent.token_source} />
         )}
       </div>
       <small>

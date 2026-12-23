@@ -52,7 +52,7 @@ const { ECJsonForm, ECJsonInput, ECConnectorForm, importedFields, initDraft, pay
 const { Pagination } = await vite.ssrLoadModule("/src/Pagination.tsx");
 const { Overview, AuditRows, TraceModal, TraceRule, TraceContextSummary } =
   await vite.ssrLoadModule("/src/Dashboard.tsx");
-const { AgentPanel } = await vite.ssrLoadModule("/src/Agents.tsx");
+const { AgentPanel, LinkAgentModal } = await vite.ssrLoadModule("/src/Agents.tsx");
 const { AgentIcon } = await vite.ssrLoadModule("/src/AgentIcon.tsx");
 const { DualModelModal } = await vite.ssrLoadModule("/src/DualModels.tsx");
 const { KnowledgeTabs } = await vite.ssrLoadModule("/src/Knowledge.tsx");
@@ -1092,6 +1092,47 @@ const agentIds = [
   "agy", "codex", "claude-code", "opencode", "hermes",
   "dsh", "codebuddy", "qoder", "qwenwork-ma", "mock",
 ];
+
+test("千问办公 MA 链接弹窗提供只写 Token 和折叠的后备环境变量", () => {
+  const agent = {
+    id: "qwenwork-ma",
+    display_name: "千问办公 MA",
+    supported_protocols: ["ma_openapi"],
+    recommended_protocol: "ma_openapi",
+    supported_cli_modes: [],
+    ma_info: { default_token_env_var: "MA_WORKSPACE_TOKEN" },
+    reply_model: "",
+    graph_model: "",
+    token_source: "none",
+    token_configured: false,
+  };
+  const missing = render(LinkAgentModal, { agent });
+  assert.match(missing, /配置链接 · 千问办公 MA.*Token 未配置/);
+  assert.match(missing, /type="password"[^>]*autoComplete="new-password"/i);
+  assert.match(missing, /aria-label="显示 Token"/);
+  assert.match(missing, /<details><summary>.*高级选项.*token_env_var.*MA_WORKSPACE_TOKEN.*回退/);
+  assert.doesNotMatch(missing, />清除<|>更换</);
+  const env = render(LinkAgentModal, {
+    agent: { ...agent, token_source: "env", token_configured: true },
+  });
+  assert.match(env, /来自环境变量.*type="password"/);
+  const saved = render(LinkAgentModal, {
+    agent: {
+      ...agent,
+      linked: true,
+      token_source: "local_encrypted",
+      token_configured: true,
+      link_config: { protocol: "ma_openapi", token_env_var: "MA_TEST_TOKEN" },
+    },
+  });
+  assert.match(saved, /已本地加密保存.*>更换<.*>清除<.*MA_TEST_TOKEN/);
+  assert.doesNotMatch(saved, /type="password"|name="ma_token"/);
+  const damaged = render(LinkAgentModal, {
+    agent: { ...agent, reason: "无法读写本机 MA Token" },
+  });
+  assert.match(damaged, /role="alert">无法读写本机 MA Token.*>清除</);
+  assert.doesNotMatch(damaged, /来自环境变量|已本地加密保存/);
+});
 
 test("AgentIcon 为十种底座和兜底绘制不同的本地 SVG", () => {
   const paths = new Set();

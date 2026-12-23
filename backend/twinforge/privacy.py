@@ -7,6 +7,7 @@ PRIVATE_CONFIG_FILES = frozenset(
     {
         "mcp_secrets.enc.json",
         "mcp_secrets.key",
+        "ma_token.enc",
         "ec_oauth.json",
         "ec_secrets.json",
         "mcp_config.json",

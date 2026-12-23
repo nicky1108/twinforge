@@ -7,19 +7,22 @@ import re
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
+from typing import Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
+from pydantic import SecretStr
 
 from twinforge.config import MA_BASE_URL, MA_TOKEN_ENV, normalize_ma_base_url
-from twinforge.privacy import redact
-from twinforge.storage import now_ms
+from twinforge.privacy import redact, redact_credentials
+from twinforge.storage import HostingError, now_ms
 
 from .acp import finish
 from .base import AgentResponse, decode
+from .ma_tokens import MA_ID, MATokenStore
 
-MA_ID = "qwenwork-ma"
+TokenSource = Literal["local_encrypted", "env", "none"]
 
 
 class MAOpenAPIError(RuntimeError):
@@ -31,15 +34,64 @@ class MAOpenAPIError(RuntimeError):
         self.trace_id = trace_id
 
 
-def resolve_ma_token(token_env_var=MA_TOKEN_ENV):
+@dataclass(frozen=True)
+class MACredentials:
+    # Source describes reusable credentials only, even when testing an override.
+    source: TokenSource
+    token: str = field(repr=False)
+    private_values: tuple[str, ...] = field(repr=False)
+
+    def status(self):
+        return {"token_configured": self.source != "none", "token_source": self.source}
+
+    def safe(self, value):
+        text = str(value or "") if isinstance(value, (str, int)) else ""
+        return redact_credentials(text, self.private_values)[:240]
+
+    def contains_secret(self, value):
+        return any(t in str(value) for t in self.private_values)
+
+    def version(self, value):
+        return value if isinstance(value, int) and not self.contains_secret(value) else None
+
+
+def resolve_ma_credentials(
+    token_env_var=MA_TOKEN_ENV,
+    *,
+    store: MATokenStore | None = None,
+    base_url=MA_BASE_URL,
+    override: SecretStr | None = None,
+) -> MACredentials:
     if not re.fullmatch(r"[A-Z_][A-Z0-9_]{0,63}", token_env_var):
         raise MAOpenAPIError("无效的 Token 变量名", "configuration")
-    return os.environ.get(token_env_var, "").strip()
+    saved = store.read() if store else None
+    if saved and not override and saved.base_url != base_url:
+        raise HostingError(422, "INVALID_MA_TOKEN", "API 地址已变化，请重新填写或清除本机 Token")
+    local = saved.token.get_secret_value() if saved else ""
+    env = os.environ.get(token_env_var, "").strip()
+    temporary = override.get_secret_value() if override else ""
+    private = {temporary, local, env, os.environ.get(MA_TOKEN_ENV, "").strip()} - {""}
+    return MACredentials(
+        "local_encrypted" if local else "env" if env else "none",
+        temporary or local or env,
+        tuple(sorted(private, key=len, reverse=True)),
+    )
 
 
-def _safe(value, token):
-    text = str(value or "")
-    return redact(text.replace(token, "[已脱敏]") if token else text)[:240]
+def resolve_ma_token(token_env_var=MA_TOKEN_ENV, **options):
+    return resolve_ma_credentials(token_env_var, **options).token
+
+
+def ma_token_status(row, store):
+    try:
+        return resolve_ma_credentials(
+            row.get("ma_token_env_var") or MA_TOKEN_ENV,
+            store=store,
+            base_url=row.get("ma_base_url") or MA_BASE_URL,
+        ).status()
+    except (HostingError, MAOpenAPIError) as exc:
+        # A damaged vault must not disable the console or unrelated Agents.
+        return {"token_configured": False, "token_source": "none", "reason": str(exc)}
 
 
 def _identifier(value):
@@ -48,37 +100,43 @@ def _identifier(value):
     return value
 
 
-def _failure(response, token):
+def _failure(response, auth):
     try:
         data = response.json()
     except ValueError:
         data = {}
     if not isinstance(data, dict):
         data = {}
-    code = _safe(data.get("code"), token)
+    code = auth.safe(data.get("code"))
     reason = (
         "远端 Agent 已归档"
         if code == "AGENT_ARCHIVED"
         else f"千问办公 MA 请求失败（HTTP {response.status_code}）"
     )
-    return MAOpenAPIError(
-        reason, "http", response.status_code, code, _safe(data.get("trace_id"), token)
-    )
+    return MAOpenAPIError(reason, "http", response.status_code, code, auth.safe(data.get("trace_id")))
 
 
 class _Transport:
-    def __init__(self, base_url, token_env_var, timeout_sec):
+    def __init__(self, base_url, token_env_var, timeout_sec, *, credentials=None, token_store=None):
         self.base_url = normalize_ma_base_url(base_url)
         self.token_env_var = token_env_var
+        self._credentials = credentials
+        self._token_store = token_store
         self.request_timeout = timeout = min(timeout_sec, 8.0)
         self.http = httpx.AsyncClient(
             timeout=httpx.Timeout(timeout, connect=min(timeout, 5)), trust_env=False
         )
 
-    def headers(self):
-        token = resolve_ma_token(self.token_env_var)
+    @property
+    def credentials(self):
+        return self._credentials or resolve_ma_credentials(
+            self.token_env_var, store=self._token_store, base_url=self.base_url
+        )
+
+    def headers(self, auth=None):
+        token = (auth or self.credentials).token
         if not token:
-            raise MAOpenAPIError(f"服务端环境变量 {self.token_env_var} 未配置", "token_missing")
+            raise MAOpenAPIError("请填写 MA Token 或配置服务端环境变量", "token_missing")
         if not token.isascii() or not token.isprintable():
             raise MAOpenAPIError("服务端凭据格式无效", "configuration")
         return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
@@ -94,7 +152,8 @@ class _Transport:
         extra = {"Idempotency-Key": str(uuid4())} if submit else {}
         retries = 0
         while True:
-            headers = self.headers() | extra
+            auth = self.credentials
+            headers = self.headers(auth) | extra
             try:
                 response = await self._exchange(method, path, headers, params, body)
             except (TimeoutError, httpx.TimeoutException):
@@ -104,9 +163,8 @@ class _Transport:
                 raise MAOpenAPIError("千问办公 MA 请求超时", "timeout") from None
             except (httpx.HTTPError, httpx.InvalidURL):
                 raise MAOpenAPIError("无法连接千问办公 MA", "network") from None
-            token = headers["Authorization"][7:]
             if response.status_code not in expected:
-                error = _failure(response, token)
+                error = _failure(response, auth)
                 if (
                     submit
                     and error.status == 409
@@ -137,6 +195,7 @@ class MAVerifyResult:
     latency_ms: int = 0
     upstream_code: str = ""
     upstream_trace_id: str = ""
+    token_source: TokenSource = "none"
 
 
 async def verify_ma_connection(
@@ -147,13 +206,16 @@ async def verify_ma_connection(
     timeout_sec=45,
     *,
     readiness=False,
+    credentials: MACredentials | None = None,
 ):
     started = time.monotonic()
-    api = _Transport(base_url, token_env_var, timeout_sec)
-    result = MAVerifyResult()
     try:
-        token = resolve_ma_token(token_env_var)
-        result.token_configured = bool(token)
+        auth = credentials or resolve_ma_credentials(token_env_var)
+    except MAOpenAPIError as exc:
+        return MAVerifyResult(reason=str(exc), error_kind=exc.kind)
+    api = _Transport(base_url, token_env_var, timeout_sec, credentials=auth)
+    result = MAVerifyResult(**auth.status())
+    try:
         info = {
             "base_url": api.base_url,
             "workspace_id": workspace_id,
@@ -179,10 +241,10 @@ async def verify_ma_connection(
             if not remote_agent_id:
                 info["available_agents"] = [
                     {
-                        "id": _safe(i.get("id"), token),
-                        "name": _safe(i.get("name"), token),
-                        "version": i.get("version") if isinstance(i.get("version"), int) else None,
-                        "archived_at": _safe(i.get("archived_at"), token) or None,
+                        "id": auth.safe(i.get("id")),
+                        "name": auth.safe(i.get("name")),
+                        "version": auth.version(i.get("version")),
+                        "archived_at": auth.safe(i.get("archived_at")) or None,
                     }
                     for i in listing["items"][:20]
                     if isinstance(i, dict)
@@ -201,10 +263,10 @@ async def verify_ma_connection(
             model = agent.get("model") or {}
             info["remote_agent"] = {
                 "id": remote_agent_id,
-                "name": _safe(agent.get("name"), token),
-                "version": agent.get("version") if isinstance(agent.get("version"), int) else None,
-                "agent_version_id": _safe(agent.get("agent_version_id"), token),
-                "model_mode": _safe(model.get("mode"), token) if isinstance(model, dict) else "",
+                "name": auth.safe(agent.get("name")),
+                "version": auth.version(agent.get("version")),
+                "agent_version_id": auth.safe(agent.get("agent_version_id")),
+                "model_mode": auth.safe(model.get("mode")) if isinstance(model, dict) else "",
                 "archived": False,
             }
         result.ok = True
@@ -226,11 +288,12 @@ async def fetch_ma_session_modes(
     timeout_sec=45,
     *,
     verified_mode=None,
+    credentials: MACredentials | None = None,
 ):
     """Return only safe public mode fields. Never fall back on an auth failure."""
-    api = _Transport(base_url, token_env_var, timeout_sec)
+    auth = credentials or resolve_ma_credentials(token_env_var)
+    api = _Transport(base_url, token_env_var, timeout_sec, credentials=auth)
     try:
-        token = resolve_ma_token(token_env_var)
         try:
             data = await api.request("GET", "/session-modes")
         except MAOpenAPIError as exc:
@@ -245,9 +308,9 @@ async def fetch_ma_session_modes(
                 continue
             items.append(
                 {
-                    "id": _safe(item["mode"], token),
-                    "label": _safe(item.get("name") or item.get("label"), token),
-                    "description": _safe(item.get("description"), token),
+                    "id": auth.safe(item["mode"]),
+                    "label": auth.safe(item.get("name") or item.get("label")),
+                    "description": auth.safe(item.get("description")),
                     "is_default": bool(
                         item.get("default")
                         or item.get("is_default")
@@ -268,7 +331,7 @@ async def fetch_ma_session_modes(
             model = agent.get("model")
             if isinstance(model, dict) and isinstance(model.get("mode"), str):
                 verified_mode = model["mode"]
-        return items, _safe(verified_mode, token)
+        return items, auth.safe(verified_mode)
     finally:
         await api.http.aclose()
 
@@ -376,10 +439,14 @@ class MAOpenAPIClient(_Transport):
         timeout_sec=45,
         *,
         use_sse=False,
+        token_store: MATokenStore | None = None,
+        credentials: MACredentials | None = None,
         on_action=None,
         on_error=None,
     ):
-        super().__init__(base_url, token_env_var, timeout_sec)
+        super().__init__(
+            base_url, token_env_var, timeout_sec, token_store=token_store, credentials=credentials
+        )
         self.workspace_id = workspace_id
         self.remote_agent_id = remote_agent_id
         self.max_turns = max_turns
@@ -425,10 +492,16 @@ class MAOpenAPIClient(_Transport):
                 self.on_error("远端任务受理状态未确认，请在千问办公核对")
 
     def _ids(self, sid, tid):
-        token = resolve_ma_token(self.token_env_var)
-        if token and (token in str(sid) or token in str(tid)):
+        auth = self.credentials
+        if auth.contains_secret(sid) or auth.contains_secret(tid):
             raise MAOpenAPIError("MA 会话或轮次标识无效")
         return _identifier(sid), _identifier(tid)
+
+    def _cursor(self, value):
+        # Event cursors are upstream-controlled and become URL query parameters.
+        if not isinstance(value, (str, int)) or self.credentials.contains_secret(value):
+            raise MAOpenAPIError("MA 事件续读游标无效")
+        return value
 
     async def _submit(self, key, prompt):
         state = self._sessions.get(key)
@@ -486,7 +559,8 @@ class MAOpenAPIClient(_Transport):
             for event in page["items"]:
                 turn.consume(event)
             previous = state.cursor
-            state.cursor = page.get("next_cursor") or previous
+            if cursor := page.get("next_cursor"):
+                state.cursor = self._cursor(cursor)
             if not page.get("has_more"):
                 return
             if state.cursor == previous:
@@ -495,7 +569,7 @@ class MAOpenAPIClient(_Transport):
     async def _stream(self, state, turn):
         """Read a short slice. Recheck authoritative session status between streams."""
         path = f"/sessions/{state.session_id}/events"
-        headers = self.headers() | {"Accept": "text/event-stream"}
+        headers = self.headers(self.credentials) | {"Accept": "text/event-stream"}
         try:
             async with (
                 asyncio.timeout(1.5),
@@ -514,7 +588,7 @@ class MAOpenAPIClient(_Transport):
                     if kind == "session_event":
                         turn.consume(data)
                         if cursor is not None:
-                            state.cursor = cursor
+                            state.cursor = self._cursor(cursor)
                     elif kind == "session_status":
                         if data.get("status") == "terminated":
                             raise MAOpenAPIError("远端会话已终止")
@@ -555,7 +629,7 @@ class MAOpenAPIClient(_Transport):
             await self._cleanup_request(f"/sessions/{sid}/cancel", {"turn_id": tid})
 
     def _action(self, turn, pending, trace_id):
-        token = resolve_ma_token(self.token_env_var)
+        auth = self.credentials
         tool = pending.get("tool_call_id")
         arguments = pending.get("input") or {}
         question = pending.get("questions") or pending.get("question")
@@ -571,8 +645,8 @@ class MAOpenAPIClient(_Transport):
                 {
                     "session_id": turn.session_id,
                     "turn_id": turn.turn_id,
-                    "tool_call_id": _safe(tool, token),
-                    "summary": _safe(question or "远端 Agent 请求人工确认", token),
+                    "tool_call_id": auth.safe(tool),
+                    "summary": auth.safe(question or "远端 Agent 请求人工确认"),
                     "at_ms": now_ms(),
                 },
                 trace_id,
@@ -629,7 +703,7 @@ class MAOpenAPIClient(_Transport):
                     continue
             await self._poll(state, turn)
             if isinstance(resume, int) and resume > 0:
-                state.cursor = max(state.cursor, resume)
+                state.cursor = max(state.cursor, self._cursor(resume))
             if not turn.finished:
                 await asyncio.sleep(delay)
                 delay = min(1.0, delay * 1.5)
@@ -637,8 +711,11 @@ class MAOpenAPIClient(_Transport):
             if turn.finished and status["status"] not in ("action_required", "terminated"):
                 if await self._completed(path, turn, status):
                     result = turn.answer()
-                    token = resolve_ma_token(self.token_env_var)
-                    if token and token in result.model_dump_json():
+                    output = result.model_dump_json()
+                    if any(
+                        json.dumps(t, ensure_ascii=False)[1:-1] in output
+                        for t in self.credentials.private_values
+                    ):
                         raise MAOpenAPIError("MA 返回内容包含受保护字段")
                     return result
                 await asyncio.sleep(delay)

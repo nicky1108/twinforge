@@ -10,6 +10,7 @@ import {
   Unlink,
 } from "lucide-react";
 import { AgentExtensionsModal } from "./agents/AgentExtensionsModal";
+import { MATokenFields } from "./agents/MATokenFields";
 import type { ExtensionSummaryMap } from "./agents/extensions";
 import { AgentIcon } from "./AgentIcon";
 import {
@@ -76,14 +77,16 @@ function Chips({ ids }: { ids: string[] }) {
   );
 }
 
-function LinkAgentModal({
+export function LinkAgentModal({
   agent: a,
   onClose,
   onSaved,
+  onTokenCleared,
 }: {
   agent: AgentItem;
   onClose: () => void;
   onSaved: (next?: ModelEditor) => void;
+  onTokenCleared: (agent: AgentItem) => void;
 }) {
   const config = a.link_config;
   const codex = a.id === "codex";
@@ -107,12 +110,16 @@ function LinkAgentModal({
     reply_model: a.reply_model || (firstServer ? "gpt-6.3-astra" : ""),
     graph_model: a.graph_model,
   });
-  const [configured, setConfigured] = useState<boolean | null>(
-    a.token_configured,
-  );
+  const tokenInput = useRef<HTMLInputElement>(null);
+  const [source, setSource] = useState(a.token_source);
+  const [confirmClear, setConfirmClear] = useState(false);
   const [otherPath, setOtherPath] = useState(false);
   const [remote, setRemote] = useState(config?.remote_agent_id || "");
-  const envName = config?.token_env_var || a.ma_info.default_token_env_var;
+  const envName =
+    config?.token_env_var ||
+    a.ma_info.default_token_env_var ||
+    "MA_WORKSPACE_TOKEN";
+  const [checkedEnv, setCheckedEnv] = useState(envName);
   const availableModes =
     a.supported_cli_modes.length && !otherPath
       ? a.supported_cli_modes
@@ -130,6 +137,22 @@ function LinkAgentModal({
       undefined,
       "连接参数已变化，请重新获取模型列表或手动输入模型 ID。",
     );
+  }
+  async function clearToken() {
+    setBusy(true);
+    try {
+      const agent = await api<AgentItem>("agents/" + a.id + "/token", "DELETE");
+      setSource(agent.token_source);
+      setCheckedEnv(agent.link_config?.token_env_var || "MA_WORKSPACE_TOKEN");
+      connectionChanged();
+      onTokenCleared(agent);
+      notify("已清除本地 Token");
+    } catch (error) {
+      setFailure(error instanceof Error ? error.message : "清除失败");
+    } finally {
+      setConfirmClear(false);
+      setBusy(false);
+    }
   }
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -154,7 +177,8 @@ function LinkAgentModal({
             base_url: field("base"),
             workspace_id: field("workspace"),
             remote_agent_id: remote.trim() || undefined,
-            token_env_var: field("env"),
+            token_env_var: field("env") || undefined,
+            ma_token: field("ma_token") || undefined,
           }
         : local
           ? {
@@ -177,6 +201,7 @@ function LinkAgentModal({
           agent: AgentItem;
           model_catalog: ModelCatalog;
         }>("agents/" + a.id + "/link", config ? "PUT" : "POST", payload);
+        if (tokenInput.current) tokenInput.current.value = "";
         notify(a.display_name + " 已验证并保存");
         onSaved(
           !config && (!payload.reply_model || !payload.graph_model)
@@ -191,7 +216,10 @@ function LinkAgentModal({
         );
         setTest(result);
         catalog.replace(result.model_catalog);
-        if (ma) setConfigured(result.token_configured ?? null);
+        if (result.token_source) {
+          setSource(result.token_source);
+          setCheckedEnv(field("env") || "MA_WORKSPACE_TOKEN");
+        }
       }
     } catch (error) {
       const info = error instanceof ApiError ? error.payload : {};
@@ -199,8 +227,11 @@ function LinkAgentModal({
         undefined,
         "连接验证失败，未能获取模型列表。请检查参数后重试。",
       );
-      if (typeof info.token_configured === "boolean")
-        setConfigured(info.token_configured);
+      const source = info.token_source;
+      if (source === "local_encrypted" || source === "env" || source === "none") {
+        setSource(source);
+        setCheckedEnv(field("env") || "MA_WORKSPACE_TOKEN");
+      }
       setFailure(
         [
           error instanceof Error ? error.message : "连接失败",
@@ -228,6 +259,7 @@ function LinkAgentModal({
     >
       <form
         className="form link-agent"
+        method="post"
         onSubmit={submit}
         onChange={(e) => {
           const target = e.target;
@@ -411,29 +443,14 @@ function LinkAgentModal({
                   placeholder="远端 Agent UUID，测试连接时可留空"
                 />
               </label>
-              <label>
-                <span className="row wrap">
-                  Token 环境变量名（token_env_var）
-                  <TokenStatus configured={configured} />
-                </span>
-                <input
-                  name="env"
-                  required
-                  defaultValue={envName}
-                  pattern="[A-Z_][A-Z0-9_]*"
-                  maxLength={64}
-                  spellCheck={false}
-                  onChange={(e) =>
-                    setConfigured(
-                      e.target.value === envName ? a.token_configured : null,
-                    )
-                  }
-                />
-                <small className="credential-note">
-                  仅填写服务端变量名，如 MA_WORKSPACE_TOKEN。严禁粘贴明文
-                  Token。请在启动服务前注入凭据。
-                </small>
-              </label>
+              <MATokenFields
+                source={source}
+                input={tokenInput}
+                envName={checkedEnv}
+                tokenError={a.reason}
+                onCancelChange={connectionChanged}
+                onClear={() => setConfirmClear(true)}
+              />
             </>
           ) : (
             <p>进程内演示底座，使用本地示例，不需要外部服务。</p>
@@ -538,6 +555,18 @@ function LinkAgentModal({
           </div>
         </fieldset>
       </form>
+      {confirmClear && (
+        <ConfirmModal
+          title="清除本地 Token"
+          confirm="确认清除"
+          busy={busy}
+          onClose={() => setConfirmClear(false)}
+          onConfirm={clearToken}
+        >
+          立即删除已加密保存的 Token 并保留链接。若服务端未配置后备环境变量，
+          需要重新填写 Token 才能连接。
+        </ConfirmModal>
+      )}
     </Modal>
   );
 }
@@ -885,12 +914,12 @@ export function AgentPanel({
                   <>
                     <div className="row wrap">
                       <small>云端 OpenAPI</small>
-                      <TokenStatus configured={a.token_configured} />
+                      <TokenStatus source={a.token_source} />
                     </div>
                     {config && (
                       <small>
-                        {remote?.name} · v{remote?.version} ·{" "}
-                        {config.token_env_var}
+                        {remote?.name} · v{remote?.version}
+                        {a.token_source === "env" && " · " + config.token_env_var}
                       </small>
                     )}
                   </>
@@ -964,7 +993,16 @@ export function AgentPanel({
                       <button
                         className="ghost"
                         disabled={busy}
-                        onClick={() => action("unlink", a)}
+                        onClick={() => {
+                          if (a.token_source === "local_encrypted")
+                            setConfirm({
+                              title: "解除链接并清除本地 Token",
+                              message: "解除链接将删除此底座在当前工作区加密保存的 Token。",
+                              confirm: "确认解除链接",
+                              run: () => action("unlink", a),
+                            });
+                          else void action("unlink", a);
+                        }}
                       >
                         <Unlink />
                         解绑
@@ -1133,6 +1171,10 @@ export function AgentPanel({
       {edit && (
         <LinkAgentModal
           agent={edit}
+          onTokenCleared={(agent) => {
+            setEdit(agent);
+            load();
+          }}
           onClose={() => setEdit(undefined)}
           onSaved={(next) => {
             setEdit(undefined);
