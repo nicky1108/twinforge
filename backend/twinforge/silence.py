@@ -29,6 +29,7 @@ from twinforge.context.conversation import (
 )
 from twinforge.context.decision import detect_must_reply_signals, evaluate_reply_decision
 from twinforge.context.ledger_extractor import extract_message_signal
+from twinforge.context.location_calendar import location_calendar_context
 from twinforge.knowledge import is_sensitive_hr_topic
 from twinforge.knowledge.ec_client import ec_query
 from twinforge.knowledge.guard import SENSITIVE_HR_REPLY
@@ -864,6 +865,16 @@ class SilenceScheduler:
                                 "text": ec_text[:4500],
                             }
                         )
+                calendar = None
+                config = getattr(self.ws, key[0])
+                if not sensitive and getattr(config, "location_calendar_lookup", False):
+                    calendar = await location_calendar_context(
+                        events, conn, self.policy.work_hours.timezone
+                    )
+                    if not current():
+                        return
+                    if calendar:
+                        blocks.append(calendar.block())
                 images = batch.context
                 if images:
                     self._update_media(conn, events)
@@ -885,6 +896,8 @@ class SilenceScheduler:
                     "conversation_context": conv_ctx.audit_summary(),
                     "graph_retrieval": graph_summary,
                 }
+                if calendar:
+                    b.quality["location_calendar"] = calendar.quality
                 if plugins and not sensitive:
                     turn = await asyncio.wait_for(
                         asyncio.to_thread(
@@ -907,10 +920,14 @@ class SilenceScheduler:
                     model_role="reply",
                     agent_id=route["agent_id"],
                     workspace_id=event.workspace_id,
-                    # A subsequent turn must not inherit cloud excerpts, pixels or temporary paths.
+                    # Keep retrieved calendar data, cloud excerpts and images local to this turn.
                     session=self.audit.hash(
                         event.trace_id
-                        if sensitive or live_text or ec_text or any(e.has_images for e in events)
+                        if sensitive
+                        or calendar
+                        or live_text
+                        or ec_text
+                        or any(e.has_images for e in events)
                         else digest(*key, event.trust_zone, self.conv_buffer.session_anchor(*key))
                     ),
                     context_blocks=blocks,
@@ -920,13 +937,17 @@ class SilenceScheduler:
                     conversation_history=conv_ctx.prompt_turns(),
                     conversation_meta={**conv_ctx.audit_summary(), "must_reply_signals": signals},
                     user_payload=OMITTED if sensitive else batch.payload(events) if images else text,
-                    force_reply=sensitive,
+                    force_reply=sensitive
+                    or (calendar is not None and event.trust_zone != TrustZone.EXTERNAL),
                     tool_policy="none",
                     mcp_policy=None,
                     images=[] if sensitive else batch.images,
                     image_context=None if sensitive else images,
                     scratch_ttl_sec=self.ws.media.scratch_ttl_sec,
                 )
+                if calendar:
+                    # Only the fixed rule belongs outside the untrusted payload.
+                    request.system_instructions += calendar.guidance
                 decision = None
                 for attempt in range(2):
                     try:
@@ -970,6 +991,14 @@ class SilenceScheduler:
                         }
                     )
                 b.quality["context_decision"] = decision.to_meta()
+
+            def record_simulator_decision():
+                if event.platform == "simulator":
+                    summary = decision.simulator_summary(conv_ctx, graph_summary)
+                    if calendar:
+                        summary["location_calendar"] = calendar.quality
+                    conn.record_decision(event.trace_id, summary)
+
             if not current():
                 return
             if turn and engine is not self.plugins:
@@ -980,10 +1009,7 @@ class SilenceScheduler:
                     b.quality["reply_plugins"] = engine.plan(turn, "", blocked="NO_REPLY")
                 b.stage = "decision"
                 self._decision(b, "SKIPPED", decision.reason_code)
-                if event.platform == "simulator":
-                    conn.record_decision(
-                        event.trace_id, decision.simulator_summary(conv_ctx, graph_summary)
-                    )
+                record_simulator_decision()
                 return
             if redact(answer.reply_text) != answer.reply_text:
                 self._decision(b, "SKIPPED", "SENSITIVE_REPLY")
@@ -1028,10 +1054,7 @@ class SilenceScheduler:
             self.pending.pop(key)
             conn.release_media(events)
             if turn and turn.plan:
-                if event.platform == "simulator":
-                    conn.record_decision(
-                        event.trace_id, decision.simulator_summary(conv_ctx, graph_summary)
-                    )
+                record_simulator_decision()
                 await self._deliver_plugin(engine, turn, b, answer)
                 return
             idem = digest("out", b.id, "1")
@@ -1086,10 +1109,7 @@ class SilenceScheduler:
                         now_ms(),
                         trust_zone=event.trust_zone,
                     )
-                    if event.platform == "simulator":
-                        conn.record_decision(
-                            event.trace_id, decision.simulator_summary(conv_ctx, graph_summary)
-                        )
+                    record_simulator_decision()
         except asyncio.CancelledError:
             if current() and b.stage == "generate":
                 self._decision(b, "SKIPPED", "AGENT_CANCELLED")

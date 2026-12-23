@@ -1,8 +1,10 @@
+import asyncio
 import base64
 import hashlib
 import hmac
 import json
 import re
+from datetime import datetime
 from urllib.parse import unquote
 
 import httpx
@@ -31,6 +33,7 @@ from .image_content import ding_blocks
 from .images import ImageError, downloaded_images
 
 UNREAD_LIMIT = 100
+CALENDAR_CACHE_SECONDS = 45
 
 
 def content(data):
@@ -86,11 +89,13 @@ class DingTalkConnector(IMConnector):
     def __init__(self, workspace_id="default", config=None, *, media=None):
         super().__init__(workspace_id, config or DingConfig())
         self.media = media
+        self._calendar_lock = asyncio.Lock()
         self.set_cli_runtime()
 
     def set_cli_runtime(self, binary_path=None, env=None):
         self._binary_path = binary_path
         self._env = env
+        self._calendar_cache = {}
 
     def _cli_env(self):
         return self._env or cli_subprocess_env(real_user_home())
@@ -183,7 +188,12 @@ class DingTalkConnector(IMConnector):
             or (mid if action == "message_received" else f"{action}:{mid}")
         )
         dws = self.config.mode == "dws"
-        blocks = ding_blocks(data, mid, dws)
+        raw_type = data.get("msgtype") or data.get("msgType") or data.get("message_type")
+        if self.config.location_calendar_lookup and str(raw_type).strip().lower() == "location":
+            # A map card's media reference is not an image to download.
+            blocks = [ContentBlock(text=content(data), raw_type="location")]
+        else:
+            blocks = ding_blocks(data, mid, dws)
         if quote := data.get("quoted_message"):
             qid = quote.get("message_id") or quote.get("messageId")
             parts = ding_blocks(quote, qid, dws, "quote")
@@ -246,10 +256,7 @@ class DingTalkConnector(IMConnector):
                 or data.get("isMine")
                 or (owner and owner == sender)
             ),
-            **wire_message_attributes(
-                data.get("msgtype") or data.get("msgType") or data.get("message_type"),
-                *sources,
-            ),
+            **wire_message_attributes(raw_type, *sources),
             is_mention_owner=bool(
                 data.get("isInAtList")
                 or data.get("is_mention_owner")
@@ -476,6 +483,63 @@ class DingTalkConnector(IMConnector):
                 }
             )
         return metadata
+
+    async def _calendar_events(self, start: str, end: str) -> list[dict] | None:
+        # The CLI defaults to the primary calendar. Pin the profile across pages.
+        command = self.command(
+            "calendar", "event", "list", "--start", start, "--end", end, "--limit", "100"
+        )
+        env = self._cli_env()
+        events = []
+        cursor = []
+        for _ in range(3):
+            try:
+                page = await run_cli_json([*command, *cursor, "--format", "json"], env, timeout=7)
+            except json.JSONDecodeError as exc:
+                # Some dws versions prepend warning lines to stdout.
+                start_json = re.search(r"(?m)^[ \t]*\{", exc.doc)
+                if not start_json or not start_json.start():
+                    return None
+                page = json.loads(exc.doc[start_json.start() :])
+            if not isinstance(page, dict) or page.get("success") is not True or page.get("error"):
+                return None
+            result = page.get("result")
+            if not isinstance(result, dict) or not isinstance(result.get("events"), list):
+                return None
+            if not all(isinstance(row, dict) for row in result["events"]):
+                return None
+            events.extend(result["events"])
+            more, token = result.get("hasMore", False), result.get("nextCursor")
+            if not isinstance(more, bool) or (more and token and not isinstance(token, str)):
+                return None
+            if not more or not token:
+                break
+            cursor = ["--cursor", token]
+        return events
+
+    async def list_calendar_events(self, start: datetime, end: datetime) -> list[dict] | None:
+        """Coalesce simultaneous reads of the same window. Never cache partial results on failure."""
+        if (
+            self.config.mode != "dws"
+            or not self.config.enabled
+            or not self.config.location_calendar_lookup
+        ):
+            return None
+        async with self._calendar_lock:
+            cache = self._calendar_cache
+            window = start.isoformat(), end.isoformat()
+            key = (self.config.cli_profile, *window)
+            if key in cache:
+                return cache[key]
+            try:
+                events = await self._calendar_events(*window)
+            except (OSError, RuntimeError, ValueError):
+                return None
+            if events is None or cache is not self._calendar_cache or key[0] != self.config.cli_profile:
+                return None
+            cache[key] = events
+            asyncio.get_running_loop().call_later(CALENDAR_CACHE_SECONDS, cache.pop, key, None)
+            return events
 
     async def list_emotions(self):
         if self.config.mode != "dws" or not self.config.enabled:

@@ -832,6 +832,7 @@ class DingConfig(PlatformConfig):
     reply_policy: ConnectorReplyPolicy = ConnectorReplyPolicy(takeover_detection_mode="owner_read")
     mode: Literal["dws", "webhook"] = "webhook"
     cli_profile: CliProfile = None
+    location_calendar_lookup: bool = True
     signing_secret_ref: SecretRef = "${DING_APP_SECRET}"
     access_token_ref: SecretRef = "${DING_ACCESS_TOKEN}"
     bot_id_ref: SecretRef = "${DING_ROBOT_CODE}"
@@ -904,6 +905,7 @@ class GraphContextConfig(Config):
 
 
 class SimulatorConfig(Config):
+    location_calendar_lookup: bool = True
     reply_policy: ConnectorReplyPolicy = ConnectorReplyPolicy(
         silence_seconds=5, takeover_pause_seconds=300, takeover_detection_mode="owner_read"
     )

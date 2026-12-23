@@ -427,6 +427,8 @@ class Audit(Database):
         quality = dict.fromkeys(("conversation_context", "graph_retrieval", "context_decision"))
         for row in [*reversed(decisions), *reversed(outbound)]:
             meta = json.loads(row.get("meta_json") or row.get("rule_meta_json") or "{}")
+            if isinstance(meta.get("location_calendar"), dict):
+                quality.setdefault("location_calendar", meta["location_calendar"])
             for key in quality:
                 if quality[key] is None and isinstance(meta.get(key), dict):
                     quality[key] = meta[key]

@@ -497,7 +497,7 @@ class ACPClient:
                         request.has_images
                         or private
                         or any(
-                            block.get("layer") in ("live_kb", "enterprise_context")
+                            block.get("layer") in ("live_kb", "enterprise_context", "location_calendar")
                             for block in request.context_blocks
                         )
                     )

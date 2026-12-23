@@ -4,6 +4,7 @@ import binascii
 import re
 import time
 from collections import deque
+from datetime import datetime
 from uuid import uuid4
 
 from twinforge.privacy import redact
@@ -61,11 +62,16 @@ class Simulator(IMConnector):
         self.history = deque(maxlen=500)
         self._seq = 0
         self.connected = True
+        self.calendar_events: list[dict] = []
         self._staged_media = {}
         self.media_outcome = "SENT"
         self.recipient_verified = True
         self.material_access = True
         self.relation_tier = "familiar_peer"
+
+    async def list_calendar_events(self, start: datetime, end: datetime) -> list[dict]:
+        # The same local window check applies to provider results and synthetic events.
+        return list(self.calendar_events)
 
     def stage_images(self, images, config):
         if len(images) > config.max_images_per_message:
