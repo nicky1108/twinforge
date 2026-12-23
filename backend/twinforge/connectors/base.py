@@ -239,6 +239,8 @@ class EventEnvelope(BaseModel):
     conversation_type: Literal["dm", "group"] = "dm"
     message_id: str = Field(min_length=1)
     sender_id: str = Field(min_length=1)
+    sender_open_id_verified: bool = Field(False, exclude=True)
+    outbound_uuid: str = Field("", exclude=True, repr=False)
     sender_display_name: str = ""
     sender_type: str = ""
     message_type: str = ""
@@ -299,6 +301,9 @@ class EventEnvelope(BaseModel):
 
 
 class ConnectorCapabilities(BaseModel):
+    supports_doc_link: bool = False
+    supports_forward_message: bool = False
+    supports_emotion: bool = False
     personal_identity: bool = False
     bot_identity: bool = True
     supports_read_status: bool = False
@@ -689,6 +694,9 @@ class IMConnector(ABC):
 
     @abstractmethod
     async def send_reply(self, message: OutboundMessage) -> DeliveryReceipt: ...
+
+    async def send_action(self, action) -> DeliveryReceipt:
+        return DeliveryReceipt(status="FAILED")
 
     def watch(self, cmd, parser, env=None):
         async def consume():

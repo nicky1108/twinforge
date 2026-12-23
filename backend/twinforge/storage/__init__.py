@@ -4,6 +4,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from datetime import datetime
+from functools import cached_property
 from pathlib import Path
 
 from twinforge.config import atomic_write, digest
@@ -132,6 +133,12 @@ class Audit(Database):
         self.publish = publish
         self.folder = folder
 
+    @cached_property
+    def actions(self):
+        from .outbound_actions import ActionStore
+
+        return ActionStore(self)
+
     def hash(self, value):
         return digest(self.salt, value)
 
@@ -168,6 +175,26 @@ class Audit(Database):
     def delete_outbound_fingerprint(self, idem):
         with self.connect(write=True) as db:
             db.execute("DELETE FROM outbound_fingerprints WHERE idempotency_key=?", (idem,))
+
+    def match_action_uuid(self, event):
+        # Some personal-mode events race the delivery receipt.
+        remote = self.hash(event.message_id)
+        with self.connect(write=True) as db:
+            return bool(
+                db.execute(
+                    """UPDATE outbound_fingerprints SET remote_msg_hash=? WHERE idempotency_key=?
+                   AND connector_id=? AND conv_hash=? AND expires_at_ms>=?
+                   AND (remote_msg_hash IS NULL OR remote_msg_hash=?)""",
+                    (
+                        remote,
+                        event.outbound_uuid,
+                        event.connector_id,
+                        self.hash(event.conversation_id),
+                        now_ms(),
+                        remote,
+                    ),
+                ).rowcount
+            )
 
     def match_outbound_fingerprint(
         self, connector_id, conversation_id, message_id, text, occurred_at_ms, *, allow_text_claim=False

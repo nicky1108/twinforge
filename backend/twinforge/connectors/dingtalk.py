@@ -2,6 +2,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 from urllib.parse import unquote
 
 import httpx
@@ -98,6 +99,9 @@ class DingTalkConnector(IMConnector):
         personal = self.config.mode == "dws"
         return ConnectorCapabilities(
             personal_identity=personal,
+            supports_doc_link=personal,
+            supports_forward_message=personal,
+            supports_emotion=personal,
             bot_identity=not personal,
             supports_read_status=personal,
             read_detection_support="polling_heuristic" if personal else "unsupported",
@@ -225,6 +229,15 @@ class DingTalkConnector(IMConnector):
             message_id=mid,
             event_kind=action,
             sender_id=sender or "unknown",
+            sender_open_id_verified=dws
+            and bool(sender)
+            and sender
+            in (
+                data.get("sender_open_dingtalk_id"),
+                data.get("senderOpenDingTalkId"),
+                data.get("senderOpenDingtalkId"),
+            ),
+            outbound_uuid=str(data.get("uuid") or "")[:64] if dws else "",
             sender_display_name=str(data.get("senderNick") or data.get("senderName") or display or ""),
             is_from_owner=bool(
                 data.get("is_from_owner")
@@ -407,6 +420,129 @@ class DingTalkConnector(IMConnector):
             "--no-threads",
         )
         return downloaded_images(directory, output, max_bytes, limits=self.media)
+
+    async def sent_material_metadata(self, conversation, owner, start_ms, end_ms):
+        if self.config.mode != "dws" or not self.config.enabled or not self.connected:
+            raise ValueError("请先连接个人账号")
+        result = await self._run(
+            "message",
+            "search-advanced",
+            "--sender-ids",
+            owner,
+            "--conversation-ids",
+            conversation,
+            "--start",
+            str(start_ms),
+            "--end",
+            str(end_ms),
+            "--page-all",
+            timeout=30,
+        )
+        if (
+            not isinstance(result, dict)
+            or not isinstance(result.get("messages"), list)
+            or result.get("hasMore")
+        ):
+            raise ValueError("历史结果不完整")
+        # Keep only structured metadata. A staff ID, display name or body
+        # cannot stand in for the sender's open ID or the original file name.
+        metadata = []
+        for row in result["messages"]:
+            if not isinstance(row, dict):
+                continue
+            metadata.append(
+                {
+                    "senderOpenDingTalkId": row.get("senderOpenDingTalkId")
+                    or row.get("sender_open_dingtalk_id"),
+                    "conversationId": row.get("conversationId") or row.get("conversation_id"),
+                    "messageId": row.get("messageId")
+                    or row.get("message_id")
+                    or row.get("openMessageId"),
+                    "msgType": row.get("msgType") or row.get("message_type"),
+                    "sentAtMs": row.get("sentAtMs") or row.get("createTime"),
+                    **{
+                        key: row[key]
+                        for key in (
+                            "fileName",
+                            "docTitle",
+                            "version",
+                            "isTwinForge",
+                            "isBot",
+                            "recalled",
+                            "deleted",
+                        )
+                        if key in row
+                    },
+                }
+            )
+        return metadata
+
+    async def list_emotions(self):
+        if self.config.mode != "dws" or not self.config.enabled:
+            return []
+        result = await self._run("emotion", "list")
+        rows = result if isinstance(result, list) else result.get("emotions", result.get("list", []))
+        return [
+            {"emotion_id": row["emotionId"], "media_id": row["mediaId"]}
+            for row in rows
+            if isinstance(row, dict) and row.get("emotionId") and row.get("mediaId")
+        ]
+
+    async def send_action(self, action):
+        # dws v1.0.70. dws chat message recall / recall-by-bot exist, but
+        # verified recall semantics are required before adding an undo action.
+        if self.config.mode != "dws" or not self.config.enabled:
+            return DeliveryReceipt(status="FAILED")
+        event = action.event
+        primary, secondary = action.resolve("dingtalk", self.workspace_id)
+        if action.kind == "forward_message":
+            # The MVP only reuses original files from this very conversation.
+            args = [
+                "message",
+                "forward",
+                "--src-conversation-id",
+                event.conversation_id,
+                "--message-id",
+                primary,
+                "--dest-conversation-id",
+                event.conversation_id,
+            ]
+        elif (
+            action.kind == "emotion"
+            and event.conversation_type == "dm"
+            and event.sender_open_id_verified
+        ):
+            args = [
+                "emotion",
+                "send",
+                "--media-id",
+                primary,
+                "--emotion-id",
+                secondary,
+                "--open-dingtalk-id",
+                event.sender_id,
+            ]
+        else:
+            return DeliveryReceipt(status="FAILED")
+        args.extend(["--uuid", action.idempotency_key])
+        if any(not re.fullmatch(r"[a-zA-Z0-9_@+][a-zA-Z0-9_@+=.-]{0,255}", v) for v in args[3::2]):
+            return DeliveryReceipt(status="FAILED")
+        try:
+            result = await self._run(*args)
+        except (TimeoutError, RuntimeError, OSError, ValueError):
+            return DeliveryReceipt(status="DELIVERY_UNKNOWN")
+        if not isinstance(result, dict):
+            return DeliveryReceipt(status="DELIVERY_UNKNOWN")
+        status = str(result.get("deliveryStatus", "")).lower()
+        remote = result.get("openMessageId") or result.get("messageId")
+        return DeliveryReceipt(
+            status="FAILED"
+            if status == "failed"
+            else "SENT"
+            if status in ("delivered", "sent", "success")
+            else "DELIVERY_UNKNOWN",
+            remote_message_id=str(remote) if remote else None,
+        )
 
     async def send_reply(self, message):
         e = message.event

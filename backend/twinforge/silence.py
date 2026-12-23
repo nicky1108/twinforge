@@ -85,6 +85,18 @@ class SilenceScheduler:
         self._pause_timers: dict[str, asyncio.TimerHandle] = {}
         self.sending = set()
         self.policy = ws.orchestration
+        self.plugins = None
+        self.reload_plugins()
+
+    def reload_plugins(self):
+        if self.plugins:
+            self.plugins.stop()
+            self.plugins = None
+        cfg = self.ws.reply_plugins
+        if cfg.material_forward.enabled or cfg.gif_reply.enabled:
+            from twinforge.reply_plugins.engine import PluginEngine
+
+            self.plugins = PluginEngine(self.ws, self.audit)
 
     def _schedule(self, key, batch):
         if batch.task:
@@ -187,6 +199,8 @@ class SilenceScheduler:
         )
 
     def cancel_conversation(self, key, reason, *, pause=None):
+        if self.plugins:
+            self.plugins.cancel(*key)
         if batch := self.pending.pop(key, None):
             self.connectors.get(key[0]).release_media(batch.events)
             if batch.task and batch.task is not asyncio.current_task():
@@ -203,12 +217,16 @@ class SilenceScheduler:
 
     def cancel_connector(self, connector_id):
         """A pending batch belongs to the transport identity that received it."""
+        if self.plugins:
+            self.plugins.cancel(connector_id)
         self.conv_buffer.clear_connector(connector_id)
         for key in list(self.pending):
             if key[0] == connector_id:
                 self.cancel_conversation(key, "CONNECTOR_DISCONNECTED")
 
     def drop_message(self, key, mid):
+        if self.plugins:
+            self.plugins.cancel(*key, mid=mid)
         if not (b := self.pending.get(key)):
             return
         for event in list(b.events):
@@ -253,6 +271,13 @@ class SilenceScheduler:
         }
 
     def is_self_reply(self, e):
+        if (
+            self.plugins
+            and e.outbound_uuid
+            and (e.is_from_owner or e.is_bot)
+            and self.audit.match_action_uuid(e)
+        ):
+            return True
         return self.audit.match_outbound_fingerprint(
             e.connector_id,
             e.conversation_id,
@@ -407,6 +432,8 @@ class SilenceScheduler:
             return done("SKIPPED", "OWNER_TAKEOVER_PAUSED", pause)
         if key in self.sending:
             return done("SKIPPED", "IN_FLIGHT")
+        if self.plugins:
+            self.plugins.cancel(*key)
         until, count = self.cooldowns.get(key, (0, 0))
         if time.monotonic() < until:
             return done("SKIPPED", "COOLDOWN")
@@ -554,10 +581,119 @@ class SilenceScheduler:
         hint = IMAGE_UNAVAILABLE if degraded else IMAGE_PARTIAL
         return reply[: 7999 - len(hint)] + " " + hint
 
+    async def approve_plugin(self, uid):
+        engine = self.plugins
+        if not engine:
+            raise ValueError("插件已关闭")
+        review = engine.take_review(uid, True)
+        turn, batch = review.turn, review.batch
+        key = turn.key
+        if key in self.pending or key in self.sending:
+            engine.log_result(turn, "CANCELLED")
+            return "CANCELLED"
+        return await self._deliver_plugin(engine, turn, batch, review.answer, approved=True)
+
+    async def _deliver_plugin(self, engine, turn, b, answer, *, approved=False):
+        from twinforge.reply_plugins.dispatcher import dispatch
+
+        ctx, plan, key = turn.ctx, turn.plan, turn.key
+        event = ctx.event
+        idem = digest("out", b.id, "1")
+        status = "CANCELLED"
+        reserved = False
+        self.sending.add(key)
+        engine.inflight[key] = turn
+
+        async def guard(recheck=True):
+            if self.plugins is not engine or turn.cancelled:
+                return False
+            if recheck:
+                try:
+                    async with asyncio.timeout(10):
+                        reason = await ctx.conn.takeover(
+                            b.events, detection_mode=turn.policy.takeover_detection_mode
+                        )
+                except (OSError, RuntimeError, ValueError):
+                    return False
+                if reason:
+                    self._takeover(key, reason)
+                    return False
+            route = self.hosting.resolve_route(key[0])
+            return (
+                route["routable"]
+                and route["agent_id"] == b.agent_id
+                and not self.pause_for(key)
+                and key not in self.pending
+                and not any(
+                    filter_decision(
+                        e, self.policy, self.audit.hash, connector_policy=self.connector_policy(key[0])
+                    ).reason
+                    for e in b.events
+                )
+                and engine.valid(turn)
+            )
+
+        def record_text(mid):
+            self.conv_buffer.record_outbound(
+                *key,
+                mid,
+                strip_reply_badge(plan.text, turn.policy, self.policy),
+                now_ms(),
+                trust_zone=event.trust_zone,
+            )
+
+        try:
+            if approved:
+                until, count = self.cooldowns.get(key, (0, 0))
+                if time.monotonic() < until or count >= self.policy.max_consecutive_auto_replies:
+                    return status
+            if plan.audit.decision == "deny" or not await guard(approved):
+                return status
+            if plan.audit.decision == "review" and not approved:
+                engine.enqueue(turn, b, answer)
+                status = "REVIEW"
+                return status
+            route = self.hosting.resolve_route(key[0])
+            meta = self._meta(event, batch=b, route=route)
+            reserved = self.audit.reserve(
+                event,
+                b.id,
+                idem,
+                answer.model_copy(update={"reply_text": plan.text, "citations": []}),
+                agent_id=b.agent_id,
+                meta=meta,
+            )
+            if not reserved:
+                return status
+            status = "DELIVERY_UNKNOWN"
+            status = await dispatch(
+                turn, answer=answer, route=route, guard=guard, record_text=record_text
+            )
+            return status
+        except Exception:  # noqa: BLE001 - Fail closed without exposing provider details or retrying a send.
+            return status
+        finally:
+            self.sending.discard(key)
+            engine.inflight.pop(key, None)
+            if reserved:
+                if not turn.cancelled and (key[0] != "simulator" or status == "DELIVERY_UNKNOWN"):
+                    count = self.cooldowns.get(key, (0, 0))[1]
+                    self.cooldowns[key] = (
+                        time.monotonic() + self.policy.cooldown_after_reply_sec,
+                        count + 1,
+                    )
+                self.audit.finish(idem, status)
+            if status != "REVIEW":
+                engine.log_result(turn, status)
+            self._decision(b, status, "AUTO_REPLY" if status == "SENT" else status)
+
     async def _run(self, key, b):
         events = b.events.copy()
         event = events[-1]
         conn = self.connectors.get(key[0])
+        engine = self.plugins
+        plugins = tuple(engine.enabled_for(key[0])) if engine else ()
+        turn = None
         prefetch = live_kb_task = ec_task = None
         b.remote_history_loaded = False
         b.quality = {}
@@ -608,9 +744,14 @@ class SilenceScheduler:
             b.stage = "silence"
             text = redact("\n".join(e.text for e in events))
             sensitive = is_sensitive_hr_topic(text)
+            offline = plugins and event.platform == "simulator"
             policy = self.ws.enterprise_context
             ec_enabled = bool(
-                self.ec_service and policy.enabled and policy.server_url and ec_query(text)
+                not offline
+                and self.ec_service
+                and policy.enabled
+                and policy.server_url
+                and ec_query(text)
             )
             generation = self.ec_service.oauth.generation if ec_enabled else None
 
@@ -638,14 +779,22 @@ class SilenceScheduler:
                     b.remote_history_loaded = True
                 conv_ctx = self._conversation(b, events, conn)
                 prefetch = asyncio.create_task(asyncio.to_thread(self._prefetch, events, conv_ctx))
-                if text.strip() and self.live_kb and any(s.enabled for s in spaces):
-                    live_kb_task = asyncio.create_task(self.live_kb.prefetch(text, event.trust_zone))
+                if not offline and text.strip() and self.live_kb and any(s.enabled for s in spaces):
+                    if "material_forward" in plugins:
+                        live_kb_task = asyncio.create_task(
+                            self.live_kb.prefetch(text, event.trust_zone, include_items=True)
+                        )
+                    else:
+                        live_kb_task = asyncio.create_task(
+                            self.live_kb.prefetch(text, event.trust_zone)
+                        )
                 elif ec_enabled and not any(e.has_images for e in events):
                     ec_task = start_ec()
             await asyncio.sleep(max(0, b.deadline - time.monotonic()))
             live_deadline = time.monotonic() + 2.0
             context = await asyncio.wait_for(prefetch, 1.5) if prefetch else {"blocks": []}
             live_text = None
+            live_items = ()
             if live_kb_task:
                 done, _ = await asyncio.wait(
                     [live_kb_task], timeout=max(0, live_deadline - time.monotonic())
@@ -654,6 +803,8 @@ class SilenceScheduler:
                     live_kb_task.cancel()
                 elif not live_kb_task.cancelled() and live_kb_task.exception() is None:
                     live_text = live_kb_task.result()
+                    if "material_forward" in plugins and isinstance(live_text, tuple):
+                        live_text, live_items = live_text
             if not await guard("silence_expire"):
                 return
             if not sensitive:
@@ -693,6 +844,7 @@ class SilenceScheduler:
                     or profile != self.ws.dingtalk.cli_profile
                 ):
                     live_text = None
+                    live_items = ()
                 if live_text:
                     blocks.append({"id": "live_kb", "layer": "live_kb", "text": live_text[:4500]})
                 ec_text = ""
@@ -733,6 +885,23 @@ class SilenceScheduler:
                     "conversation_context": conv_ctx.audit_summary(),
                     "graph_retrieval": graph_summary,
                 }
+                if plugins and not sensitive:
+                    turn = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            engine.prepare,
+                            conn,
+                            events,
+                            b.id,
+                            knowledge=self.knowledge,
+                            live_items=live_items,
+                            ec_text=ec_text,
+                            history=conv_ctx.history_search_text(),
+                            relation=graph_summary.get("style_signals", {}).get("relation_tier", ""),
+                        ),
+                        2,
+                    )
+                    if not current():
+                        return
                 request = AgentRequest(
                     trace_id=event.trace_id,
                     model_role="reply",
@@ -803,7 +972,12 @@ class SilenceScheduler:
                 b.quality["context_decision"] = decision.to_meta()
             if not current():
                 return
+            if turn and engine is not self.plugins:
+                self._decision(b, "SKIPPED", "PLUGIN_CONFIG_CHANGED")
+                return
             if decision.action != "reply":
+                if turn:
+                    b.quality["reply_plugins"] = engine.plan(turn, "", blocked="NO_REPLY")
                 b.stage = "decision"
                 self._decision(b, "SKIPPED", decision.reason_code)
                 if event.platform == "simulator":
@@ -816,6 +990,13 @@ class SilenceScheduler:
                 return
             if images and not sensitive:
                 answer.reply_text = self._image_reply(b, conn, batch, answer, text)
+            if turn:
+                b.quality["reply_plugins"] = engine.plan(
+                    turn,
+                    answer.reply_text,
+                    signals=decision.must_reply_signals,
+                    context_state=decision.context_state,
+                )
             if not await guard("pre_send"):
                 return
             current_route = self._route(event, b)
@@ -833,9 +1014,26 @@ class SilenceScheduler:
             if not self.policy.work_hours.active():
                 self._decision(b, "SKIPPED", "WORK_HOURS_OFF")
                 return
+            if (
+                turn
+                and turn.plan
+                and turn.plan.audit.plugin_id == "gif_reply"
+                and not engine.valid(turn)
+            ):
+                # A removed favorite or another conversation using the last slot
+                # during the final guard must not suppress an otherwise safe reply.
+                engine.log_result(turn, "CANCELLED")
+                turn.plan = None
             # Dispatch is deliberately outside the cancellable queue. Persist the key first.
             self.pending.pop(key)
             conn.release_media(events)
+            if turn and turn.plan:
+                if event.platform == "simulator":
+                    conn.record_decision(
+                        event.trace_id, decision.simulator_summary(conv_ctx, graph_summary)
+                    )
+                await self._deliver_plugin(engine, turn, b, answer)
+                return
             idem = digest("out", b.id, "1")
             meta = self._meta(event, batch=b, route=current_route)
             if not self.audit.reserve(event, b.id, idem, answer, agent_id=request.agent_id, meta=meta):
@@ -919,6 +1117,8 @@ class SilenceScheduler:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
     async def shutdown(self):
+        if self.plugins:
+            self.plugins.stop()
         for timer in self._pause_timers.values():
             timer.cancel()
         self._pause_timers.clear()

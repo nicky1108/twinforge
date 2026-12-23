@@ -8,6 +8,7 @@ import {
   Tags,
 } from "lucide-react";
 import { AgentIcon } from "./AgentIcon";
+import { ConnectorPlugins } from "./ReplyPlugins";
 import {
   api,
   displayName,
@@ -707,6 +708,7 @@ export default function ConnectorRuleCard({
           </details>
         )}
       </fieldset>
+      <ConnectorPlugins connector={c} />
       {children}
       {embedded && actions}
     </section>

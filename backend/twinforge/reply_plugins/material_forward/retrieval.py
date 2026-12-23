@@ -1,0 +1,197 @@
+"""Resolve reviewed resources without reading links from replies, excerpts or EC."""
+
+import re
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from twinforge.config import digest
+from twinforge.privacy import scopes
+from twinforge.storage.fts import expression, terms
+
+from ..policy import MaterialGrant
+from .history_index import SentMaterialIndex
+from .intent import restricted
+
+
+def ec_filename(block):
+    # A single plain filename can seed a separate authorized lookup for review.
+    # Reject URL/path lines entirely, even when they end in a file extension.
+    names = set()
+    for line in block[:4500].splitlines():
+        if not restricted(line) and (
+            match := re.fullmatch(
+                r"(?:[-*] |文件名[：:]\s*)?([\w -]{2,80})\.(?:pdf|pptx?|xlsx?|docx?)",
+                line.strip(),
+                re.IGNORECASE,
+            )
+        ):
+            names.add(match[1])
+    return names.pop() if len(names) == 1 else ""
+
+
+@dataclass(frozen=True)
+class MaterialCandidate:
+    title: str
+    source: str
+    source_hash: str
+    disclosure_scope: str
+    kind: str = "doc_link"
+    target_id: str = ""
+    version: str = ""
+    extension: str = ""
+    sent_at_ms: int = 0
+    owner_sent: bool = False
+    same_conversation: bool = False
+    approval: MaterialGrant | None = None
+
+    @property
+    def usage_key(self):
+        return self.source_hash
+
+
+def history_index(ctx):
+    config = ctx.ws.reply_plugins.material_forward.options.history
+    if config.enabled and (ctx.audit.folder / "sent_materials.db").exists():
+        return SentMaterialIndex(ctx.audit, ctx.account, config.backfill_days)
+
+
+def local_catalog(knowledge, query, audit):
+    match = expression(query)
+    if not match or not knowledge:
+        return
+    # Only metadata is projected from registered local sources. A reviewed
+    # mapping to a document node is required, never send a local path.
+    for row in knowledge.rows(
+        """SELECT DISTINCT c.title,c.source_id,s.disclosure_scope,st.content_hash
+           FROM chunks_fts f JOIN chunks c ON c.rowid=f.rowid
+           JOIN sources s ON s.id=c.source_id JOIN source_sync_state st
+           ON st.source_id=c.source_id AND st.doc_uri=c.doc_uri
+           WHERE chunks_fts MATCH ? LIMIT 30""",
+        ("title : (" + match + ")",),
+    ):
+        yield MaterialCandidate(
+            row["title"],
+            "local",
+            audit.hash(digest("local", row["source_id"], row["content_hash"])),
+            row["disclosure_scope"],
+            extension=Path(row["title"]).suffix.lstrip("."),
+        )
+    if not knowledge.rows("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_catalog'"):
+        return
+    for row in knowledge.rows(
+        """SELECT m.*,s.disclosure_scope FROM material_catalog m JOIN sources s ON s.id=m.source_id
+           WHERE instr(lower(title),lower(?))>0 LIMIT 30""",
+        (query,),
+    ):
+        path = Path(row["doc_uri"])
+        try:
+            stat = path.stat()
+            if path.is_symlink() or (stat.st_size, stat.st_mtime_ns) != (row["size"], row["modified"]):
+                continue
+        except OSError:
+            continue
+        fingerprint = digest(
+            "catalog", row["source_id"], row["doc_uri"], str(row["size"]), str(row["modified"])
+        )
+        yield MaterialCandidate(
+            row["title"],
+            "local",
+            audit.hash(fingerprint),
+            row["disclosure_scope"],
+            extension=path.suffix.lstrip("."),
+        )
+
+
+def candidates(ctx, topic):
+    if ctx.event.connector_id == "simulator":
+        query = set(terms(topic, query=True))
+        for item in ctx.conn.simulated_materials():
+            if query.intersection(terms(item.title)):
+                yield item
+        return
+    yield from local_catalog(ctx.knowledge, topic, ctx.audit)
+    spaces = {s.id: s for s in ctx.ws.live_knowledge_spaces if s.enabled}
+    for item in ctx.live_items:
+        space = spaces.get(item.get("space_id"))
+        node = item.get("node_id", "")
+        if (
+            not space
+            or not node
+            or item.get("extension") == "folder"
+            or (space.cli_profile and space.cli_profile != ctx.ws.dingtalk.cli_profile)
+            or restricted(item.get("excerpt", ""))
+        ):
+            continue
+        version = item.get("version", "")
+        yield MaterialCandidate(
+            item["title"],
+            "live",
+            ctx.audit.hash(digest("live", space.id, node, version)),
+            space.disclosure_scope,
+            target_id=node,
+            version=version,
+            extension=item.get("extension", ""),
+        )
+    if index := history_index(ctx):
+        for row in index.search(topic, ctx.event.conversation_id):
+            yield MaterialCandidate(
+                row["title"],
+                "history",
+                row["source_hash"],
+                "workspace_internal",
+                kind=row["kind"],
+                version=row["version"],
+                sent_at_ms=row["sent_at_ms"],
+                owner_sent=True,
+                same_conversation=True,
+            )
+
+
+def authorize(ctx, candidate):
+    if (
+        not ctx.grant
+        or not candidate.disclosure_scope
+        or candidate.disclosure_scope not in scopes(ctx.grant.zone)
+        or restricted(candidate.title + " " + candidate.version)
+        or re.search(r"[\\/:?\x00-\x1f]", candidate.title)
+    ):
+        return None
+    caps = ctx.conn.capabilities()
+    for grant in ctx.grant.materials:
+        if (
+            grant.source_hash != candidate.source_hash
+            or grant.kind != candidate.kind
+            or grant.disclosure_scope not in scopes(ctx.grant.zone)
+            or not grant.reviewed
+            or (candidate.target_id and candidate.target_id != grant.target_id)
+        ):
+            continue
+        if candidate.kind == "doc_link":
+            if not caps.supports_doc_link or not re.fullmatch("[a-zA-Z0-9_-]+", grant.target_id):
+                continue
+        elif candidate.kind == "forward_message":
+            if not (
+                caps.supports_forward_message and candidate.owner_sent and candidate.same_conversation
+            ):
+                continue
+            conv = ctx.event.conversation_id
+            if (
+                candidate.source == "history"
+                and ctx.audit.hash(digest("history", conv, grant.target_id)) != candidate.source_hash
+            ):
+                continue
+            if any(
+                chat == conv and mid == grant.target_id and reason == "RECALLED"
+                for chat, mid, _, reason in ctx.conn.signals
+            ):
+                continue
+            if candidate.source == "history" and ctx.audit.rows(
+                """SELECT 1 FROM events WHERE connector_id='dingtalk' AND conv_hash=?
+                   AND msg_hash=? AND event_kind='message_recalled' LIMIT 1""",
+                (ctx.audit.hash(conv), ctx.audit.hash(grant.target_id)),
+            ):
+                continue
+        else:
+            continue
+        return replace(candidate, approval=grant, target_id=grant.target_id)
+    return None

@@ -50,6 +50,11 @@ def _excluded(row):
     return reason.startswith(("FILTERED_", "BLOCKED_"))
 
 
+class SimulatedEvent(EventEnvelope):
+    media_outcome: str | None = None
+    relation_tier: str | None = None
+
+
 class Simulator(IMConnector):
     def __init__(self, workspace_id="default"):
         super().__init__(workspace_id)
@@ -57,6 +62,10 @@ class Simulator(IMConnector):
         self._seq = 0
         self.connected = True
         self._staged_media = {}
+        self.media_outcome = "SENT"
+        self.recipient_verified = True
+        self.material_access = True
+        self.relation_tier = "familiar_peer"
 
     def stage_images(self, images, config):
         if len(images) > config.max_images_per_message:
@@ -128,6 +137,9 @@ class Simulator(IMConnector):
 
     def capabilities(self):
         return ConnectorCapabilities(
+            supports_doc_link=True,
+            supports_forward_message=True,
+            supports_emotion=True,
             personal_identity=True,
             supports_media_download=True,
             supports_read_status=True,
@@ -154,6 +166,8 @@ class Simulator(IMConnector):
         occurred_at_ms=None,
         sender_type="user",
         message_type="text",
+        media_outcome=None,
+        relation_tier=None,
     ):
         if action != "inbound":
             sender_type, message_type = "user", "text"
@@ -172,7 +186,9 @@ class Simulator(IMConnector):
         )
         if not message_id and action in ("read", "recall") and target:
             message_id = target["message_id"]
-        return EventEnvelope(
+        return SimulatedEvent(
+            media_outcome=media_outcome,
+            relation_tier=relation_tier,
             platform="simulator",
             connector_id="simulator",
             workspace_id=self.workspace_id,
@@ -348,6 +364,116 @@ class Simulator(IMConnector):
         if first_seq is not None and owner_seq is not None:
             return owner_seq > first_seq
         return message_id in batch_ids or occurred_at_ms > min(e.occurred_at_ms for e in events)
+
+    @staticmethod
+    def simulated_materials():
+        from twinforge.reply_plugins.material_forward.retrieval import MaterialCandidate
+
+        return [
+            MaterialCandidate(
+                "产品使用手册.pdf",
+                "simulator",
+                "manual",
+                "workspace_internal",
+                "forward_message",
+                "demo-file",
+                owner_sent=True,
+                same_conversation=True,
+            ),
+            MaterialCandidate(
+                "Q4 Product Overview.pdf",
+                "simulator",
+                "overview",
+                "workspace_internal",
+                target_id="demo-overview",
+            ),
+            MaterialCandidate(
+                "产品介绍", "simulator", "intro", "workspace_internal", target_id="demo-intro"
+            ),
+            MaterialCandidate(
+                "产品方案", "simulator", "v1", "workspace_internal", target_id="demo-one", version="v1"
+            ),
+            MaterialCandidate(
+                "产品方案", "simulator", "v2", "workspace_internal", target_id="demo-two", version="v2"
+            ),
+            MaterialCandidate("产品资料（受限）", "simulator", "private", "owner_only"),
+        ]
+
+    def simulated_grant(self, event, account, audit):
+        from twinforge.reply_plugins.policy import MaterialGrant, RecipientGrant
+
+        if not self.recipient_verified:
+            return None
+        return RecipientGrant(
+            account_scope=account,
+            conversation_hash=audit.hash(event.conversation_id),
+            sender_hash=audit.hash(event.sender_id),
+            zone=event.trust_zone,
+            members_verified=True,
+            expires_at_ms=2**63 - 1,
+            materials=[
+                MaterialGrant(
+                    source_hash=item.source_hash,
+                    kind=item.kind,
+                    target_id=item.target_id,
+                    disclosure_scope="workspace_internal",
+                    reviewed=True,
+                    official=True,
+                )
+                for item in self.simulated_materials()
+                if self.material_access and item.target_id
+            ],
+        )
+
+    @staticmethod
+    def simulated_emotions():
+        from twinforge.reply_plugins.gif_reply.catalog import Emotion
+
+        return [
+            Emotion(
+                id="cheer",
+                name="开心回应",
+                emotion_id="demo-cheer",
+                media_id="demo-wave",
+                scenes=["casual_chat", "thanks", "celebration"],
+                reviewed=True,
+                enabled=True,
+            )
+        ]
+
+    def record_plugins(self, trace_id, records):
+        for row in reversed(self.history):
+            if row["trace_id"] == trace_id and row["role"] == "inbound":
+                row["plugin_decisions"] = records
+                break
+
+    def record_delivery(self, trace_id, status):
+        for row in reversed(self.history):
+            if row["trace_id"] == trace_id and row["role"] == "inbound":
+                row["plugin_delivery"] = status
+                break
+
+    async def send_action(self, action):
+        action.resolve("simulator", self.workspace_id)
+        status = action.event.media_outcome or self.media_outcome
+        if status != "SENT":
+            return DeliveryReceipt(status=status)
+        mid = f"sim-out-{action.idempotency_key[:12]}"
+        sent = now_ms()
+        self._append(
+            action.event,
+            "assistant",
+            message_id=mid,
+            time=sent,
+            occurred_at_ms=sent,
+            text="",
+            attachments=[],
+            sender_id="assistant",
+            sender_display_name="我(AI分身)",
+            message_type=action.kind,
+            media_action=action.kind,
+        )
+        return DeliveryReceipt(status="SENT", remote_message_id=mid)
 
     async def send_reply(self, message):
         msg_id = f"sim-out-{message.idempotency_key[:12]}"

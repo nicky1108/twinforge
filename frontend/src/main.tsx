@@ -15,6 +15,7 @@ import {
   Network,
   PanelLeft,
   Plus,
+  Puzzle,
   Radio,
   RefreshCw,
   Server,
@@ -38,6 +39,7 @@ import Simulator from "./Simulator";
 import Agents from "./Agents";
 import Graph from "./Graph";
 import Knowledge from "./Knowledge";
+import ReplyPlugins from "./ReplyPlugins";
 import "./style.css";
 import "./agents/extensions.css";
 
@@ -82,6 +84,13 @@ const navigation = [
     name: "知识源",
     Icon: Database,
     Page: Knowledge,
+    group: "上下文与扩展",
+  },
+  {
+    id: "reply-plugins",
+    name: "回复插件",
+    Icon: Puzzle,
+    Page: ReplyPlugins,
     group: "上下文与扩展",
   },
 ] as const;

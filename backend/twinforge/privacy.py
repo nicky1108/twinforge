@@ -5,6 +5,8 @@ import re
 
 PRIVATE_CONFIG_FILES = frozenset(
     {
+        "reply_grants.json",
+        "reply_emotions.json",
         "mcp_secrets.enc.json",
         "mcp_secrets.key",
         "ma_token.enc",

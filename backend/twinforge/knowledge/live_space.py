@@ -229,8 +229,14 @@ def _document(row, space):
     ext = _field(row, "extension", "fileExtension", "ext", "fileType").lower().lstrip(".")
     if row.get("isFolder") or _field(row, "type", "nodeType").lower() in ("folder", "directory"):
         ext = "folder"
+    version = _field(row, "version", "revision")
     return {
         "space_id": space.id,
+        **(
+            {"version": version}
+            if re.fullmatch(r"[\w.-]{1,32}", version) and _redacted(version) == version
+            else {}
+        ),
         "space_name": space.name,
         "node_id": node,
         "title": _redacted(title)[:300],
@@ -350,8 +356,10 @@ class LiveKnowledgeService:
     def __init__(self, ws: Workspace):
         self.ws = ws
 
-    async def prefetch(self, text, zone):
+    async def prefetch(self, text, zone, *, include_items=False):
         result = await self.search(text, zone=zone, bypass_trigger=False)
+        if include_items:
+            return result["formatted_block"] or None, result["items"]
         return result["formatted_block"] or None
 
     async def search(

@@ -1725,3 +1725,55 @@ test("过滤场景直接发送五种类型组合，气泡与追踪一致", () =>
     "CUSTOM_SENDER", "CUSTOM_MESSAGE_TYPE", "CUSTOM_TEXT"])
     assert.match(reasons["FILTERED_" + code], /[\u4e00-\u9fff]/);
 });
+
+const { PluginCard, DecisionLine, MaterialIndex, EmotionCard, ConnectorPlugins } =
+  await vite.ssrLoadModule("/src/ReplyPlugins.tsx");
+
+test("回复插件导航、通道开关与安全预设", () => {
+  const main = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
+  assert.match(main, /id: "reply-plugins",\s*name: "回复插件".*?group: "上下文与扩展"/s);
+  assert.equal(parseHash("#reply-plugins").route, "reply-plugins");
+  const scopes = {
+    dingtalk: { enabled: true, internal_dm: "auto", internal_group: "review" },
+    simulator: { enabled: true, internal_dm: "auto", internal_group: "review" },
+  };
+  const card = (id, options) => render(PluginCard, {
+    id, config: { enabled: false, mode: "shadow", scopes, options }, save() {},
+  });
+  const material = card("material_forward", {
+    history: { backfill_days: 30 }, auto_actions: ["doc_link", "forward_message"],
+  });
+  assert.match(material, /材料检索转发.*已关闭.*aria-checked="false".*value="shadow" selected/s);
+  assert.match(material, /文档链接、转发原文件.*未核验一律禁止.*30 天.*仅存元数据/s);
+  assert.match(material, /内部单聊.*内部群聊.*外部.*钉钉 dws.*value="review" selected.*本地模拟器.*飞书/s);
+  const gif = card("gif_reply", {
+    probability: 0.25, allow_gif_only: true, daily_cap: 3, cooldown_hours: 6, dedup_days: 7,
+  });
+  assert.match(gif, /熟人内部单聊.*25%.*关闭分身标签后才可仅发表情.*6 小时.*3 次.*7 天/s);
+  assert.doesNotMatch(gif, /value="review"/);
+  const rules = render(ConnectorPlugins, { connector: channel("feishu") });
+  assert.match(rules, /回复插件.*普通文字代回.*材料检索转发.*GIF 表情回复/s);
+  assert.equal(rules.match(/role="switch"/g).length, 2);
+});
+
+test("材料清理与表情审核状态不会输出平台标识", () => {
+  const stats = { total: 4, account_bound: true, backfill_days: 30, enabled: true };
+  assert.match(render(MaterialIndex, { stats }), /材料索引 · 4 条.*清空索引.*单次授权同步/s);
+  const item = {
+    name: "鼓掌", tags: ["认可"], scenes: ["celebration"], emotion: "开心",
+    intensity: 2, weight: 1, reviewed: true, enabled: true, bound: true, media_id: "demo-private",
+  };
+  const card = render(EmotionCard, { item });
+  assert.match(card, /鼓掌.*已启用.*强度 2.*权重 1.*庆祝.*认可.*编辑.*删除/s);
+  assert.doesNotMatch(card, /demo-private/);
+  assert.match(render(EmotionCard, { item: { ...item, reviewed: false } }), /待审核/);
+});
+
+test("模拟器展示插件命中、过滤和表情选择", () => {
+  const item = { plugin_id: "material_forward", mode: "shadow", decision: "review",
+    reason: "AMBIGUOUS", delivery_kind: "doc_link", candidate_count: 4, filtered_count: 2,
+    eligible_count: 2, top_score: 90 };
+  assert.match(render(DecisionLine, { item }), /影子模式.*待确认.*命中 4.*过滤 2.*可用 2.*90 分/s);
+  assert.match(render(DecisionLine, { item: { ...item, plugin_id: "gif_reply", decision: "text_then_gif",
+    delivery_kind: "emotion", reason: "SELECTED" } }), /文字后追加表情.*收藏表情.*已选中/s);
+});

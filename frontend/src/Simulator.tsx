@@ -32,6 +32,11 @@ import {
 } from "./ui";
 
 import { ConnectorConfigModal } from "./ConnectorConfigModal";
+import {
+  DecisionLine,
+  pluginReasons,
+  type PluginDecision,
+} from "./ReplyPlugins";
 import { formatPauseDuration, resume } from "./ConnectorRuleCard";
 import { AgentIcon } from "./AgentIcon";
 import { TraceModal, tierNames, reasons } from "./Dashboard";
@@ -184,6 +189,9 @@ type History = {
     is_seed?: boolean;
     recalled?: boolean;
     decision_summary?: DecisionSummary;
+    plugin_decisions?: PluginDecision[];
+    plugin_delivery?: string;
+    media_action?: "forward_message" | "emotion";
     attachments?: Attachment[];
     agent_id?: string;
     agent_name?: string;
@@ -275,6 +283,7 @@ export function SimulatorPanel({
   const { binding, reply_policy: policy } = simulator;
   const [configOpen, setConfigOpen] = useState(false);
   const [types, setTypes] = useState(ordinary);
+  const [outcome, setOutcome] = useState("SENT");
   const [seed, setSeed] = useState(seedText);
   const [traceId, view] = useState("");
   function refreshAll() {
@@ -416,7 +425,17 @@ export function SimulatorPanel({
       }>("simulator/" + action, "POST", {
         ...conversation,
         message_id: target?.message_id,
-        ...(action === "inbound" ? attributes : {}),
+        ...(action === "inbound"
+          ? {
+              ...attributes,
+              media_outcome: outcome,
+              relation_tier: {
+                peer: "familiar_peer",
+                manager: "superior",
+                client: "external_client",
+              }[persona],
+            }
+          : {}),
         sender_display_name:
           action === "inbound" ? personas[persona].name : undefined,
         text: content,
@@ -667,11 +686,27 @@ export function SimulatorPanel({
                     </small>
                     <div className="bubble">
                       {m.role === "inbound" && group ? "@我 " : ""}
-                      {m.recalled ? "已撤回" : m.text}
+                      {m.recalled
+                        ? "已撤回"
+                        : m.media_action === "emotion"
+                          ? "模拟 GIF · 开心回应"
+                          : m.media_action === "forward_message"
+                            ? "模拟转发 · 产品使用手册.pdf"
+                            : m.text}
                       {!m.recalled && (
                         <AttachmentBadges items={m.attachments} />
                       )}
                     </div>
+                    {!m.recalled &&
+                      m.plugin_decisions?.map((item) => (
+                        <DecisionLine key={item.plugin_id} item={item} />
+                      ))}
+                    {!m.recalled && m.plugin_delivery && (
+                      <small>
+                        插件投递 ·{" "}
+                        {pluginReasons[m.plugin_delivery] || m.plugin_delivery}
+                      </small>
+                    )}
                     {m.takeover_result?.reason === "OWNER_TAKEOVER_PAUSED" && (
                       <small>接管暂停中 · 已跳过代回</small>
                     )}
@@ -723,6 +758,32 @@ export function SimulatorPanel({
             )}
           </div>
           <div className="composer">
+            <details className="sim-plugin">
+              <summary>回复插件演练</summary>
+              <div className="row wrap">
+                <a href="#reply-plugins">配置插件</a>
+                {["产品使用手册发我一下", "产品方案发我", "哈哈太棒了"].map(
+                  (t) => (
+                    <button
+                      key={t}
+                      disabled={busy}
+                      onClick={() => act("inbound", t)}
+                    >
+                      {t}
+                    </button>
+                  ),
+                )}
+                <select
+                  aria-label="模拟媒体投递"
+                  value={outcome}
+                  onChange={(e) => setOutcome(e.target.value)}
+                >
+                  <option value="SENT">媒体送达</option>
+                  <option value="FAILED">媒体失败</option>
+                  <option value="DELIVERY_UNKNOWN">投递未知</option>
+                </select>
+              </div>
+            </details>
             <div className="row presets">
               {["星桥计划进展如何？", "周三谁参加评审？"].map((t) => (
                 <button

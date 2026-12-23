@@ -70,7 +70,7 @@ class Runtime:
             ws.vault_path, settings_home=settings.home, allow_sample=True, must_exist=True
         )
         self.graph = self._context_engine(ws.vault_path)
-        self.knowledge = KnowledgeIndex(self.folder / "knowledge.db")
+        self.knowledge = KnowledgeIndex(self.folder / "knowledge.db", plugins=lambda: ws.reply_plugins)
         self.live_kb = LiveKnowledgeService(ws)
         self._knowledge_config_lock = asyncio.Lock()
         self.ec_secrets = ECSecretStore(self.folder)
@@ -228,19 +228,63 @@ class Runtime:
             {**prev.model_dump(), **changes, "legacy_reply_badges": legacy}
         )
 
-    def save_workspace(self, **changes):
+    def save_workspace(self, *, plugin_update=None, **changes):
         # Trust is edited only in YAML. Keep pending edits on disk without granting
         # a running connector new access before the workspace is restarted.
         try:
             stored = self.settings.load(self.ws.workspace_id)
         except (ValueError, yaml.YAMLError):
             raise ValueError("工作区配置无效，请检查 workspace.yaml") from None
+        if plugin_update:
+            # Apply just the submitted delta, preserving offline edits to other settings.
+            stored.reply_plugins = plugin_update(stored.reply_plugins)
+            self.settings.save(stored)
+            return
         for cid in ("dingtalk", "feishu"):
             config = changes.get(cid, getattr(self.ws, cid))
             internal = getattr(stored, cid).internal
             if config.internal != internal:
                 changes[cid] = config.model_copy(update={"internal": internal})
+        changes.setdefault("reply_plugins", stored.reply_plugins)
         self.settings.save(self.ws.model_copy(update=changes))
+
+    async def update_reply_plugin(self, plugin_id, changes):
+        from twinforge.reply_plugins.registry import BUILTINS
+
+        if plugin_id not in BUILTINS:
+            raise ValueError("未知回复插件")
+
+        def merge(current, patch):
+            return {
+                **current,
+                **{
+                    key: merge(current[key], value)
+                    if isinstance(current.get(key), dict) and isinstance(value, dict)
+                    else value
+                    for key, value in patch.items()
+                },
+            }
+
+        def updated(config):
+            old = getattr(config, plugin_id)
+            new = type(old).model_validate(merge(old.model_dump(), changes))
+            return config.model_copy(update={plugin_id: new})
+
+        async with self._policy_config_lock:
+            # Merge the same delta independently. Unrelated pending YAML edits
+            # remain on disk and never elevate the running connector or plugin.
+            active = updated(self.ws.reply_plugins)
+            self.save_workspace(plugin_update=updated)
+            self.ws.reply_plugins = active
+            self.scheduler.reload_plugins()
+            self.publish(
+                {
+                    "type": "reply_plugin_updated",
+                    "plugin_id": plugin_id,
+                    "twin_id": self.ws.workspace_id,
+                }
+            )
+            return getattr(active, plugin_id)
 
     def _save_policies(self, ids, changes, *, broadcast=False):
         updates = {}

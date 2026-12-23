@@ -92,9 +92,9 @@ class OnlineAdapter:
 ONLINE = {k: OnlineAdapter(k) for k in ("dingtalk_doc", "feishu_doc", "web_page", "note")}
 
 
-def documents(path):
+def documents(path, extensions=EXTENSIONS):
     if path.is_file():
-        if path.suffix.lower() in EXTENSIONS and not path.name.startswith("."):
+        if path.suffix.lower() in extensions and not path.name.startswith("."):
             yield path
         return
     rules = []
@@ -118,7 +118,7 @@ def documents(path):
 
         dirs[:] = [d for d in dirs if accepted(d, True)]
         for file in sorted(files):
-            if accepted(file) and Path(file).suffix.lower() in EXTENSIONS:
+            if accepted(file) and Path(file).suffix.lower() in extensions:
                 yield base / file
 
 
@@ -136,8 +136,9 @@ def split(text, size=700, overlap=100):
 
 
 class KnowledgeIndex(Database):
-    def __init__(self, path):
+    def __init__(self, path, *, plugins=None):
         super().__init__(path, SCHEMA)
+        self.plugins = plugins
 
     def list(self):
         return self.rows("""SELECT s.*, count(distinct c.doc_uri) files,count(c.chunk_id) chunks
@@ -184,7 +185,23 @@ class KnowledgeIndex(Database):
             )
             if root.is_symlink():
                 raise ValueError("知识源路径已变化")
-            for path in documents(root):
+            extensions = EXTENSIONS
+            if self.plugins and self.plugins().material_forward.enabled:
+                # Extend an explicit source sync with filenames only. Binary
+                # content never enters the chunk index or an agent prompt.
+                extensions = extensions | {".pdf", ".ppt", ".pptx", ".doc", ".docx", ".xls", ".xlsx"}
+                db.execute("""CREATE TABLE IF NOT EXISTS material_catalog(
+                    source_id TEXT REFERENCES sources(id) ON DELETE CASCADE,
+                    doc_uri TEXT,title TEXT,size INTEGER,modified INTEGER)""")
+                db.execute("DELETE FROM material_catalog WHERE source_id=?", (uid,))
+            for path in documents(root, extensions):
+                if path.suffix.lower() not in EXTENSIONS:
+                    stat = path.stat()
+                    db.execute(
+                        "INSERT INTO material_catalog VALUES(?,?,?,?,?)",
+                        (uid, str(path), redact(path.name), stat.st_size, stat.st_mtime_ns),
+                    )
+                    continue
                 if path.name.casefold() in PRIVATE_CONFIG_FILES or (
                     path.name == "workspace.yaml" and path.parent.parent.name == "workspaces"
                 ):

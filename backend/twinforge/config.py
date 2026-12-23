@@ -6,6 +6,7 @@ import re
 import secrets
 import unicodedata
 from datetime import datetime, time
+from enum import StrEnum
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Annotated, Literal
@@ -908,7 +909,83 @@ class SimulatorConfig(Config):
     )
 
 
+class ReplyPluginMode(StrEnum):
+    DRY_RUN = "dry_run"
+    SHADOW = "shadow"
+    LIVE = "live"
+
+
+class PluginScope(Config):
+    enabled: bool = True
+    internal_dm: Literal["auto", "review", "deny"] = "deny"
+    internal_group: Literal["review", "deny"] = "deny"
+    owner_self: Literal["deny"] = "deny"
+    external: Literal["deny"] = "deny"
+
+
+def _plugin_scopes(group):
+    return {
+        "dingtalk": PluginScope(internal_dm="auto", internal_group=group),
+        "simulator": PluginScope(internal_dm="auto", internal_group=group),
+        "feishu": PluginScope(enabled=False),
+    }
+
+
+class MaterialHistoryOptions(Config):
+    enabled: bool = True
+    backfill_days: int = Field(30, ge=1, le=30)
+    metadata_only: Literal[True] = True
+
+
+class MaterialOptions(Config):
+    history: MaterialHistoryOptions = MaterialHistoryOptions()
+    auto_actions: list[Literal["doc_link", "forward_message"]] = ["doc_link", "forward_message"]
+    min_auto_score: int = Field(85, ge=85, le=100)
+    min_score_gap: int = Field(15, ge=15, le=100)
+    confirmation_ttl_sec: int = Field(300, ge=1, le=300)
+    cooldown_seconds: int = Field(600, ge=0)
+    daily_cap: int = Field(10, ge=1)
+
+
+class GifOptions(Config):
+    probability: float = Field(0.25, ge=0, le=1)
+    relation_tiers: list[Literal["familiar_peer", "internal_general"]] = ["familiar_peer"]
+    allow_gif_only: bool = True
+    cooldown_hours: int = Field(6, ge=1)
+    daily_cap: int = Field(3, ge=1)
+    dedup_days: int = Field(7, ge=1)
+    max_media_actions: Literal[1] = 1
+
+
+class PluginConfig(Config):
+    enabled: bool = False
+    mode: ReplyPluginMode = ReplyPluginMode.SHADOW
+
+
+class MaterialForwardConfig(PluginConfig):
+    scopes: dict[Target, PluginScope] = _plugin_scopes("review")
+    options: MaterialOptions = MaterialOptions()
+
+
+class GifReplyConfig(PluginConfig):
+    scopes: dict[Target, PluginScope] = _plugin_scopes("deny")
+    options: GifOptions = GifOptions()
+
+    @field_validator("scopes")
+    @classmethod
+    def dm_only(cls, scopes):
+        if any(s.internal_group != "deny" or s.internal_dm == "review" for s in scopes.values()):
+            raise ValueError("表情仅支持单聊自动回复或禁用")
+        return scopes
+
+
+class ReplyPlugins(Config):
+    material_forward: MaterialForwardConfig = MaterialForwardConfig()
+    gif_reply: GifReplyConfig = GifReplyConfig()
+
+
 class Workspace(Config):
+    reply_plugins: ReplyPlugins = Field(default_factory=ReplyPlugins)
     media: MediaConfig = MediaConfig()
     workspace_id: Slug = "default"
     display_name: str = "默认工作区"

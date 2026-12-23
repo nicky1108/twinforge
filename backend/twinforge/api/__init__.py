@@ -55,7 +55,7 @@ from twinforge.registry import Entry, ProjectionCompiler, Scope
 from twinforge.runtime import Runtime
 from twinforge.storage import AUDIT_TABLES, HostingError, now_ms, pagination_meta
 
-from . import extensions
+from . import extensions, reply_plugins
 
 
 def resolve_pagination(
@@ -113,6 +113,10 @@ class SimulatorSeedRequest(SimulatorConversation):
 
 
 class Simulation(SimulatorConversation):
+    media_outcome: Literal["SENT", "FAILED", "DELIVERY_UNKNOWN"] | None = None
+    relation_tier: (
+        Literal["familiar_peer", "internal_general", "superior", "external_client", "unknown"] | None
+    ) = None
     sender_type: Literal["user", "bot", "digital_employee", "app", "system", "assistant", "unknown"] = (
         "user"
     )
@@ -416,6 +420,7 @@ def create_app(home: Path | None = None):
     Local = Annotated[Runtime, Depends(select)]
 
     extensions.mount(app, Local, _callback_page)
+    reply_plugins.mount(app, Local)
 
     @app.get("/api/workspaces")
     async def workspaces():
