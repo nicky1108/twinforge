@@ -122,7 +122,9 @@ def mount(app, Local):
         for pid in BUILTINS:
             config = getattr(ws.reply_plugins, pid)
             config.enabled, config.mode = True, Mode.DRY_RUN
-        sim = Simulator(ws.workspace_id)
+        sim = Simulator(
+            ws.workspace_id, material_search=r.connectors.get("dingtalk").search_material_metadata
+        )
         sim.recipient_verified = body.verified
         sim.material_access = body.material_access
         sim.relation_tier = body.relation
@@ -133,7 +135,9 @@ def mount(app, Local):
         )
         engine = PluginEngine(ws, r.audit)
         try:
-            turn = engine.prepare(sim, [event], body.batch_id, preview=True)
+            turn = await engine.prepare_async(
+                sim, [event], body.batch_id, knowledge=r.knowledge, live_kb=r.live_kb, preview=True
+            )
             return {
                 "decisions": engine.plan(turn, body.reply, blocked="NO_REPLY" if body.no_reply else "")
             }

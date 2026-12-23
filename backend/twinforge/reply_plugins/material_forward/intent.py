@@ -6,15 +6,18 @@ from dataclasses import dataclass
 from twinforge.knowledge.guard import is_sensitive_hr_topic
 from twinforge.privacy import redact
 
+_FORMATS = r"pdf|pptx?|xlsx?|docx?"
 _KIND = re.compile(
-    r"文档|手册|材料|资料|原件|文件|表格|演示稿|报告|方案|链接|下载地址|说明书|PDF|PPTX?|XLSX?|DOCX?|document|file|link",
+    r"文档|手册|材料|资料|原件|原?文件|表格|演示稿|报告|方案|链接|下载地址|说明书|"
+    rf"(?<![a-z])(?:{_FORMATS}|document|file|link)(?![a-z])",
     re.IGNORECASE,
 )
-_FORMAT = re.compile(r"pdf|pptx?|xlsx?|docx?", re.IGNORECASE)
+_FORMAT = re.compile(rf"(?<![a-z])(?:{_FORMATS})(?![a-z])", re.IGNORECASE)
 _VERSION = re.compile(r"最新版?|正式版?|演示版|草稿版?|v\d+(?:\.\d+)*", re.IGNORECASE)
 _TIME = re.compile(r"上次|之前|刚才|昨天|上周|上个月|\d+月")
 _SEND = re.compile(
-    r"再?[发转](?:送|发)?(?:给)?(?:我|一下|下|一份|一遍|过来|来|个)|重发|给(?:我|个)|发给|转给|转发|提供|send|share|forward|resend",
+    r"再?[发转](?:送|发)?(?:给)?(?:我下(?=\W|$)|我|一下|下|一份|一遍|过来|来|个)|"
+    r"重发|给(?:我|个)|发给|转给|转发|提供|send|share|forward|resend",
     re.IGNORECASE,
 )
 _CROSS = re.compile(
@@ -32,6 +35,10 @@ _RESTRICTED = re.compile(
 
 def restricted(text):
     return bool(redact(text) != text or is_sensitive_hr_topic(text) or _RESTRICTED.search(text))
+
+
+def strip_kinds(text):
+    return _KIND.sub("", text)
 
 
 @dataclass(frozen=True)
@@ -82,22 +89,21 @@ def detect_intent(text, *, group=False, addressed=True, history=""):
         if re.search("转发|原件|原文件|forward", text, re.IGNORECASE)
         else ""
     )
-    topic = _TIME.sub("", _VERSION.sub("", _FORMAT.sub("", text)))
+    topic = _TIME.sub("", _VERSION.sub("", strip_kinds(text)))
     topic = _SEND.sub("", topic)
     topic = re.sub(
         r"麻烦|能不能|可不可以|有没有|方便|请|帮忙|帮我|给我|一下|一份|那份|这份|那个|这个|"
-        r"再|把|的|吗|呢|呀|吧|版|有|个|原文件|原件|文件|文档|材料|资料|链接|下载地址|"
-        r"\b(?:me|please|the|a|file|document|link)\b",
+        r"再|把|的|吗|呢|呀|吧|版|有|个|\b(?:me|please|the|a)\b",
         "",
         topic,
         flags=re.IGNORECASE,
     )
-    topic = re.sub(r"[^\w ]+", "", topic).strip()
+    topic = " ".join(re.sub(r"[^\w ]+", "", topic).split())
     if not topic and previous and history and not restricted(history):
         # Resolve only a single unambiguous filename, never an ID or a URL.
         names = set(re.findall(r"([\w-]{2,60})\.(?:pdf|pptx?|xlsx?|docx?)\b", history, re.IGNORECASE))
         if len(names) == 1:
-            topic = names.pop()
+            topic = strip_kinds(names.pop()).strip()
     return MaterialIntent(
         topic,
         kind[0] if kind else "",

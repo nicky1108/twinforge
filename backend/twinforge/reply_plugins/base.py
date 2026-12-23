@@ -119,12 +119,14 @@ class ReplyContext:
     must_reply: tuple = ()
     material_request: bool = False
     context_state: str = "unknown"
+    dws_items: tuple[dict, ...] | None = field(default=None, repr=False)
 
 
 class ReplyPlugin(Protocol):
     manifest: Manifest
 
     def start(self) -> None: ...
+    async def prefetch(self, ctx: ReplyContext, live_kb) -> None: ...
     def prepare(self, ctx: ReplyContext) -> Any: ...
     def plan(self, ctx: ReplyContext, evidence: Any) -> ReplyPlan: ...
     def valid(self, ctx: ReplyContext, plan: ReplyPlan) -> bool: ...
@@ -133,6 +135,9 @@ class ReplyPlugin(Protocol):
 
 class StatelessPlugin:
     def start(self):
+        pass
+
+    async def prefetch(self, ctx, live_kb):
         pass
 
     def stop(self):

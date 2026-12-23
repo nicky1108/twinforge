@@ -57,8 +57,9 @@ class SimulatedEvent(EventEnvelope):
 
 
 class Simulator(IMConnector):
-    def __init__(self, workspace_id="default"):
+    def __init__(self, workspace_id="default", *, material_search=None):
         super().__init__(workspace_id)
+        self._material_search = material_search
         self.history = deque(maxlen=500)
         self._seq = 0
         self.connected = True
@@ -370,6 +371,12 @@ class Simulator(IMConnector):
         if first_seq is not None and owner_seq is not None:
             return owner_seq > first_seq
         return message_id in batch_ids or occurred_at_ms > min(e.occurred_at_ms for e in events)
+
+    def search_material_metadata(self, query: str, *, limit=8) -> list[dict]:
+        # Only the read-only search is injected. Delivery always stays in this simulator.
+        if not self._material_search or not self.material_access:
+            return []
+        return self._material_search(query, limit=limit)
 
     @staticmethod
     def simulated_materials():

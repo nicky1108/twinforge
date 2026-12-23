@@ -5,12 +5,13 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from twinforge.config import digest
+from twinforge.connectors.simulator import Simulator
 from twinforge.privacy import scopes
 from twinforge.storage.fts import expression, terms
 
-from ..policy import MaterialGrant
-from .history_index import SentMaterialIndex
-from .intent import restricted
+from ..policy import MaterialGrant, account_scope
+from .history_index import search_history
+from .intent import restricted, strip_kinds
 
 
 def ec_filename(block):
@@ -26,7 +27,7 @@ def ec_filename(block):
             )
         ):
             names.add(match[1])
-    return names.pop() if len(names) == 1 else ""
+    return strip_kinds(names.pop()).strip() if len(names) == 1 else ""
 
 
 @dataclass(frozen=True)
@@ -49,10 +50,15 @@ class MaterialCandidate:
         return self.source_hash
 
 
-def history_index(ctx):
+def _history(ctx, topic):
     config = ctx.ws.reply_plugins.material_forward.options.history
-    if config.enabled and (ctx.audit.folder / "sent_materials.db").exists():
-        return SentMaterialIndex(ctx.audit, ctx.account, config.backfill_days)
+    if not config.enabled:
+        return []
+    account = ctx.account
+    if ctx.event.connector_id == "simulator":
+        # Look up the configured account's index, still limited to this conversation.
+        account = account_scope(ctx.ws, ctx.audit) or account
+    return search_history(ctx.audit, account, config.backfill_days, topic, ctx.event.conversation_id)
 
 
 def local_catalog(knowledge, query, audit):
@@ -103,12 +109,6 @@ def local_catalog(knowledge, query, audit):
 
 
 def candidates(ctx, topic):
-    if ctx.event.connector_id == "simulator":
-        query = set(terms(topic, query=True))
-        for item in ctx.conn.simulated_materials():
-            if query.intersection(terms(item.title)):
-                yield item
-        return
     yield from local_catalog(ctx.knowledge, topic, ctx.audit)
     spaces = {s.id: s for s in ctx.ws.live_knowledge_spaces if s.enabled}
     for item in ctx.live_items:
@@ -132,19 +132,44 @@ def candidates(ctx, topic):
             version=version,
             extension=item.get("extension", ""),
         )
-    if index := history_index(ctx):
-        for row in index.search(topic, ctx.event.conversation_id):
-            yield MaterialCandidate(
-                row["title"],
-                "history",
-                row["source_hash"],
-                "workspace_internal",
-                kind=row["kind"],
-                version=row["version"],
-                sent_at_ms=row["sent_at_ms"],
-                owner_sent=True,
-                same_conversation=True,
-            )
+    for row in _history(ctx, topic):
+        yield MaterialCandidate(
+            row["title"],
+            "history",
+            row["source_hash"],
+            "workspace_internal",
+            kind=row["kind"],
+            version=row["version"],
+            sent_at_ms=row["sent_at_ms"],
+            owner_sent=True,
+            same_conversation=True,
+        )
+    # Keep the same metadata snapshot for reauthorization at dispatch, as for live_items.
+    if ctx.dws_items is None:
+        ctx.dws_items = tuple(ctx.conn.search_material_metadata(topic))
+    seen = set()
+    for item in ctx.dws_items:
+        node, title = item["node_id"], item["title"]
+        # Both searches can return the very same metadata and grant identity.
+        # Distinct grants (including live spaces) stay separate until authorization.
+        fingerprint = ctx.audit.hash(digest("dws", node, title))
+        extension = item.get("extension") or item.get("doc_type", "")
+        if (fingerprint, extension) in seen:
+            continue
+        seen.add((fingerprint, extension))
+        yield MaterialCandidate(
+            title,
+            item["source"],
+            fingerprint,
+            "workspace_internal",
+            target_id=node,
+            extension=extension,
+        )
+    if ctx.event.connector_id == "simulator":
+        query = set(terms(topic, query=True))
+        for item in ctx.conn.simulated_materials():
+            if query.intersection(terms(item.title)):
+                yield item
 
 
 def authorize(ctx, candidate):
@@ -157,6 +182,27 @@ def authorize(ctx, candidate):
     ):
         return None
     caps = ctx.conn.capabilities()
+    if (
+        ctx.event.connector_id == "simulator"
+        and isinstance(ctx.conn, Simulator)
+        and ctx.conn.material_access
+        and candidate.source in ("live", "dws_doc", "dws_drive")
+        and candidate.disclosure_scope == "workspace_internal"
+        and candidate.kind == "doc_link"
+        and caps.supports_doc_link
+        and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}", candidate.target_id)
+    ):
+        # Turn-local preview only. Search visibility never establishes official status.
+        return replace(
+            candidate,
+            approval=MaterialGrant(
+                source_hash=candidate.source_hash,
+                kind=candidate.kind,
+                target_id=candidate.target_id,
+                disclosure_scope=candidate.disclosure_scope,
+                reviewed=True,
+            ),
+        )
     for grant in ctx.grant.materials:
         if (
             grant.source_hash != candidate.source_hash

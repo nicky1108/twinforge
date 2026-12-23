@@ -2,7 +2,9 @@ import re
 from pathlib import Path
 
 from twinforge.storage import now_ms
+from twinforge.storage.fts import terms
 
+from .intent import strip_kinds
 from .retrieval import authorize
 
 
@@ -10,14 +12,20 @@ def normalized(text):
     return re.sub(r"[\W_]+", "", text.casefold())
 
 
+def _overlap(topic, title):
+    # Four adjacent characters or at least two thirds of the query's words/CJK bigrams.
+    core, name = normalized(topic), normalized(title)
+    if len(core) < 4:
+        return False
+    if any(name[i : i + 4] in core for i in range(len(name) - 3)):
+        return True
+    tokens = set(terms(topic, query=True))
+    common = tokens.intersection(terms(title, query=True))
+    return len(common) >= 2 and len(common) * 3 >= len(tokens) * 2
+
+
 def score(intent, item):
-    topic = normalized(intent.topic)
-    title = normalized(
-        re.sub(
-            r"(?:最新版|正式版|演示版|v\d+(?:\.\d+)*)", "", Path(item.title).stem, flags=re.IGNORECASE
-        )
-    )
-    if not topic or not title or not item.approval:
+    if not item.approval:
         return 0
     if intent.delivery_preference and intent.delivery_preference != item.kind:
         return 0
@@ -35,25 +43,39 @@ def score(intent, item):
         and intent.version.casefold() != item.version.casefold()
     ):
         return 0
-    exact = topic == title
-    if not exact and (len(topic) < 2 or topic not in title):
+    query = strip_kinds(intent.topic)
+    stem = re.sub(
+        r"(?:最新版|正式版|演示版|v\d+(?:\.\d+)*)", "", Path(item.title).stem, flags=re.IGNORECASE
+    )
+    name = strip_kinds(stem)
+    topic, title = normalized(query), normalized(name)
+    if not topic or not title:
         return 0
-    # Exact title, compatible type/version, authority/freshness, sent before,
-    # same conversation and matching delivery scene. Partial names need review.
+    exact = topic == title
+    contained = len(topic) >= 2 and topic in title
+    if not exact and not contained and not _overlap(query, name):
+        return 0
+    # Only award type and provenance bonuses after matching the core topic.
+    kind_match = bool(intent.material_type and intent.material_type.casefold() in item.title.casefold())
     recent = item.sent_at_ms >= now_ms() - 7 * 86_400_000
-    value = (45 if exact else 28) + 20 + (15 if official else 7 if recent else 0)
+    value = 65 if exact else 62 if contained else 60
+    value += 15 if official else 7 if recent else 0
+    value += 5 * kind_match
     value += 10 * item.owner_sent + 10 * item.same_conversation
     value += 5 if item.kind == "doc_link" or item.same_conversation else 0
     needs_version = intent.version in ("最新", "最新版") and not official
-    return min(100 if exact and not needs_version else 84, value)
+    precise = exact or (contained and len(topic) >= 4 and official and kind_match)
+    return min(100 if precise and not needs_version else 84, value)
 
 
 def rank(ctx, intent, found):
     allowed = [a for item in found if (a := authorize(ctx, item))]
     unique = {}
     for item in allowed:
-        key = (item.kind, item.target_id, item.version)
+        # A node can surface via several sources. Never let an unapproved
+        # occurrence hide an independently authorized one.
+        key = (item.kind, item.target_id or item.source_hash)
         value = score(intent, item)
-        if key not in unique or unique[key][0] < value:
+        if value and (key not in unique or unique[key][0] < value):
             unique[key] = (value, item)
     return sorted(unique.values(), key=lambda pair: -pair[0]), len(found) - len(allowed)

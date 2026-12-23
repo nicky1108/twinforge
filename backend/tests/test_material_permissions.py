@@ -1,6 +1,6 @@
 import json
 from dataclasses import replace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from twinforge.config import LiveKnowledgeSpace, digest
@@ -54,6 +54,45 @@ async def test_platform_internal_is_insufficient(ding):
         assert not engine.prepare(conn, [event.model_copy(update=changes)], "deny").ctx.grant
     r.ws.dingtalk.cli_profile = "different"
     assert not engine.prepare(conn, [event], "none").ctx.grant
+
+
+async def test_global_search_requires_recipient_and_node_grants(ding):
+    r, conn, event, grant = ding
+    event.blocks[0].text = "星河云仓的方案发我下"
+    title = "星河云仓科技方案"
+    hit = {"source": "dws_doc", "title": title, "node_id": "sample-node"}
+    conn.search_material_metadata = Mock(return_value=[hit])
+    engine = r.scheduler.plugins
+    turn = await engine.prepare_async(conn, [event], "no-grants")
+    engine.plan(turn, "")
+    assert turn.plan.audit.decision == "deny"
+    conn.search_material_metadata.assert_not_called()
+    write_grant(r, grant)
+    turn = await engine.prepare_async(conn, [event], "no-node")
+    engine.plan(turn, "")
+    assert turn.plan.audit.decision == "fallback" and turn.plan.audit.filtered_count == 1
+    grant.materials.append(
+        MaterialGrant(
+            source_hash=r.audit.hash(digest("dws", "sample-node", title)),
+            kind="doc_link",
+            target_id="sample-node",
+            disclosure_scope="workspace_internal",
+            reviewed=True,
+            official=True,
+        )
+    )
+    write_grant(r, grant)
+    r.ws.live_knowledge_spaces = [LiveKnowledgeSpace(id="s", name="Demo", workspace_url="space")]
+    turn = await engine.prepare_async(conn, [event], "allowed", live_items=[{**hit, "space_id": "s"}])
+    engine.plan(turn, "")
+    assert turn.plan.audit.decision == "auto_send" and turn.plan.audit.filtered_count == 1
+    assert turn.plan.text.endswith("https://alidocs.dingtalk.com/i/nodes/sample-node")
+    assert engine.valid(turn)
+    conn.search_material_metadata.assert_called_with("星河云仓")
+    assert conn.search_material_metadata.call_count == 2
+    grant.materials.clear()
+    write_grant(r, grant)
+    assert not engine.valid(turn)
 
 
 async def test_dws_sync_exact_grant_and_revocation(ding):

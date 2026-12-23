@@ -834,7 +834,7 @@ function Preview({ close }: { close: () => void }) {
     <Modal title="试运行回复插件" onClose={close}>
       <div className="form">
         <small>
-          使用虚构材料、权限和表情，临时试算两个插件，不调用模型或发送消息。
+          材料请求会只读查询本地索引、已同步历史和可用的钉钉知识库、文档与网盘。试算使用模拟权限，不调用模型或发送消息。
         </small>
         <div className="row wrap">
           {["把产品使用手册发我一下", "产品方案发我", "哈哈太棒了"].map((t) => (

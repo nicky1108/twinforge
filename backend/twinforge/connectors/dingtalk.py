@@ -4,12 +4,15 @@ import hashlib
 import hmac
 import json
 import re
+import subprocess
 from datetime import datetime
+from pathlib import Path
 from urllib.parse import unquote
 
 import httpx
 
 from twinforge.config import DING_CLI, DingConfig
+from twinforge.privacy import redact_credentials
 
 from .base import (
     ConnectorCapabilities,
@@ -34,6 +37,50 @@ from .images import ImageError, downloaded_images
 
 UNREAD_LIMIT = 100
 CALENDAR_CACHE_SECONDS = 45
+
+
+def _material_rows(payload, source, limit):
+    key = "documents" if source == "dws_doc" else "files"
+    for _ in range(3):
+        if not isinstance(payload, dict):
+            break
+        if (
+            payload.get("ok", True) is not True
+            or payload.get("success", True) is not True
+            or payload.get("outcome", "success") != "success"
+            or payload.get("error")
+        ):
+            return
+        payload = payload.get(key, payload.get("data", payload.get("result")))
+    if not isinstance(payload, list):
+        return
+    for row in payload[:limit]:
+        if not isinstance(row, dict) or row.get("isFolder"):
+            continue
+        title = row.get("name") or row.get("title")
+        node = row.get("nodeId") or row.get("node_id")
+        if (
+            not isinstance(title, str)
+            or not title.strip()
+            or len(title) > 300
+            or re.search(r"[\\/:?\x00-\x1f]", title)
+            or not isinstance(node, str)
+            or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}", node)
+            or redact_credentials(title) != title
+            or redact_credentials(node) != node
+        ):
+            continue
+        if any(str(row.get(key, "")).lower() in ("folder", "directory") for key in ("type", "docType")):
+            continue
+        title = title.strip()
+        ext = row.get("extension") or row.get("docType") or Path(title).suffix or row.get("type")
+        ext = ext.lower().lstrip(".") if isinstance(ext, str) else ""
+        yield {
+            "title": title,
+            "node_id": node,
+            "extension": ext if re.fullmatch(r"[a-z0-9]{1,16}", ext) else "",
+            "source": source,
+        }
 
 
 def content(data):
@@ -281,6 +328,47 @@ class DingTalkConnector(IMConnector):
         profile = ["--profile", self.config.cli_profile] if self.config.cli_profile else []
         exe = self._binary_path or resolve_cli_binary(DING_CLI) or DING_CLI
         return [exe, *profile, *parts]
+
+    def search_material_metadata(self, query: str, *, limit=8) -> list[dict]:
+        """Read-only discovery. Never send, share, forward, favorite or change access here."""
+        query = query.strip()
+        if not query or query.startswith("-") or "\x00" in query or redact_credentials(query) != query:
+            return []
+        limit = max(1, min(limit, 30))
+        # Pin both requests to the same executable, profile and environment.
+        try:
+            command, env = self.command(), self._cli_env()
+        except (OSError, RuntimeError, ValueError):
+            return []
+        results = []
+        for service in ("doc", "drive"):
+            try:
+                output = subprocess.run(
+                    [
+                        *command,
+                        service,
+                        "+search",
+                        "--query",
+                        query,
+                        "--limit",
+                        str(limit),
+                        "-f",
+                        "json",
+                    ],
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.5,
+                    check=True,
+                )
+                results.extend(_material_rows(json.loads(output.stdout), f"dws_{service}", limit))
+            except FileNotFoundError:
+                break
+            except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
+                # A failed provider does not invalidate hits from the other one.
+                continue
+        return results
 
     def subscribe(self, on_event):
         super().subscribe(on_event)

@@ -745,10 +745,12 @@ class SilenceScheduler:
             b.stage = "silence"
             text = redact("\n".join(e.text for e in events))
             sensitive = is_sensitive_hr_topic(text)
-            offline = plugins and event.platform == "simulator"
+            # Simulator plugins fetch material metadata separately. Keep cloud excerpts
+            # and EC out of the simulated model prompt.
+            simulating_plugins = plugins and event.platform == "simulator"
             policy = self.ws.enterprise_context
             ec_enabled = bool(
-                not offline
+                not simulating_plugins
                 and self.ec_service
                 and policy.enabled
                 and policy.server_url
@@ -780,7 +782,12 @@ class SilenceScheduler:
                     b.remote_history_loaded = True
                 conv_ctx = self._conversation(b, events, conn)
                 prefetch = asyncio.create_task(asyncio.to_thread(self._prefetch, events, conv_ctx))
-                if not offline and text.strip() and self.live_kb and any(s.enabled for s in spaces):
+                if (
+                    not simulating_plugins
+                    and text.strip()
+                    and self.live_kb
+                    and any(s.enabled for s in spaces)
+                ):
                     if "material_forward" in plugins:
                         live_kb_task = asyncio.create_task(
                             self.live_kb.prefetch(text, event.trust_zone, include_items=True)
@@ -899,19 +906,16 @@ class SilenceScheduler:
                 if calendar:
                     b.quality["location_calendar"] = calendar.quality
                 if plugins and not sensitive:
-                    turn = await asyncio.wait_for(
-                        asyncio.to_thread(
-                            engine.prepare,
-                            conn,
-                            events,
-                            b.id,
-                            knowledge=self.knowledge,
-                            live_items=live_items,
-                            ec_text=ec_text,
-                            history=conv_ctx.history_search_text(),
-                            relation=graph_summary.get("style_signals", {}).get("relation_tier", ""),
-                        ),
-                        2,
+                    turn = await engine.prepare_async(
+                        conn,
+                        events,
+                        b.id,
+                        knowledge=self.knowledge,
+                        live_kb=self.live_kb,
+                        live_items=live_items,
+                        ec_text=ec_text,
+                        history=conv_ctx.history_search_text(),
+                        relation=graph_summary.get("style_signals", {}).get("relation_tier", ""),
                     )
                     if not current():
                         return

@@ -1,6 +1,8 @@
 """Explicit, bounded imports of owner-authored metadata. No bodies, URLs or files."""
 
 import re
+import sqlite3
+from contextlib import closing
 
 from twinforge.config import digest
 from twinforge.storage import Database, now_ms
@@ -21,6 +23,26 @@ CREATE TRIGGER IF NOT EXISTS remove_terms AFTER DELETE ON materials BEGIN
  DELETE FROM materials_fts WHERE rowid=old.id;
 END;
 """
+
+
+def search_history(audit, account, days, query, conversation_id):
+    """Read the existing index without creating a database or running schema setup."""
+    path = audit.folder / "sent_materials.db"
+    match = expression(query)
+    if not account or not match or not path.is_file() or path.is_symlink():
+        return []
+    try:
+        with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute(
+                """SELECT m.* FROM materials_fts f JOIN materials m ON m.id=f.rowid
+                WHERE materials_fts MATCH ? AND account_scope=? AND conversation_hash=? AND sent_at_ms>=?
+                ORDER BY rank, sent_at_ms DESC LIMIT 30""",
+                (match, account, audit.hash(conversation_id), now_ms() - days * DAY_MS),
+            )
+            return [dict(row) for row in rows]
+    except sqlite3.Error:
+        return []
 
 
 class SentMaterialIndex(Database):
@@ -94,15 +116,7 @@ class SentMaterialIndex(Database):
         return sum(r is not None for r in records.values())
 
     def search(self, query, conversation_id):
-        match = expression(query)
-        if not match:
-            return []
-        return self.rows(
-            """SELECT m.* FROM materials_fts f JOIN materials m ON m.id=f.rowid
-            WHERE materials_fts MATCH ? AND account_scope=? AND conversation_hash=? AND sent_at_ms>=?
-            ORDER BY rank, sent_at_ms DESC LIMIT 30""",
-            (match, self.account, self.audit.hash(conversation_id), now_ms() - self.days * DAY_MS),
-        )
+        return search_history(self.audit, self.account, self.days, query, conversation_id)
 
     def stats(self):
         return self.rows(

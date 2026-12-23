@@ -91,12 +91,11 @@ class Runtime:
         self.registry = Registry(settings.home, self.folder)
         self.extensions = Extensions(self)
         self.hosting_store = HostingStore(self.folder, ws.workspace_id)
-        self.simulator = Simulator(ws.workspace_id)
+        ding = DingTalkConnector(ws.workspace_id, ws.dingtalk, media=ws.media)
+        self.simulator = Simulator(ws.workspace_id, material_search=ding.search_material_metadata)
         self.connectors = ConnectorRegistry()
         self.connectors.register("simulator", self.simulator)
-        self.connectors.register(
-            "dingtalk", DingTalkConnector(ws.workspace_id, ws.dingtalk, media=ws.media)
-        )
+        self.connectors.register("dingtalk", ding)
         self.connectors.register("feishu", FeishuConnector(ws.workspace_id, ws.feishu, media=ws.media))
         self.hosting = AgentHostManager(
             self.hosting_store,

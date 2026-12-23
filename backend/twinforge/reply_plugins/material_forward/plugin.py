@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import replace
 
 from twinforge.config import MaterialForwardConfig
@@ -20,7 +21,7 @@ class MaterialForward(StatelessPlugin):
         MaterialForwardConfig,
     )
 
-    def prepare(self, ctx):
+    def _request(self, ctx):
         intent = detect_intent(
             ctx.text,
             group=ctx.event.conversation_type == "group",
@@ -36,8 +37,47 @@ class MaterialForward(StatelessPlugin):
             or effective_scope(ctx, self.manifest.id) == "deny"
             or not intent.topic
         ):
-            return intent, []
-        return intent, list(candidates(ctx, intent.topic))
+            return intent, ""
+        return intent, intent.topic
+
+    async def prefetch(self, ctx, live_kb):
+        _, topic = self._request(ctx)
+        ctx.dws_items = ()
+        if not topic:
+            return
+        simulator = ctx.event.connector_id == "simulator"
+        if simulator and not ctx.conn.material_access:
+            return
+
+        async def live_metadata():
+            # Real turns already have the scheduler's live results. Simulations only
+            # need structured hits, never a document body or a new model context block.
+            if not simulator or not live_kb or ctx.live_items:
+                return ctx.live_items
+            spaces = [
+                s.id
+                for s in ctx.ws.live_knowledge_spaces
+                if s.enabled and (not s.cli_profile or s.cli_profile == ctx.ws.dingtalk.cli_profile)
+            ]
+            if not spaces:
+                return ()
+            try:
+                async with asyncio.timeout(7):
+                    result = await live_kb.search(
+                        topic, zone=ctx.event.trust_zone, space_ids=spaces, read_body=False
+                    )
+                    return tuple(result["items"])
+            except (OSError, RuntimeError, ValueError, TimeoutError):
+                return ()
+
+        metadata, ctx.live_items = await asyncio.gather(
+            asyncio.to_thread(ctx.conn.search_material_metadata, topic), live_metadata()
+        )
+        ctx.dws_items = tuple(metadata)
+
+    def prepare(self, ctx):
+        intent, topic = self._request(ctx)
+        return intent, list(candidates(ctx, topic)) if topic else []
 
     def plan(self, ctx, evidence):
         intent, found = evidence

@@ -1,5 +1,6 @@
 """One engine generation per workspace configuration, owned by the scheduler loop."""
 
+import asyncio
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from uuid import uuid4
@@ -94,7 +95,7 @@ class PluginEngine:
             ):
                 yield pid
 
-    def prepare(
+    def _context(
         self,
         conn,
         events,
@@ -120,7 +121,7 @@ class PluginEngine:
             grant = None
         if cid == "simulator":
             relation = getattr(event, "relation_tier", None) or conn.relation_tier
-        ctx = ReplyContext(
+        return ReplyContext(
             self.ws,
             self.audit,
             conn,
@@ -136,6 +137,18 @@ class PluginEngine:
             ec_text,
             preview,
         )
+
+    def prepare(self, conn, events, batch_id, **kwargs):
+        return self._prepare(self._context(conn, events, batch_id, **kwargs), events)
+
+    async def prepare_async(self, conn, events, batch_id, *, live_kb=None, **kwargs):
+        ctx = await asyncio.to_thread(self._context, conn, events, batch_id, **kwargs)
+        for pid in self.enabled_for(ctx.event.connector_id):
+            await self.active[pid].prefetch(ctx, live_kb)
+        return await asyncio.wait_for(asyncio.to_thread(self._prepare, ctx, events), 2)
+
+    def _prepare(self, ctx, events):
+        cid = ctx.event.connector_id
         evidence = {pid: self.active[pid].prepare(ctx) for pid in self.enabled_for(cid)}
         # Review entries need the checked metadata only, never source excerpts.
         ctx.ec_text = ctx.history = ""
