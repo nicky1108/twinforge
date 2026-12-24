@@ -206,7 +206,7 @@ async def test_simulator_collects_local_live_history_global_and_demo(runtime, mo
     )
     _, items = turn.evidence["material_forward"]
     assert [item.source for item in items[:5]] == ["local", "live", "history", "dws_drive", "simulator"]
-    assert not items[0].target_id and not items[2].target_id
+    assert not items[0].target_id and items[2].target_id == "sample"
     r.live_kb.search.assert_awaited_once_with(
         "产品", zone="internal_dm", space_ids=["s"], read_body=False
     )

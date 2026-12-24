@@ -10,7 +10,7 @@ from twinforge.storage import now_ms
 
 from .base import PluginAuditRecord, ReplyContext, ReplyPlan
 from .material_forward.choice_session import ChoiceSessions, MaterialChoice
-from .policy import Mode, account_scope, effective_scope, verify_recipient
+from .policy import Mode, account_scope, effective_scope, verified_zone, verify_recipient
 from .registry import BUILTINS, load
 
 
@@ -127,11 +127,12 @@ class PluginEngine:
         cid = event.connector_id
         account = account_scope(self.ws, self.audit, cid)
         grant = verify_recipient(self.ws, self.audit, conn, event, account)
-        if any(
-            e.sender_id != event.sender_id
-            or e.conversation_type != event.conversation_type
-            or e.trust_zone != event.trust_zone
-            for e in events
+        if grant and any(
+            e.connector_id != cid
+            or e.conversation_id != event.conversation_id
+            or e.sender_id != event.sender_id
+            or verified_zone(e) != grant.zone
+            for e in events[:-1]
         ):
             grant = None
         if cid == "simulator":

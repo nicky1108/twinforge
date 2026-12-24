@@ -63,6 +63,15 @@ def score(intent, item):
     value += 5 * kind_match
     value += 10 * item.owner_sent + 10 * item.same_conversation
     value += 5 if item.kind == "doc_link" or item.same_conversation else 0
+    # An exact, specific node match can reach the default threshold without
+    # implying that this is the official or latest version.
+    if (
+        exact
+        and len(topic) >= 4
+        and item.is_search_document
+        and (kind_match or intent.material_type.casefold() in ("", "链接", "下载地址", "link"))
+    ):
+        value = max(value, 85)
     needs_version = intent.version in ("最新", "最新版") and not official
     precise = exact or (contained and len(topic) >= 4 and official and kind_match)
     return min(100 if precise and not needs_version else 84, value)

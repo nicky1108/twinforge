@@ -91,10 +91,12 @@ class MaterialForward(StatelessPlugin):
                 return ReplyPlan(PluginAuditRecord(plugin_id, "deny", "MATERIAL_DENIED"))
             if reason := ctx.audit.actions.limited(ctx, plugin_id, item.usage_key):
                 return ReplyPlan(PluginAuditRecord(plugin_id, "deny", reason))
+            # A choice identifies one item. Delivery still follows the conversation scope.
+            review = scope == "review"
             return self._delivery(
                 item,
-                "auto_send",
-                "CHOICE_SELECTED",
+                "review" if review else "auto_send",
+                "CONFIRM_REQUIRED" if review else "CHOICE_SELECTED",
                 candidate_count=1,
                 eligible_count=1,
                 top_score=evidence.score,

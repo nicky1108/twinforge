@@ -8,6 +8,7 @@ from twinforge.config import digest
 from twinforge.storage import Database, now_ms
 from twinforge.storage.fts import expression, terms
 
+from ..policy import REFERENCE_PATTERN, Mode, account_scope
 from .intent import restricted
 
 DAY_MS = 86_400_000
@@ -15,7 +16,7 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS materials(
  id INTEGER PRIMARY KEY, account_scope TEXT NOT NULL, conversation_hash TEXT NOT NULL,
  source_hash TEXT NOT NULL, title TEXT NOT NULL, kind TEXT NOT NULL,
- version TEXT NOT NULL, sent_at_ms INTEGER NOT NULL,
+ version TEXT NOT NULL, sent_at_ms INTEGER NOT NULL, target_id TEXT NOT NULL DEFAULT '',
  UNIQUE(account_scope,conversation_hash,source_hash)
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS materials_fts USING fts5(title);
@@ -40,7 +41,8 @@ def search_history(audit, account, days, query, conversation_id):
                 ORDER BY rank, sent_at_ms DESC LIMIT 30""",
                 (match, account, audit.hash(conversation_id), now_ms() - days * DAY_MS),
             )
-            return [dict(row) for row in rows]
+            # Read-only lookups may precede the first writable open of a legacy index.
+            return [{"target_id": "", **row} for row in rows]
     except sqlite3.Error:
         return []
 
@@ -53,6 +55,10 @@ class SentMaterialIndex(Database):
         self.account = account_scope
         self.days = backfill_days
         super().__init__(audit.folder / "sent_materials.db", _SCHEMA)
+        with self.connect(write=True) as db:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(materials)")}
+            if "target_id" not in columns:
+                db.execute("ALTER TABLE materials ADD COLUMN target_id TEXT NOT NULL DEFAULT ''")
 
     def sync(self, rows, *, owner_open_id, conversation_id, opt_in=False):
         if opt_in is not True or not owner_open_id or not conversation_id:
@@ -68,6 +74,8 @@ class SentMaterialIndex(Database):
             if row.get("conversationId") != conversation_id or not row.get("messageId"):
                 continue
             mid = str(row["messageId"])
+            if not re.fullmatch(REFERENCE_PATTERN, mid):
+                continue
             source = self.audit.hash(digest("history", conversation_id, mid))
             if row.get("recalled") or row.get("deleted"):
                 records[source] = None
@@ -94,7 +102,7 @@ class SentMaterialIndex(Database):
                 or any(-5000 <= sent - ts <= 60_000 for ts in uncertain)
             ):
                 continue
-            records[source] = (title.strip(), kind, version, sent)
+            records[source] = (title.strip(), kind, version, sent, mid)
         with self.connect(write=True) as db:
             db.execute(
                 "DELETE FROM materials WHERE account_scope=? AND sent_at_ms<?", (self.account, since)
@@ -106,7 +114,9 @@ class SentMaterialIndex(Database):
                 )
                 if record:
                     result = db.execute(
-                        "INSERT INTO materials VALUES(NULL,?,?,?,?,?,?,?)",
+                        """INSERT INTO materials
+                           (account_scope,conversation_hash,source_hash,title,kind,version,sent_at_ms,target_id)
+                           VALUES(?,?,?,?,?,?,?,?)""",
                         (self.account, conv, source, *record),
                     )
                     db.execute(
@@ -132,8 +142,6 @@ class SentMaterialIndex(Database):
 
 async def sync_conversation(runtime, conversation_id):
     """Explicit single-conversation pull. Do not trust the search filters alone."""
-    from ..policy import Mode, account_scope, current_grants
-
     ws, audit = runtime.ws, runtime.audit
     engine = runtime.scheduler.plugins
     generation = engine.history_generation if engine else None
@@ -159,15 +167,13 @@ async def sync_conversation(runtime, conversation_id):
             and ws.dingtalk.enabled
             and conn.connected
             and ws.dingtalk.mode == "dws"
+            and account
             and account_scope(ws, audit) == account
             and scope
             and scope.enabled
+            and (scope.internal_dm != "deny" or scope.internal_group != "deny")
             and conv not in policy.blocked_conversation_hashes
             and (not policy.allowed_conversation_hashes or conv in policy.allowed_conversation_hashes)
-            and any(
-                getattr(scope, grant.zone) != "deny"
-                for grant in current_grants(audit, account, conversation_id)
-            )
         )
 
     if not authorized() or not re.fullmatch(r"[\w@+][\w@+.-]{0,255}", owner):

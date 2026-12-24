@@ -654,7 +654,10 @@ class SilenceScheduler:
         try:
             if approved:
                 until, count = self.cooldowns.get(key, (0, 0))
-                if time.monotonic() < until or count >= self.policy.max_consecutive_auto_replies:
+                # As at inbound, the list's own cooldown must not block its selection.
+                if (
+                    time.monotonic() < until and not turn.is_selection
+                ) or count >= self.policy.max_consecutive_auto_replies:
                     return status
             if plan.audit.decision == "deny" or not await guard(approved):
                 return status

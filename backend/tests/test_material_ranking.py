@@ -32,6 +32,20 @@ def test_core_match_and_kind_only():
     assert score(intent, replace(document("星河云仓方案"), approval=None)) == 0
 
 
+def test_specific_search_match_can_reach_auto_score_without_claiming_a_version():
+    intent = detect_intent("星河云仓的方案发我下")
+    item = document("星河云仓方案")
+    assert score(intent, item) == 85
+    assert score(replace(intent, version="正式版"), item) == 0
+    assert score(replace(intent, version="最新版"), item) < 85
+    assert score(intent, document("星河云仓科技方案")) < 85
+    assert score(intent, document("星河云仓报告")) < 85
+    assert score(detect_intent("星河云仓方案链接发我"), document("星河云仓报告")) < 85
+    assert score(detect_intent("星河云仓链接发我"), item) == 85
+    assert score(intent, replace(item, source="local")) < 85
+    assert score(detect_intent("产品方案发我"), document("产品方案")) < 85
+
+
 @pytest.mark.parametrize(
     ("topic", "title"),
     [

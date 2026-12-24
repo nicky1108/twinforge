@@ -5,12 +5,11 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from twinforge.agents import AgentResponse
-from twinforge.config import LiveKnowledgeSpace, Workspace, digest
+from twinforge.config import LiveKnowledgeSpace, Workspace
 from twinforge.connectors.base import DeliveryReceipt
 from twinforge.knowledge.live_space import LiveKnowledgeService
 from twinforge.reply_plugins.material_forward.intent import detect_intent
 from twinforge.reply_plugins.material_forward.plugin import FALLBACK
-from twinforge.reply_plugins.policy import MaterialGrant, RecipientGrant, account_scope
 from twinforge.storage import now_ms
 
 
@@ -147,6 +146,10 @@ async def test_numbered_offer_then_only_first_document(material, chat):
         {"kind": "text", "resource_hash": None}
     ]
     await receive(r, " 1 ", conversation_type=chat)
+    if chat == "group":
+        (review,) = r.scheduler.plugins.list_reviews()
+        assert review["version"] == "v1" and r.audit.counts()["outbound"] == 1
+        assert await r.scheduler.approve_plugin(review["id"]) == "SENT"
     assert r.simulator.history[-1]["text"].endswith("/i/nodes/demo-one")
     assert r.audit.rows("SELECT kind,resource_hash FROM outbound_actions ORDER BY rowid") == [
         {"kind": "text", "resource_hash": None},
@@ -154,8 +157,8 @@ async def test_numbered_offer_then_only_first_document(material, chat):
     ]
     assert not r.scheduler.plugins.list_reviews()
     logs = r.audit.actions.recent()
-    assert [row["reason"] for row in logs if row["decision"] == "auto_send"] == [
-        "CHOICE_SELECTED",
+    assert [row["reason"] for row in logs if row["decision"] in ("auto_send", "review")] == [
+        "CONFIRM_REQUIRED" if chat == "group" else "CHOICE_SELECTED",
         "CHOICE_OFFERED",
     ]
     assert all(s not in str(logs) for s in (first["title"], first["id"], "demo-one"))
@@ -338,7 +341,7 @@ def test_simulator_click_api_and_old_buttons(client):
 
 
 @pytest.mark.parametrize(
-    "mode", ["number", "card_index", "card_target", "uid", "group", "revoke", "remove_node"]
+    "mode", ["number", "card_index", "card_target", "uid", "group", "disconnect", "disable_links"]
 )
 async def test_dingtalk_choice_offer_and_reauthorization(material, monkeypatch, mode):
     r = material
@@ -360,8 +363,7 @@ async def test_dingtalk_choice_offer_and_reauthorization(material, monkeypatch, 
         {"source": "dws_drive", "node_id": "training", "title": "星河云仓科技实训营分享"},
     ]
     conn.search_material_metadata = Mock(return_value=docs)
-    grants = []
-    monkeypatch.setattr("twinforge.reply_plugins.policy.current_grants", lambda *_: grants)
+    assert not (r.folder / "reply_grants.json").exists()
 
     async def inbound(mid, **fields):
         event = conn.parse_dws(
@@ -379,29 +381,10 @@ async def test_dingtalk_choice_offer_and_reauthorization(material, monkeypatch, 
         return result
 
     request = "星河云仓的方案发我下"
-    await inbound("unverified", text=request)
+    await inbound("unverified", text=request, sender_open_dingtalk_id="", senderId="demo-guest")
     conn.send_reply.assert_not_awaited()
     conn.search_material_metadata.assert_not_called()
-    grants.append(
-        RecipientGrant(
-            account_scope=account_scope(r.ws, r.audit),
-            conversation_hash=r.audit.hash("demo"),
-            sender_hash=r.audit.hash("demo-guest"),
-            zone="internal_group" if mode == "group" else "internal_dm",
-            members_verified=mode == "group",
-            expires_at_ms=now_ms() + 60_000,
-            materials=[
-                MaterialGrant(
-                    source_hash=r.audit.hash(digest("dws", doc["node_id"], doc["title"])),
-                    kind="doc_link",
-                    target_id=doc["node_id"],
-                    reviewed=True,
-                    disclosure_scope="workspace_internal",
-                )
-                for doc in docs
-            ],
-        )
-    )
+    assert r.audit.actions.recent()[1]["reason"] == "SCOPE_DENIED"
     await inbound("request", text=request)
     conn.send_reply.assert_awaited_once()
     offer = conn.send_reply.await_args.args[0]
@@ -413,14 +396,17 @@ async def test_dingtalk_choice_offer_and_reauthorization(material, monkeypatch, 
     assert action["context"]["choice_id"] == offer.choices[1].id
     assert "1. 《星河云仓科技方案》\n2. 《星河云仓科技实训营分享》" in offer.text
     assert "https" not in offer.text and not r.scheduler.plugins.list_reviews()
+    assert r.audit.actions.recent()[1]["reason"] == "CHOICE_OFFERED"
     assert (await inbound("other", text="普通消息"))["reason"] == "COOLDOWN"
     assert (
         await inbound("invalid", type="card_action", action={"name": "other", "context": {"index": 1}})
     )["status"] == "skipped"
-    if mode == "revoke":
-        grants.clear()
-    elif mode == "remove_node":
-        grants[0].materials.pop()
+    if mode == "disconnect":
+        conn.connected = False
+    elif mode == "disable_links":
+        conn.capabilities = Mock(
+            return_value=conn.capabilities().model_copy(update={"supports_doc_link": False})
+        )
     selection = None
     if mode == "card_target":
         selection = {
@@ -476,13 +462,20 @@ async def test_dingtalk_choice_offer_and_reauthorization(material, monkeypatch, 
         assert event.sender_id == "10002" and not event.sender_open_id_verified
     if selection:
         assert (await inbound("choice", **selection))["status"] == "pending"
-    if mode in ("revoke", "remove_node"):
+    if mode in ("disconnect", "disable_links"):
         conn.send_reply.assert_awaited_once()
-        assert r.audit.actions.recent()[1]["decision"] == "deny"
+        expected = "SCOPE_DENIED" if mode == "disconnect" else "MATERIAL_DENIED"
+        assert r.audit.actions.recent()[1]["reason"] == expected
     else:
+        if mode == "group":
+            conn.send_reply.assert_awaited_once()
+            (review,) = r.scheduler.plugins.list_reviews()
+            assert review["title"] == docs[1]["title"] and review["decision"] == "review"
+            assert await r.scheduler.approve_plugin(review["id"]) == "SENT"
+        else:
+            assert r.audit.actions.recent()[1]["reason"] == "CHOICE_SELECTED"
         assert conn.send_reply.await_count == 2
         assert conn.send_reply.await_args.args[0].text.endswith("/i/nodes/training")
-        assert r.audit.actions.recent()[1]["reason"] == "CHOICE_SELECTED"
         if mode in ("uid", "group"):
             assert conn._run.await_count == 2
             target = ("--chat-id", "demo") if mode == "group" else ("--open-dingtalk-id", "demo-guest")

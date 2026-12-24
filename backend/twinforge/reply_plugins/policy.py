@@ -1,4 +1,4 @@
-"""The platform trust zone is an upper bound only. Grants are owner-provisioned."""
+"""Verify recipients from connector identity and trust zone, then apply console policy."""
 
 from typing import Annotated, Literal
 
@@ -8,12 +8,13 @@ from twinforge.config import Config, digest
 from twinforge.config import ReplyPluginMode as Mode
 from twinforge.storage import now_ms
 
-Reference = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_@+][a-zA-Z0-9_@+=.-]{0,255}$")]
+REFERENCE_PATTERN = r"^[a-zA-Z0-9_@+][a-zA-Z0-9_@+=.-]{0,255}$"
+Reference = Annotated[str, Field(pattern=REFERENCE_PATTERN)]
 
 
 class MaterialGrant(Config):
-    # An approval attests to disclosure, content review and recipient access
-    # for exactly this source/version and this one form of delivery.
+    """One checked source and delivery target. A search hit cannot attest official status."""
+
     source_hash: str
     kind: Literal["doc_link", "forward_message"]
     target_id: Reference
@@ -33,6 +34,7 @@ class RecipientGrant(Config):
 
 
 def current_grants(audit, account, conversation_id):
+    """Read optional legacy material mappings for the current account and conversation."""
     path = audit.folder / "reply_grants.json"
     try:
         if not account or path.is_symlink() or path.stat().st_size > 1_000_000:
@@ -60,33 +62,49 @@ def account_scope(ws, audit, cid="dingtalk"):
     return audit.hash(digest(ws.workspace_id, cid, cfg.cli_profile, owner))
 
 
-def verify_recipient(ws, audit, conn, event, account):
+def verified_zone(event):
     expected = "internal_group" if event.conversation_type == "group" else "internal_dm"
     if (
-        not account
-        or event.trust_zone != expected
+        event.trust_zone != expected
         or event.sender_id == "unknown"
+        or (event.connector_id == "dingtalk" and not event.sender_open_id_verified)
         or event.is_from_owner
         or event.is_bot
         or event.is_mention_all
         or (expected == "internal_group" and not event.is_mention_owner)
     ):
         return None
+    return expected
+
+
+def verify_recipient(ws, audit, conn, event, account):
+    zone = verified_zone(event)
+    if not account or not zone:
+        return None
     if event.connector_id == "simulator":
         return conn.simulated_grant(event, account, audit)
     if (
         event.connector_id != "dingtalk"
         or not ws.dingtalk.internal
-        or not event.sender_open_id_verified
+        or event.sender_id == ws.dingtalk.get("owner_id")
         or not conn.connected
     ):
         return None
+    sender = audit.hash(event.sender_id)
     matches = [
         g
         for g in current_grants(audit, account, event.conversation_id)
-        if g.sender_hash == audit.hash(event.sender_id) and g.zone == expected
+        if g.sender_hash == sender and g.zone == zone
     ]
-    return matches[0] if len(matches) == 1 else None
+    return RecipientGrant(
+        account_scope=account,
+        conversation_hash=audit.hash(event.conversation_id),
+        sender_hash=sender,
+        zone=zone,
+        members_verified=zone == "internal_group",
+        expires_at_ms=2**63 - 1,
+        materials=matches[0].materials if len(matches) == 1 else [],
+    )
 
 
 def effective_scope(ctx, plugin_id, *, safe=True, within_limit=True):

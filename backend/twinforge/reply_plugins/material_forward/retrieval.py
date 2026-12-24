@@ -1,4 +1,4 @@
-"""Resolve reviewed resources without reading links from replies, excerpts or EC."""
+"""Resolve structured material targets without reading links from replies, excerpts or EC."""
 
 import re
 from dataclasses import dataclass, replace
@@ -9,9 +9,11 @@ from twinforge.connectors.simulator import Simulator
 from twinforge.privacy import scopes
 from twinforge.storage.fts import expression, terms
 
-from ..policy import MaterialGrant, account_scope
+from ..policy import REFERENCE_PATTERN, MaterialGrant, account_scope
 from .history_index import search_history
 from .intent import restricted, strip_kinds
+
+_NODE_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}")
 
 
 def ec_filename(block):
@@ -48,6 +50,15 @@ class MaterialCandidate:
     @property
     def usage_key(self):
         return self.source_hash
+
+    @property
+    def is_search_document(self):
+        return (
+            self.kind == "doc_link"
+            and self.source in ("live", "dws_doc", "dws_drive")
+            and isinstance(self.target_id, str)
+            and bool(_NODE_ID.fullmatch(self.target_id))
+        )
 
 
 def _history(ctx, topic):
@@ -139,6 +150,7 @@ def candidates(ctx, topic):
             row["source_hash"],
             "workspace_internal",
             kind=row["kind"],
+            target_id=row.get("target_id", ""),
             version=row["version"],
             sent_at_ms=row["sent_at_ms"],
             owner_sent=True,
@@ -172,6 +184,32 @@ def candidates(ctx, topic):
                 yield item
 
 
+def _material_grants(ctx, candidate):
+    # Prefer an existing mapping, including any explicit official-version metadata.
+    yield from ctx.grant.materials
+    cid = ctx.event.connector_id
+    if cid == "dingtalk":
+        original = candidate.kind == "forward_message" and candidate.source == "history"
+        if not (candidate.is_search_document or original):
+            return
+    elif not (
+        cid == "simulator"
+        and isinstance(ctx.conn, Simulator)
+        and ctx.conn.material_access
+        and candidate.disclosure_scope == "workspace_internal"
+        and candidate.is_search_document
+    ):
+        return
+    yield MaterialGrant(
+        source_hash=candidate.source_hash,
+        kind=candidate.kind,
+        target_id=candidate.target_id,
+        disclosure_scope=candidate.disclosure_scope,
+        reviewed=True,
+        official=False,
+    )
+
+
 def authorize(ctx, candidate):
     if (
         not ctx.grant
@@ -182,28 +220,17 @@ def authorize(ctx, candidate):
     ):
         return None
     caps = ctx.conn.capabilities()
-    if (
-        ctx.event.connector_id == "simulator"
-        and isinstance(ctx.conn, Simulator)
-        and ctx.conn.material_access
-        and candidate.source in ("live", "dws_doc", "dws_drive")
-        and candidate.disclosure_scope == "workspace_internal"
-        and candidate.kind == "doc_link"
-        and caps.supports_doc_link
-        and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}", candidate.target_id)
+    if candidate.kind == "doc_link" and not caps.supports_doc_link:
+        return None
+    if candidate.kind == "forward_message" and not (
+        caps.supports_forward_message
+        and candidate.owner_sent
+        and candidate.same_conversation
+        and isinstance(candidate.target_id, str)
+        and re.fullmatch(REFERENCE_PATTERN, candidate.target_id)
     ):
-        # Turn-local preview only. Search visibility never establishes official status.
-        return replace(
-            candidate,
-            approval=MaterialGrant(
-                source_hash=candidate.source_hash,
-                kind=candidate.kind,
-                target_id=candidate.target_id,
-                disclosure_scope=candidate.disclosure_scope,
-                reviewed=True,
-            ),
-        )
-    for grant in ctx.grant.materials:
+        return None
+    for grant in _material_grants(ctx, candidate):
         if (
             grant.source_hash != candidate.source_hash
             or grant.kind != candidate.kind
@@ -213,13 +240,9 @@ def authorize(ctx, candidate):
         ):
             continue
         if candidate.kind == "doc_link":
-            if not caps.supports_doc_link or not re.fullmatch("[a-zA-Z0-9_-]+", grant.target_id):
+            if not _NODE_ID.fullmatch(grant.target_id):
                 continue
         elif candidate.kind == "forward_message":
-            if not (
-                caps.supports_forward_message and candidate.owner_sent and candidate.same_conversation
-            ):
-                continue
             conv = ctx.event.conversation_id
             if (
                 candidate.source == "history"
